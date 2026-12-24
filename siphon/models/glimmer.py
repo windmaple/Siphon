@@ -30,6 +30,7 @@ from siphon.quant import (
     pair_int4_g64_layout,
     slice_blob_u8,
 )
+from siphon.parity import record_layer
 from siphon.tpu_sync_pool import TpuSyncExpertPool, get_device, sync_device
 
 
@@ -236,6 +237,7 @@ class GlimmerModel(nn.Module):
         res = self.embed_q[ids].to(torch.float32) * self.embed_scale[ids].unsqueeze(-1)
         # Glimmer applies weightless RMSNorm to token embeddings (glimmer_engine.cu: rms_norm=true)
         res = res * torch.rsqrt(torch.mean(res * res, dim=-1, keepdim=True) + cfg.rms_eps)
+        record_layer("embed", res)
 
         for il in range(cfg.num_hidden_layers):
             layer: GlimmerLayerTrunk = self.layers[il]
@@ -303,6 +305,7 @@ class GlimmerModel(nn.Module):
                 act = (F.silu(gu[:, :slice_i]) * gu[:, slice_i:]).to(torch.bfloat16)
                 ffn_acc = ffn_acc + torch.matmul(act, w_dn.t()).to(torch.float32)
             res = res + _rms_norm(ffn_acc, layer.post_ffw_norm, cfg.post_norm_eps)
+            record_layer(f"layer.{il:02d}", res)
 
         cache.seq_len += T
         res_sel = res[-1:] if return_last_only else res

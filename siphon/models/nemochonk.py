@@ -39,6 +39,7 @@ from siphon.quant import (
     slice_blob_u8,
 )
 from siphon.safetensors_io import SafetensorsModelReader
+from siphon.parity import record_layer
 from siphon.tpu_sync_pool import TpuSyncExpertPool, get_device, sync_device
 
 
@@ -644,6 +645,7 @@ class NemoChonkModel(nn.Module):
 
         emb = self.embed_q[ids].to(torch.float32) * self.embed_scale[ids].unsqueeze(-1)
         streams = emb.unsqueeze(1).expand(T, cfg.num_residuals, cfg.dim).clone()
+        record_layer("embed", streams)
 
         for blk in self.blocks:
             spec = blk.spec
@@ -703,6 +705,7 @@ class NemoChonkModel(nn.Module):
                 streams = _wide_write(
                     streams, routed_out + sh_out, blk.ffn_conn.write_logit, blk.ffn_conn.ret_logit, cfg.wide_max_forget
                 )
+            record_layer(f"block.{spec.block_idx:02d}", streams)
 
         cache.seq_len += T
         s_sel = streams[-1:] if return_last_only else streams

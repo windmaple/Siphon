@@ -32,6 +32,7 @@ from siphon.quant import (
     pair_int4_g64_layout,
 )
 from siphon.sk_container_io import SkContainerReader, dequant_sk_sxd_to_int4_g64
+from siphon.parity import record_layer
 from siphon.tpu_sync_pool import TpuSyncExpertPool, get_device, sync_device
 
 
@@ -352,6 +353,7 @@ class Ling32Model(nn.Module):
         cfg = self.cfg
 
         x = self.embed_q[ids].to(torch.float32) * self.embed_scale[ids].unsqueeze(-1)
+        record_layer("embed", x)
 
         for il, layer in enumerate(self.layers):
             h = _rms_norm(x, layer.in_ln, cfg.rms_eps)
@@ -414,6 +416,7 @@ class Ling32Model(nn.Module):
                     )
                 routed = routed_parts[0] if len(routed_parts) == 1 else torch.cat(routed_parts, dim=0)
                 x = x + routed + sh_out
+            record_layer(f"layer.{il:02d}", x)
 
         cache.seq_len += T
         x_sel = x[-1:] if return_last_only else x

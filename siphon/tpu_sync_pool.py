@@ -30,22 +30,29 @@ from typing import Callable, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 
-try:
-    import torch_tpu  # noqa: F401
-    HAS_TORCH_TPU = (
-        hasattr(torch, "accelerator")
-        and torch.accelerator.is_available()
-        and torch.accelerator.current_accelerator().type == "tpu"
-    )
-except Exception:
-    HAS_TORCH_TPU = False
+_FORCE_CPU = os.environ.get("SIPHON_FORCE_CPU", "").strip().lower() in ("1", "true", "yes")
 
-try:
-    from tpu_sync.api.torch.kv_cache_manager import KVCacheManager as _TorchKVCacheManager
-    HAS_TPU_SYNC = True
-except Exception:
+if _FORCE_CPU:
+    HAS_TORCH_TPU = False
     _TorchKVCacheManager = None
     HAS_TPU_SYNC = False
+else:
+    try:
+        import torch_tpu  # noqa: F401
+        HAS_TORCH_TPU = (
+            hasattr(torch, "accelerator")
+            and torch.accelerator.is_available()
+            and torch.accelerator.current_accelerator().type == "tpu"
+        )
+    except Exception:
+        HAS_TORCH_TPU = False
+
+    try:
+        from tpu_sync.api.torch.kv_cache_manager import KVCacheManager as _TorchKVCacheManager
+        HAS_TPU_SYNC = True
+    except Exception:
+        _TorchKVCacheManager = None
+        HAS_TPU_SYNC = False
 
 
 def get_device(prefer_tpu: bool = True) -> torch.device:

@@ -28,6 +28,7 @@ from siphon.quant import (
     eval_int4_g64_moe_chunk,
     qwen4_expert_layout,
 )
+from siphon.parity import record_layer
 from siphon.tpu_sync_pool import TpuSyncExpertPool, get_device, sync_device
 
 
@@ -580,6 +581,7 @@ class DeepSeekV41Model:
         # Embed & replicate across hc=4 streams; init shifted pre = [1, 0, 0, 0]
         emb = self._embed_tokens(token_ids)  # [T, D]
         h = emb.unsqueeze(1).expand(T, cfg.hc_mult, cfg.hidden_size).clone()
+        record_layer("embed", h)
         pre = torch.zeros((T, cfg.hc_mult), dtype=torch.float32, device=dev)
         pre[:, 0] = 1.0
 
@@ -765,6 +767,7 @@ class DeepSeekV41Model:
 
             h = _hc_post(sh_out + routed_out, h, f_post, f_comb)
             pre = f_pre
+            record_layer(f"layer.{il:02d}", h)
 
         # Final head: hc_pre_norm(h[-1], pre[-1], final_norm) -> lm_head
         if return_last_only:

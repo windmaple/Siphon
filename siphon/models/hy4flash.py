@@ -31,6 +31,7 @@ from siphon.quant import (
     pair_int4_g64_layout,
 )
 from siphon.sk_container_io import SkContainerReader, dequant_sk_to_int4_g64
+from siphon.parity import record_layer
 from siphon.tpu_sync_pool import TpuSyncExpertPool, get_device, sync_device
 
 HY4_ENGRAM_EPS = 1.1920929e-7
@@ -406,6 +407,7 @@ class Hy4FlashModel(nn.Module):
 
         emb = self.embed_q[ids].to(torch.float32) * self.embed_scale[ids].unsqueeze(-1)
         x = emb.unsqueeze(1).expand(T, cfg.hc, cfg.hidden_size).clone()
+        record_layer("embed", x)
 
         for il, layer in enumerate(self.layers):
             if layer.engram_mod >= 0:
@@ -466,6 +468,7 @@ class Hy4FlashModel(nn.Module):
                 sub_m = _rms_norm(routed + sh_out, layer.get_buffer("combine_norm"), cfg.rms_eps)
 
             x = x + sub_m.unsqueeze(1) * post_m.unsqueeze(-1)
+            record_layer(f"layer.{il:02d}", x)
 
         hist = [cache.engram_ctx[0], cache.engram_ctx[1]] + ids_list
         cache.engram_ctx = (hist[-2], hist[-1])

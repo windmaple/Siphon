@@ -30,6 +30,7 @@ from siphon.quant import (
     int8_linear,
     pair_int4_g64_layout,
 )
+from siphon.parity import record_layer
 from siphon.tpu_sync_pool import TpuSyncExpertPool, get_device, sync_device
 
 
@@ -351,6 +352,7 @@ class Qwen36Model(nn.Module):
         cfg = self.cfg
 
         x = self.embed_q[ids].to(torch.float32) * self.embed_scale[ids].unsqueeze(-1)
+        record_layer("embed", x)
 
         for il in range(cfg.num_hidden_layers):
             layer: Qwen36LayerTrunk = self.layers[il]
@@ -388,6 +390,7 @@ class Qwen36Model(nn.Module):
                 parts.append(self._eval_moe_tokens(h2[t0:t1], slot_mat, top_w[t0:t1]))
             routed = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
             x = x + routed + sh_out
+            record_layer(f"layer.{il:02d}", x)
 
         cache.seq_len += T
         x_sel = x[-1:] if return_last_only else x

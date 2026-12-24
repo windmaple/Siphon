@@ -34,6 +34,7 @@ from siphon.quant import (
     slice_blob_u8,
 )
 from siphon.safetensors_io import SafetensorsModelReader
+from siphon.parity import record_layer
 from siphon.tpu_sync_pool import TpuSyncExpertPool, get_device, sync_device
 
 
@@ -582,6 +583,7 @@ class Inkling2Model(nn.Module):
 
         raw_emb = self.embed_w[ids]
         cur = _rms_norm(raw_emb, self.embed_norm_w, cfg.rms_norm_eps)
+        record_layer("embed", cur)
 
         blocks: List[torch.Tensor] = []
         visit = 0
@@ -688,6 +690,7 @@ class Inkling2Model(nn.Module):
             m_sconv, new_mh = _shortconv4_seq(moe_out, layer.mlp_sconv, cache.mlp_hist[visit])
             cache.mlp_hist[visit] = new_mh
             cur = residual.to(torch.float32) + m_sconv
+            record_layer(f"visit.{visit:02d}.layer.{ip:02d}", cur)
             visit += 1
             return cur
 

@@ -37,6 +37,7 @@ from siphon.quant import (
     qwen4_expert_layout,
 )
 from siphon.safetensors_io import SafetensorsModelReader, bf16_u16_to_f32
+from siphon.parity import record_layer
 from siphon.tpu_sync_pool import TpuSyncExpertPool, get_device, sync_device
 
 
@@ -808,6 +809,7 @@ class Qwen4Model(nn.Module):
 
         x0 = self.embed_q[ids].to(torch.float32) * self.embed_scale[ids].unsqueeze(-1)
         h = x0.unsqueeze(1).expand(T, hc, D).clone()
+        record_layer("embed", h)
 
         ple_emb_np, new_ple_ctx = self.ple_table.gather(ids_list, cache.ple_ctx)
         ple_emb = torch.from_numpy(ple_emb_np).to(device=self.device, dtype=torch.float32)
@@ -851,6 +853,7 @@ class Qwen4Model(nn.Module):
                 routed_parts.append(self._eval_moe_tokens(x_moe[t0:t1], slot_mat, top_w[t0:t1]))
             routed = routed_parts[0] if len(routed_parts) == 1 else torch.cat(routed_parts, dim=0)
             h = _hc_inject(h, routed + sh_out, raw_moe, hc)
+            record_layer(f"layer.{il:02d}", h)
 
         cache.seq_len += T
         h_sel = h[-1:] if return_last_only else h

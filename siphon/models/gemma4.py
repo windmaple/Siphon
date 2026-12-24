@@ -37,6 +37,7 @@ from siphon.quant import (
     slice_blob_u8,
 )
 from siphon.safetensors_io import SafetensorsModelReader
+from siphon.parity import record_layer
 from siphon.tpu_sync_pool import TpuSyncExpertPool, get_device, sync_device
 
 
@@ -455,6 +456,7 @@ class Gemma4Model(nn.Module):
         positions = pos_start + torch.arange(T, dtype=torch.long, device=self.device)
 
         x = self.embed_head.embed(ids)  # [T, D] f32, scaled by sqrt(D)
+        record_layer("embed", x)
 
         for il in range(cfg.num_hidden_layers):
             layer: Gemma4LayerTrunk = self.layers[il]
@@ -529,6 +531,7 @@ class Gemma4Model(nn.Module):
                 del blob, w_gu, w_dn, gu, act
             x = residual + _rms_norm(ffn_acc, layer.post_feedforward_layernorm, cfg.rms_norm_eps)
             x = x * layer.layer_scalar
+            record_layer(f"layer.{il:02d}", x)
 
         cache.seq_len += T
         x_sel = x[-1:] if return_last_only else x
