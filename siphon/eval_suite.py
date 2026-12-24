@@ -11,7 +11,7 @@ Covers 6 domains with objective, automated verifiers:
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 import json
 import re
 import time
@@ -499,7 +499,7 @@ def run_eval_suite(
     total_decode_s = 0.0
 
     for item in suite:
-        text, gen_ids, st = engine.generate(
+        text, _, st = engine.generate(
             item.prompt,
             max_new_tokens=item.max_tokens,
             temperature=0.0,

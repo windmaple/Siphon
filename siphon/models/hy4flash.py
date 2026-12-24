@@ -26,13 +26,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from siphon.quant import (
-    E4M3_TABLE_NP,
     eval_int4_g64_moe_chunk,
     int8_linear,
     pair_int4_g64_layout,
-    quantize_int4_g64_np,
 )
-from siphon.sk_container_io import SkContainerReader, dequant_sk_sxd_to_int4_g64, dequant_sk_to_f32, dequant_sk_to_int4_g64
+from siphon.sk_container_io import SkContainerReader, dequant_sk_to_int4_g64
 from siphon.tpu_sync_pool import TpuSyncExpertPool, get_device, sync_device
 
 HY4_ENGRAM_EPS = 1.1920929e-7
@@ -523,10 +521,6 @@ class Hy4FlashModel(nn.Module):
             f"HBM pool={min(hbm_slots, total_experts)} / {total_experts}, engram={engram_path})",
             flush=True,
         )
-
-        slab_dir = Path(cache_dir) if cache_dir else (container_path.parent / ".siphon_hy4_cache")
-        slab_dir.mkdir(parents=True, exist_ok=True)
-        slab_path = slab_dir / f"{container_path.stem}_experts.slab"
 
         def load_lin(name: str) -> Int8Lin:
             q_np, s_np = reader.get_trunk_int8(name)

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 import math
 from pathlib import Path
 import time
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 import torch
@@ -26,11 +26,9 @@ import torch.nn.functional as F
 
 from siphon.gguf_io import GgufModelReader
 from siphon.quant import (
-    dequant_int4_g64_torch,
     eval_int4_g64_moe_chunk,
     int8_linear,
     pair_int4_g64_layout,
-    slice_blob_u8,
 )
 from siphon.tpu_sync_pool import TpuSyncExpertPool, get_device, sync_device
 

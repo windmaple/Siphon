@@ -22,7 +22,6 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from siphon.quant import (
     dequant_mxfp8_torch,
@@ -76,11 +75,6 @@ class Inkling2Config:
     def is_swa(self) -> Tuple[bool, ...]:
         local_set = set(self.local_layer_ids)
         return tuple(i in local_set for i in range(self.num_hidden_layers))
-
-    @property
-    def total_visits(self) -> int:
-        n_core = self.core_end - self.core_start
-        return self.num_hidden_layers + (self.num_passes - 1) * n_core
 
     @classmethod
     def from_hf_config(cls, cfg: dict) -> "Inkling2Config":
@@ -220,20 +214,6 @@ def _shortconv4_seq(
     out = (x_l0 + acc) * scale
     new_hist = ext[T : T + 3].clone()
     return out, new_hist
-
-
-def _apply_half_rope(x: torch.Tensor, positions: torch.Tensor, rope_theta: float) -> torch.Tensor:
-    """Apply NeoX half-split RoPE to x [T, H, D]."""
-    D = x.shape[-1]
-    half = D // 2
-    idx = torch.arange(0, D, 2, dtype=torch.float32, device=x.device)
-    freqs = 1.0 / (rope_theta ** (idx / float(D)))
-    angles = positions.to(torch.float32).unsqueeze(-1) * freqs.unsqueeze(0)  # [T, half]
-    cos = torch.cos(angles).unsqueeze(1)  # [T, 1, half]
-    sin = torch.sin(angles).unsqueeze(1)
-    a = x[..., :half]
-    b = x[..., half:]
-    return torch.cat([a * cos - b * sin, a * sin + b * cos], dim=-1)
 
 
 # ---------------------------------------------------------------------------
@@ -384,58 +364,6 @@ class Inkling2Model(nn.Module):
 
     def create_cache(self, max_ctx: int = 4096) -> Inkling2Cache:
         return Inkling2Cache.create(self.cfg, max_ctx=max_ctx, device=self.device)
-
-    def _eval_one_expert_nvfp4(
-        self, x_b: torch.Tensor, hbm_pool: torch.Tensor, sid: int
-    ) -> torch.Tensor:
-        lay = self.expert_layout
-        D, I = self.cfg.hidden_size, self.cfg.intermediate_size
-        blob = hbm_pool[sid]  # [rows, 128] int32
-        raw_u8 = blob.view(torch.uint8).reshape(-1)
-        hdr_f32 = blob[0, :2].view(torch.float32)
-
-        w13 = dequant_nvfp4_torch(
-            raw_u8[lay["w13_p_off"] : lay["w13_p_off"] + lay["w13_p_bytes"]],
-            raw_u8[lay["w13_s_off"] : lay["w13_s_off"] + lay["w13_s_bytes"]],
-            hdr_f32[0],
-            2 * I,
-            D,
-        )
-        gu = torch.matmul(w13, x_b).to(torch.float32)  # [2*I]
-        act = _situ(gu[0::2], gu[1::2], self.cfg.situ_beta, self.cfg.situ_linear_bound).to(torch.bfloat16)
-
-        w2 = dequant_nvfp4_torch(
-            raw_u8[lay["w2_p_off"] : lay["w2_p_off"] + lay["w2_p_bytes"]],
-            raw_u8[lay["w2_s_off"] : lay["w2_s_off"] + lay["w2_s_bytes"]],
-            hdr_f32[1],
-            D,
-            I,
-        )
-        return torch.matmul(w2, act).to(torch.float32)
-
-    def _eval_one_expert_mxfp8(
-        self, x_b: torch.Tensor, hbm_pool: torch.Tensor, sid: int
-    ) -> torch.Tensor:
-        assert self.mxfp8_layout is not None
-        lay = self.mxfp8_layout
-        D, I = self.cfg.hidden_size, self.cfg.intermediate_size
-        blob = hbm_pool[sid]
-        raw_u8 = blob.view(torch.uint8).reshape(-1)
-        w13 = dequant_mxfp8_torch(
-            raw_u8[lay["w13_w_off"] : lay["w13_w_off"] + lay["w13_w_bytes"]],
-            raw_u8[lay["w13_s_off"] : lay["w13_s_off"] + lay["w13_s_bytes"]],
-            2 * I,
-            D,
-        )
-        gu = torch.matmul(w13, x_b).to(torch.float32)
-        act = _situ(gu[0::2], gu[1::2], self.cfg.situ_beta, self.cfg.situ_linear_bound).to(torch.bfloat16)
-        w2 = dequant_mxfp8_torch(
-            raw_u8[lay["w2_w_off"] : lay["w2_w_off"] + lay["w2_w_bytes"]],
-            raw_u8[lay["w2_s_off"] : lay["w2_s_off"] + lay["w2_s_bytes"]],
-            D,
-            I,
-        )
-        return torch.matmul(w2, act).to(torch.float32)
 
     def _eval_moe_tokens(
         self,

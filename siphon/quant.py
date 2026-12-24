@@ -401,18 +401,6 @@ def dequant_int4_g64_torch(
     return (w_i8.to(torch.bfloat16) * s_bf16).reshape(*batch_shape, rows, cols)
 
 
-def int4_g64_linear(
-    x: torch.Tensor,
-    packed_u8: torch.Tensor,
-    scales_u8: torch.Tensor,
-    rows: int,
-    cols: int,
-) -> torch.Tensor:
-    """Compute x @ dequant(INT4-g64).T on TorchTPU in bf16/fp32 (for compact HBM dense trunk)."""
-    w = dequant_int4_g64_torch(packed_u8, scales_u8, rows, cols)
-    return torch.matmul(x.to(torch.bfloat16), w.transpose(-1, -2)).to(torch.float32)
-
-
 # ---------------------------------------------------------------------------
 # Branchless TorchTPU VPU bit-decoders (E2M1, FP8 E4M3FN, UE8M0)
 # ---------------------------------------------------------------------------

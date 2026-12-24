@@ -30,28 +30,9 @@ from siphon.quant import (
     eval_int4_g64_moe_chunk,
     int8_linear,
     pair_int4_g64_layout,
-    quantize_int4_g64_np,
-    quantize_int8_rowwise_np,
 )
-from siphon.sk_container_io import SkContainerReader, dequant_sk_sxd_to_int4_g64, dequant_sk_to_f32
+from siphon.sk_container_io import SkContainerReader, dequant_sk_sxd_to_int4_g64
 from siphon.tpu_sync_pool import TpuSyncExpertPool, get_device, sync_device
-
-
-def _fwht128_rows_np(x: np.ndarray) -> np.ndarray:
-    """In-place-equivalent normalized 128-wide Walsh-Hadamard transform along last axis (cols % 128 == 0)."""
-    orig_shape = x.shape
-    y = np.asarray(x, dtype=np.float32).reshape(-1, 128).copy()
-    h = 1
-    while h < 128:
-        y = y.reshape(-1, 128 // (2 * h), 2, h)
-        a = y[:, :, 0, :].copy()
-        b = y[:, :, 1, :].copy()
-        y[:, :, 0, :] = a + b
-        y[:, :, 1, :] = a - b
-        y = y.reshape(-1, 128)
-        h <<= 1
-    y *= np.float32(1.0 / math.sqrt(128.0))
-    return y.reshape(orig_shape)
 
 
 @dataclass
@@ -467,10 +448,6 @@ class Ling32Model(nn.Module):
             f"HBM pool={min(hbm_slots, total_experts)} / {total_experts})",
             flush=True,
         )
-
-        slab_dir = Path(cache_dir) if cache_dir else (container_path.parent / ".siphon_ling32_cache")
-        slab_dir.mkdir(parents=True, exist_ok=True)
-        slab_path = slab_dir / f"{container_path.stem}_experts.slab"
 
         def load_lin(name: str) -> Int8Lin:
             q_np, s_np = reader.get_trunk_int8(name)

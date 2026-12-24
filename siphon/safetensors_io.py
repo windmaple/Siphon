@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 import numpy as np
 from safetensors import safe_open
@@ -111,24 +110,6 @@ class SafetensorsModelReader:
             dt = {"I64": np.int64, "I32": np.int32, "U8": np.uint8, "I8": np.int8}[dtype_str]
             return np.frombuffer(raw, dtype=dt).reshape(shape).astype(np.float32)
         raise ValueError(f"Unsupported safetensors dtype {dtype_str} for {name}")
-
-    def get_bf16_u16(self, name: str) -> np.ndarray:
-        """Load BF16 tensor as raw uint16 (zero conversion overhead) or convert F32->bf16 u16."""
-        shard = self.weight_map[name]
-        path = self.model_dir / shard
-        dtype_str, shape, raw = self._read_raw_bytes(path, name)
-        if dtype_str == "BF16":
-            return np.frombuffer(raw, dtype=np.uint16).reshape(shape).copy()
-        arr = self.get_f32(name)
-        u32 = arr.view(np.uint32)
-        return ((u32 + np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(np.uint16)
-
-    def get_u8_raw(self, name: str) -> Tuple[str, Tuple[int, ...], np.ndarray]:
-        """Return (dtype_str, shape, raw uint8 numpy array) without dtype conversion (ideal for NVFP4/FP8)."""
-        shard = self.weight_map[name]
-        path = self.model_dir / shard
-        dtype_str, shape, raw = self._read_raw_bytes(path, name)
-        return dtype_str, shape, np.frombuffer(raw, dtype=np.uint8).copy()
 
     def get_tensor_header_info(self, name: str) -> Tuple[Path, str, Tuple[int, ...], int, int]:
         """Return (shard_path, dtype_str, shape, abs_data_offset, byte_len) for direct pread."""

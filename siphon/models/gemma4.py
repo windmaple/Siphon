@@ -21,14 +21,14 @@ import json
 import math
 from pathlib import Path
 import time
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from siphon.gguf_io import GgufModelReader, dequant_raw_to_int4_g64
+from siphon.gguf_io import GgufModelReader
 from siphon.quant import (
     dequant_int4_g64_torch,
     fetch_single_blob,

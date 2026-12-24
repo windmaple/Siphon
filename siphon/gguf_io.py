@@ -346,24 +346,6 @@ class GgufModelReader:
         v = self.meta.get(key)
         return float(v) if v is not None else default
 
-    def pack_experts_int4_g64(
-        self, gate_name: str, up_name: str, down_name: str, layout: dict
-    ) -> np.ndarray:
-        """Pack 3D GGUF gate, up, down expert tensors directly into [E, slot_rows, 128] int32."""
-        gp, gs = self.get_all_experts_int4_g64(gate_name)
-        up, us = self.get_all_experts_int4_g64(up_name)
-        dp, ds = self.get_all_experts_int4_g64(down_name)
-        E = gp.shape[0]
-        slot_rows, slot_cols = layout["slot_shape"]
-        buf = np.zeros((E, slot_rows * slot_cols * 4), dtype=np.uint8)
-        gu_p = np.concatenate([gp, up], axis=1)
-        gu_s = np.concatenate([gs, us], axis=1)
-        buf[:, layout["gu_p_off"] : layout["gu_p_off"] + layout["gu_p_bytes"]] = gu_p.reshape(E, -1)
-        buf[:, layout["gu_s_off"] : layout["gu_s_off"] + layout["gu_s_bytes"]] = gu_s.view(np.uint8).reshape(E, -1)
-        buf[:, layout["dn_p_off"] : layout["dn_p_off"] + layout["dn_p_bytes"]] = dp.reshape(E, -1)
-        buf[:, layout["dn_s_off"] : layout["dn_s_off"] + layout["dn_s_bytes"]] = ds.view(np.uint8).reshape(E, -1)
-        return buf.view(np.int32).reshape(E, slot_rows, slot_cols)
-
     def pack_single_expert_int4_g64(
         self, gate_name: str, up_name: str, down_name: str, expert_idx: int, layout: dict
     ) -> np.ndarray:

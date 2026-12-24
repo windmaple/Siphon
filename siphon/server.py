@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from typing import Dict, List, Optional
+from typing import List
 import uuid
 
 from fastapi import FastAPI
@@ -58,7 +58,7 @@ def create_app(engine: SiphonEngine, model_name: str) -> FastAPI:
             engine.model_type,
             [{"role": m.role, "content": m.content} for m in req.messages],
         )
-        text, gen_ids, stats = engine.generate(
+        text, _, stats = engine.generate(
             prompt,
             max_new_tokens=req.max_tokens,
             temperature=req.temperature,

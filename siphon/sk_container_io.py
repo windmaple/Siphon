@@ -35,17 +35,6 @@ SK_FMT_TO_CODE: Dict[str, int] = {
     "S8_K": 8,
 }
 
-SK_SUPERBLOCK_BYTES: Dict[int, int] = {
-    0: 48,
-    1: 58,
-    2: 70,
-    3: 102,
-    4: 134,
-    5: 166,
-    6: 198,
-    8: 262,
-}
-
 
 @dataclass
 class ContainerSection:
@@ -388,9 +377,6 @@ class SkContainerReader:
             or fam
             or self.manifest.get("config", {}).get("model_type", "")
         )
-
-    def has_trunk(self, name: str) -> bool:
-        return name in self.trunk
 
     def read_raw(self, ti: ContainerTensorInfo) -> bytes:
         sec = self.sections[ti.section_id]

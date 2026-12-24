@@ -741,10 +741,6 @@ class NemoChonkModel(nn.Module):
             flush=True,
         )
 
-        slab_dir = Path(cache_dir) if cache_dir else (model_dir / ".siphon_nemochonk_cache")
-        slab_dir.mkdir(parents=True, exist_ok=True)
-        slab_path = slab_dir / "experts_mxfp4.slab"
-
         def load_lin(name: str) -> Int8Lin:
             q_np, s_np = quantize_int8_rowwise_np(_read_linear_f32(reader, name))
             return Int8Lin(

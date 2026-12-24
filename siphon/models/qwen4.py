@@ -30,13 +30,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from siphon.quant import (
-    dequant_int4_g64_torch,
     eval_int4_g64_moe_chunk,
     int8_linear,
     pack_qwen4_layer_int4_g64_batch,
     quantize_int8_rowwise_np,
     qwen4_expert_layout,
-    slice_blob_u8,
 )
 from siphon.safetensors_io import SafetensorsModelReader, bf16_u16_to_f32
 from siphon.tpu_sync_pool import TpuSyncExpertPool, get_device, sync_device
@@ -1070,9 +1068,6 @@ class Qwen4Model(nn.Module):
         )
 
         p_path = Path(gguf_path)
-        slab_dir = Path(cache_dir) if cache_dir else (p_path.parent / ".siphon_qwen4_gguf_cache")
-        slab_dir.mkdir(parents=True, exist_ok=True)
-        slab_path = slab_dir / f"{p_path.stem}_experts.slab"
 
         def load_int8(name: str) -> Int8LinearWeights:
             q_np, s_np = reader.get_int8(name)

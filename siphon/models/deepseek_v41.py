@@ -26,7 +26,6 @@ import torch.nn.functional as F
 from siphon.gguf_io import GgufModelReader, dequant_raw_to_f32, ggml_row_bytes
 from siphon.quant import (
     eval_int4_g64_moe_chunk,
-    int4_g64_linear,
     qwen4_expert_layout,
 )
 from siphon.tpu_sync_pool import TpuSyncExpertPool, get_device, sync_device
@@ -536,19 +535,10 @@ class DeepSeekV41Model:
     def create_cache(self, max_ctx: int = 4096) -> DS4Cache:
         return DS4Cache(self.cfg, max_ctx, self.src_ratios, self.device)
 
-    def init_cache(self, max_ctx: int) -> DS4Cache:
-        return self.create_cache(max_ctx)
-
     def reset_telemetry(self) -> None:
         self.expert_pool.reset_telemetry()
         self.engram_table.ssd_reads = 0
         self.engram_table.cache_hits = 0
-
-    def telemetry_summary(self) -> str:
-        s = self.expert_pool.telemetry.summary()
-        if self.engram_table.enabled:
-            s += f" | engram[ssd_reads={self.engram_table.ssd_reads}, hits={self.engram_table.cache_hits}]"
-        return s
 
     @property
     def backend_name(self) -> str:
