@@ -1,0 +1,673 @@
+"""Quantization pack / dequantization kernels for Siphon (TorchTPU + NumPy).
+
+Supports:
+  - INT8 per-row symmetric quantization for dense trunk linear layers on TorchTPU.
+  - INT4-g64 (signed 4-bit packed nibbles + BF16 group-64 scales) for compact
+    expert packing across TPU HBM, tpu-sync Host DRAM, and SSD cold slabs.
+  - NVFP4 (FP4 E2M1 packed nibbles + FP8 E4M3FN group-16 scales + per-matrix outer scale),
+    matching thinkingmachines/Inkling-2-Mini (L0..19) and Muse-Glimmer NVFP4 losslessly.
+  - MXFP8 (FP8 E4M3FN weights + UE8M0 group-32 scales), matching Inkling-2-Mini (L20..23).
+  - MXFP4 (FP4 E2M1 packed nibbles + UE8M0 group-32 scales), matching Mistral 5
+    NemoChonk Nano, Qwen3.6 MXFP4, and DeepSeek-V4.1 natively.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Tuple
+
+import numpy as np
+import torch
+
+# 16-entry FP4 E2M1 lookup table (nibble bits: [sign(1) | exp(2) | mant(1)])
+E2M1_TABLE_NP = np.array(
+    [
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+        -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+    ],
+    dtype=np.float32,
+)
+
+
+def _build_e4m3_lut_np() -> np.ndarray:
+    """Build 256-entry FP8 E4M3FN lookup table matching NVIDIA/OCP E4M3FN."""
+    lut = np.zeros(256, dtype=np.float32)
+    for bits in range(256):
+        sign = -1.0 if (bits & 0x80) else 1.0
+        exp = (bits >> 3) & 0x0F
+        mant = bits & 0x07
+        if exp == 0:
+            val = (mant / 8.0) * (2.0 ** -6)
+        elif exp == 15 and mant == 7:
+            val = 0.0  # NaN -> safe zero
+        else:
+            val = (1.0 + mant / 8.0) * (2.0 ** (exp - 7))
+        lut[bits] = sign * val
+    return lut
+
+
+E4M3_TABLE_NP = _build_e4m3_lut_np()
+
+
+def _build_ue8m0_lut_np() -> np.ndarray:
+    """Build 256-entry UE8M0 power-of-two scale table (float32 bits = e << 23)."""
+    lut = np.zeros(256, dtype=np.float32)
+    for e in range(1, 255):
+        lut[e] = np.ldexp(1.0, e - 127)
+    return lut
+
+
+UE8M0_TABLE_NP = _build_ue8m0_lut_np()
+
+
+def align_up(n: int, align: int) -> int:
+    return ((n + align - 1) // align) * align
+
+
+def slice_blob_u8(blob_i32: torch.Tensor, byte_off: int, byte_len: int) -> torch.Tensor:
+    """Safely extract [..., byte_off : byte_off + byte_len] as uint8 from [..., rows, 128] int32 TorchTPU slot.
+
+    Supports both 2D [rows, 128] and 3D [K, rows, 128] blobs.
+    All layout offsets are 512-byte (1 row = 128 int32) aligned so slicing happens strictly
+    along the row dimension, avoiding cross-row reshape-slice views in TorchTPU.
+    """
+    assert byte_off % 512 == 0, f"byte_off={byte_off} must be 512-byte row aligned"
+    r0 = byte_off // 512
+    n_rows = (byte_len + 511) // 512
+    if blob_i32.ndim == 2:
+        sub_2d = blob_i32[r0 : r0 + n_rows].clone()  # [n_rows, 128] int32
+        if byte_len == n_rows * 512:
+            return sub_2d.view(torch.uint8).reshape(-1)
+        n_words = (byte_len + 3) // 4
+        idx = torch.arange(n_words, dtype=torch.long, device=blob_i32.device)
+        sub_u8 = sub_2d.reshape(-1).index_select(0, idx).view(torch.uint8)
+        return sub_u8 if sub_u8.numel() == byte_len else sub_u8[:byte_len].clone()
+    elif blob_i32.ndim == 3:
+        k = blob_i32.shape[0]
+        sub_3d = blob_i32[:, r0 : r0 + n_rows, :].clone()  # [K, n_rows, 128] int32
+        if byte_len == n_rows * 512:
+            return sub_3d.view(torch.uint8).reshape(k, -1)
+        n_words = (byte_len + 3) // 4
+        idx = torch.arange(n_words, dtype=torch.long, device=blob_i32.device)
+        sub_u8 = sub_3d.reshape(k, -1).index_select(1, idx).view(torch.uint8)
+        return sub_u8 if sub_u8.shape[-1] == byte_len else sub_u8[:, :byte_len].clone()
+    raise ValueError(f"Expected 2D or 3D blob, got shape {tuple(blob_i32.shape)}")
+
+
+def slice_blob_f32(blob_i32: torch.Tensor, word_off: int, count: int) -> torch.Tensor:
+    """Safely extract `count` float32 scalars from row 0 of [rows, 128] or [K, rows, 128] int32 on TorchTPU."""
+    assert word_off + count <= 128
+    if blob_i32.ndim == 2:
+        return blob_i32[0, word_off : word_off + count].clone().view(torch.float32)
+    elif blob_i32.ndim == 3:
+        return blob_i32[:, 0, word_off : word_off + count].clone().view(torch.float32)
+    raise ValueError(f"Expected 2D or 3D blob, got shape {tuple(blob_i32.shape)}")
+
+
+def fetch_single_blob(hbm_pool: torch.Tensor, sid: int) -> torch.Tensor:
+    """Fetch a single slot [rows, 128] via dynamic index_select (avoids per-sid XLA recompilation)."""
+    idx = torch.tensor([int(sid)], dtype=torch.long, device=hbm_pool.device)
+    return hbm_pool.index_select(0, idx).squeeze(0)
+
+
+def eval_int4_g64_experts_decode(
+    hbm_pool: torch.Tensor,
+    slot_ids: list[int] | torch.Tensor,
+    x_b: torch.Tensor,
+    top_w_f: torch.Tensor,
+    layout: dict,
+    swiglu_limit: float = 0.0,
+) -> torch.Tensor:
+    """Batched K-expert INT4-g64 SwiGLU evaluation for T=1 decode (single static XLA graph)."""
+    import torch.nn.functional as F
+
+    if not isinstance(slot_ids, torch.Tensor):
+        slot_ids = torch.tensor(slot_ids, dtype=torch.long, device=hbm_pool.device)
+    D, I = int(layout["hidden_size"]), int(layout["inter_size"])
+    blobs = hbm_pool.index_select(0, slot_ids)  # [K, rows, 128]
+    gu = dequant_int4_g64_torch(
+        slice_blob_u8(blobs, layout["gu_p_off"], layout["gu_p_bytes"]),
+        slice_blob_u8(blobs, layout["gu_s_off"], layout["gu_s_bytes"]),
+        2 * I,
+        D,
+    )  # [K, 2*I, D] bf16
+    gu_out = torch.einsum("kid,d->ki", gu, x_b).to(torch.float32)  # [K, 2*I]
+    g, u = gu_out[:, :I], gu_out[:, I:]
+    if swiglu_limit > 0.0:
+        g = torch.clamp(g, max=swiglu_limit)
+        u = torch.clamp(u, min=-swiglu_limit, max=swiglu_limit)
+    act_f = F.silu(g) * u
+    if layout.get("sxd_bytes", 0) > 0:
+        inv_sxd = slice_blob_u8(blobs, layout["sxd_off"], layout["sxd_bytes"]).view(torch.float32).reshape(-1, I)
+        act_f = act_f * inv_sxd
+    act = act_f.to(torch.bfloat16)  # [K, I]
+    dn = dequant_int4_g64_torch(
+        slice_blob_u8(blobs, layout["dn_p_off"], layout["dn_p_bytes"]),
+        slice_blob_u8(blobs, layout["dn_s_off"], layout["dn_s_bytes"]),
+        D,
+        I,
+    )  # [K, D, I] bf16
+    dn_out = torch.einsum("kdi,ki->kd", dn, act).to(torch.float32)  # [K, D]
+    return torch.einsum("k,kd->d", top_w_f, dn_out)
+
+
+def eval_int4_g64_moe_chunk(
+    hbm_pool: torch.Tensor,
+    x_moe: torch.Tensor,
+    slot_mat: list[list[int]],
+    top_w: torch.Tensor,
+    layout: dict,
+    chunk_k: int,
+    swiglu_limit: float = 0.0,
+) -> torch.Tensor:
+    """Fixed-chunk K-batched INT4-g64 SwiGLU MoE evaluator (static XLA shapes for both prefill & decode)."""
+    import torch.nn.functional as F
+
+    T, D = x_moe.shape
+    I = int(layout["inter_size"])
+    x_b_all = x_moe.to(torch.bfloat16)  # [T, D]
+    top_w_f = top_w.to(torch.float32)  # [T, K]
+    dev = x_moe.device
+
+    if T == 1 and chunk_k > 1:
+        return eval_int4_g64_experts_decode(
+            hbm_pool, slot_mat[0], x_b_all[0], top_w_f[0], layout, swiglu_limit=swiglu_limit
+        ).unsqueeze(0)
+
+    by_slot: dict[int, list[tuple[int, int]]] = {}
+    for t in range(T):
+        for k, sid in enumerate(slot_mat[t]):
+            by_slot.setdefault(sid, []).append((t, k))
+
+    top_w_np = top_w_f.cpu().numpy()
+    unique_items = list(by_slot.items())
+    out = torch.zeros((T, D), dtype=torch.float32, device=dev)
+    for c0 in range(0, len(unique_items), chunk_k):
+        chunk = unique_items[c0 : c0 + chunk_k]
+        sids = [sid for sid, _ in chunk]
+        w_np = np.zeros((chunk_k, T), dtype=np.float32)
+        for idx_in_c, (_, pairs) in enumerate(chunk):
+            for t_i, k_i in pairs:
+                w_np[idx_in_c, t_i] += top_w_np[t_i, k_i]
+        while len(sids) < chunk_k:
+            sids.append(sids[0])
+        idx_t = torch.tensor(sids, dtype=torch.long, device=dev)
+        blobs = hbm_pool.index_select(0, idx_t)  # [chunk_k, rows, 128]
+        gu = dequant_int4_g64_torch(
+            slice_blob_u8(blobs, layout["gu_p_off"], layout["gu_p_bytes"]),
+            slice_blob_u8(blobs, layout["gu_s_off"], layout["gu_s_bytes"]),
+            2 * I,
+            D,
+        )  # [chunk_k, 2*I, D]
+        gu_out = torch.einsum("kid,td->kti", gu, x_b_all).to(torch.float32)
+        g, u = gu_out[..., :I], gu_out[..., I:]
+        if swiglu_limit > 0.0:
+            g = torch.clamp(g, max=swiglu_limit)
+            u = torch.clamp(u, min=-swiglu_limit, max=swiglu_limit)
+        act_f = F.silu(g) * u
+        if layout.get("sxd_bytes", 0) > 0:
+            inv_sxd = slice_blob_u8(blobs, layout["sxd_off"], layout["sxd_bytes"]).view(torch.float32).reshape(chunk_k, 1, I)
+            act_f = act_f * inv_sxd
+        act = act_f.to(torch.bfloat16)
+        dn = dequant_int4_g64_torch(
+            slice_blob_u8(blobs, layout["dn_p_off"], layout["dn_p_bytes"]),
+            slice_blob_u8(blobs, layout["dn_s_off"], layout["dn_s_bytes"]),
+            D,
+            I,
+        )
+        ye = torch.einsum("kdi,kti->ktd", dn, act).to(torch.float32)
+        w_t = torch.from_numpy(w_np).to(dev)
+        out = out + torch.einsum("kt,ktd->td", w_t, ye)
+        del blobs, gu, gu_out, g, u, act, dn, ye, w_t, idx_t
+        sync_stride = max(1, 8 // chunk_k)
+        if dev.type == "tpu" and len(unique_items) > chunk_k and (((c0 // chunk_k) + 1) % sync_stride == 0):
+            torch.accelerator.synchronize()
+    return out
+
+
+def slot_shape_for_bytes(num_bytes: int) -> Tuple[int, int]:
+    """Return TPU v5e tile-aligned (rows, 128) int32 shape holding >= num_bytes.
+
+    On TPU v5e, native 32-bit tile geometry is (8, 128) = 4096 bytes.
+    Keeping rows % 8 == 0 ensures zero layout padding so tpu-sync's
+    major-dimension byte slicing maps 1:1 to HBM slots.
+    """
+    n_words = align_up(num_bytes, 4) // 4
+    rows = align_up(math.ceil(n_words / 128), 8)
+    return (rows, 128)
+
+
+# ---------------------------------------------------------------------------
+# INT8 per-row quantization (dense trunk weights)
+# ---------------------------------------------------------------------------
+
+def quantize_int8_rowwise_np(w_f32: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Quantize [out, in] float array to (int8 [out, in], float32 scale [out])."""
+    w = np.asarray(w_f32, dtype=np.float32)
+    amax = np.max(np.abs(w), axis=-1, keepdims=True)
+    scale = np.where(amax > 0.0, amax / 127.0, 1.0).astype(np.float32)
+    q = np.clip(np.rint(w / scale), -127, 127).astype(np.int8)
+    return np.ascontiguousarray(q), np.ascontiguousarray(scale.squeeze(-1))
+
+
+def int8_linear(x: torch.Tensor, w_q: torch.Tensor, w_scale: torch.Tensor) -> torch.Tensor:
+    """Compute x @ (w_q * w_scale[:, None]).T on TorchTPU in bf16/fp32."""
+    x_bf16 = x.to(torch.bfloat16)
+    w_bf16 = w_q.to(torch.bfloat16)
+    y = torch.matmul(x_bf16, w_bf16.transpose(-1, -2)).to(torch.float32)
+    return y * w_scale.to(torch.float32)
+
+
+# ---------------------------------------------------------------------------
+# INT4-g64 symmetric quantization (generic packed expert blobs)
+# ---------------------------------------------------------------------------
+
+def quantize_int4_g64_np(w_f32: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Quantize 2D matrix [rows, cols] (cols % 64 == 0) to INT4-g64.
+
+    Returns:
+      packed_u8: [rows, cols // 2] uint8 (lo nibble = even col, hi nibble = odd col; biased by +8)
+      scales_u16: [rows, cols // 64] uint16 (raw BF16 bit patterns)
+    """
+    w = np.asarray(w_f32, dtype=np.float32)
+    rows, cols = w.shape
+    assert cols % 64 == 0, f"cols={cols} must be divisible by 64"
+    g = cols // 64
+    wg = w.reshape(rows, g, 64)
+    amax = np.max(np.abs(wg), axis=-1, keepdims=True)
+    scale = np.where(amax > 0.0, amax / 7.0, 1.0).astype(np.float32)
+    q = np.clip(np.rint(wg / scale), -8, 7).astype(np.int8).reshape(rows, cols)
+    u = (q.astype(np.int16) + 8).astype(np.uint8)
+    packed = (u[:, 0::2] & 0x0F) | ((u[:, 1::2] & 0x0F) << 4)
+    s_u32 = scale.squeeze(-1).view(np.uint32)
+    s_u16 = (
+        (s_u32 + np.uint32(0x7FFF) + ((s_u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)
+    ).astype(np.uint16)
+    return np.ascontiguousarray(packed), np.ascontiguousarray(s_u16)
+
+
+def qwen4_expert_layout(hidden_size: int, inter_size: int) -> dict:
+    """Compute exact byte offsets for one INT4-g64 (gate_up [2*I, D], down [D, I]) expert blob."""
+    return pair_int4_g64_layout(2 * inter_size, hidden_size, hidden_size, inter_size)
+
+
+def pair_int4_g64_layout(
+    m1_rows: int, m1_cols: int, m2_rows: int, m2_cols: int, with_inv_sxd: bool = False
+) -> dict:
+    """Generic INT4-g64 2-matrix expert layout (512-byte row aligned for TorchTPU)."""
+    gu_p_bytes = m1_rows * (m1_cols // 2)
+    gu_s_bytes = m1_rows * (m1_cols // 64) * 2
+    dn_p_bytes = m2_rows * (m2_cols // 2)
+    dn_s_bytes = m2_rows * (m2_cols // 64) * 2
+    sxd_bytes = (m2_cols * 4) if with_inv_sxd else 0
+    off = 0
+    gu_p_off = off; off = align_up(off + gu_p_bytes, 512)
+    gu_s_off = off; off = align_up(off + gu_s_bytes, 512)
+    dn_p_off = off; off = align_up(off + dn_p_bytes, 512)
+    dn_s_off = off; off = align_up(off + dn_s_bytes, 512)
+    sxd_off = off
+    if sxd_bytes > 0:
+        off = align_up(off + sxd_bytes, 512)
+    rows, cols = slot_shape_for_bytes(off)
+    return {
+        "gu_p_off": gu_p_off,
+        "gu_p_bytes": gu_p_bytes,
+        "gu_s_off": gu_s_off,
+        "gu_s_bytes": gu_s_bytes,
+        "dn_p_off": dn_p_off,
+        "dn_p_bytes": dn_p_bytes,
+        "dn_s_off": dn_s_off,
+        "dn_s_bytes": dn_s_bytes,
+        "sxd_off": sxd_off,
+        "sxd_bytes": sxd_bytes,
+        "total_bytes": off,
+        "slot_shape": (rows, cols),
+        "m1_rows": m1_rows,
+        "m1_cols": m1_cols,
+        "m2_rows": m2_rows,
+        "m2_cols": m2_cols,
+        "hidden_size": m1_cols,
+        "inter_size": m2_cols,
+    }
+
+
+def pack_qwen4_expert_int4_g64(
+    gate_up_f32: np.ndarray,
+    down_f32: np.ndarray,
+    layout: dict,
+) -> np.ndarray:
+    """Pack one INT4-g64 expert (gate_up, down) into int32 [slot_rows, 128]."""
+    gu_p, gu_s = quantize_int4_g64_np(gate_up_f32)
+    dn_p, dn_s = quantize_int4_g64_np(down_f32)
+    slot_rows, slot_cols = layout["slot_shape"]
+    buf = np.zeros(slot_rows * slot_cols * 4, dtype=np.uint8)
+    buf[layout["gu_p_off"] : layout["gu_p_off"] + layout["gu_p_bytes"]] = gu_p.reshape(-1)
+    buf[layout["gu_s_off"] : layout["gu_s_off"] + layout["gu_s_bytes"]] = gu_s.view(np.uint8).reshape(-1)
+    buf[layout["dn_p_off"] : layout["dn_p_off"] + layout["dn_p_bytes"]] = dn_p.reshape(-1)
+    buf[layout["dn_s_off"] : layout["dn_s_off"] + layout["dn_s_bytes"]] = dn_s.view(np.uint8).reshape(-1)
+    return buf.view(np.int32).reshape(slot_rows, slot_cols)
+
+
+def pack_qwen4_layer_int4_g64_batch(
+    gate_up_all: np.ndarray,
+    down_all: np.ndarray,
+    layout: dict,
+) -> np.ndarray:
+    """Vectorized pack of [E, m1_rows, m1_cols] + [E, m2_rows, m2_cols] -> int32 [E, slot_rows, 128]."""
+    E = gate_up_all.shape[0]
+    slot_rows, slot_cols = layout["slot_shape"]
+    slot_bytes = slot_rows * slot_cols * 4
+
+    def _quant_batch(w: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        w = np.asarray(w, dtype=np.float32)
+        b, r, c = w.shape
+        g = c // 64
+        wg = w.reshape(b, r, g, 64)
+        amax = np.max(np.abs(wg), axis=-1, keepdims=True)
+        scale = np.where(amax > 0.0, amax / 7.0, 1.0).astype(np.float32)
+        q = np.clip(np.rint(wg / scale), -8, 7).astype(np.int8).reshape(b, r, c)
+        u = (q.astype(np.int16) + 8).astype(np.uint8)
+        packed = (u[:, :, 0::2] & 0x0F) | ((u[:, :, 1::2] & 0x0F) << 4)
+        s_u32 = scale.squeeze(-1).view(np.uint32)
+        s_u16 = (
+            (s_u32 + np.uint32(0x7FFF) + ((s_u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)
+        ).astype(np.uint16)
+        return np.ascontiguousarray(packed), np.ascontiguousarray(s_u16)
+
+    gu_p, gu_s = _quant_batch(gate_up_all)
+    dn_p, dn_s = _quant_batch(down_all)
+
+    buf = np.zeros((E, slot_bytes), dtype=np.uint8)
+    buf[:, layout["gu_p_off"] : layout["gu_p_off"] + layout["gu_p_bytes"]] = gu_p.reshape(E, -1)
+    buf[:, layout["gu_s_off"] : layout["gu_s_off"] + layout["gu_s_bytes"]] = gu_s.view(np.uint8).reshape(E, -1)
+    buf[:, layout["dn_p_off"] : layout["dn_p_off"] + layout["dn_p_bytes"]] = dn_p.reshape(E, -1)
+    buf[:, layout["dn_s_off"] : layout["dn_s_off"] + layout["dn_s_bytes"]] = dn_s.view(np.uint8).reshape(E, -1)
+    return buf.view(np.int32).reshape(E, slot_rows, slot_cols)
+
+
+def dequant_int4_g64_torch(
+    packed_u8: torch.Tensor,
+    scales_u8: torch.Tensor,
+    rows: int,
+    cols: int,
+) -> torch.Tensor:
+    """Dequantize [..., rows*cols//2] uint8 + [..., rows*(cols//64)*2] uint8 (BF16 scales) -> bf16 [..., rows, cols]."""
+    batch_shape = packed_u8.shape[:-1]
+    p = packed_u8.reshape(*batch_shape, rows, cols // 2)
+    lo = (p & 0x0F).to(torch.int8) - 8
+    hi = ((p >> 4) & 0x0F).to(torch.int8) - 8
+    w_i8 = torch.stack([lo, hi], dim=-1).reshape(*batch_shape, rows, cols // 64, 64)
+    s_bf16 = scales_u8.contiguous().view(torch.bfloat16).reshape(*batch_shape, rows, cols // 64, 1)
+    return (w_i8.to(torch.bfloat16) * s_bf16).reshape(*batch_shape, rows, cols)
+
+
+def int4_g64_linear(
+    x: torch.Tensor,
+    packed_u8: torch.Tensor,
+    scales_u8: torch.Tensor,
+    rows: int,
+    cols: int,
+) -> torch.Tensor:
+    """Compute x @ dequant(INT4-g64).T on TorchTPU in bf16/fp32 (for compact HBM dense trunk)."""
+    w = dequant_int4_g64_torch(packed_u8, scales_u8, rows, cols)
+    return torch.matmul(x.to(torch.bfloat16), w.transpose(-1, -2)).to(torch.float32)
+
+
+# ---------------------------------------------------------------------------
+# Branchless TorchTPU VPU bit-decoders (E2M1, FP8 E4M3FN, UE8M0)
+# ---------------------------------------------------------------------------
+
+def _e2m1_nibbles_to_bf16(nibbles_u8: torch.Tensor) -> torch.Tensor:
+    """Branchless bit-exact FP4 E2M1 decode -> bfloat16 (zero LUT gathers on TPU VPU)."""
+    n = nibbles_u8.to(torch.int32)
+    sign_bits = (n & 8) << 28
+    mag = n & 7
+    norm_bits = (((mag >> 1) + 126) << 23) | ((mag & 1) << 22)
+    mag_bits = torch.where(mag < 2, mag * 0x3F000000, norm_bits)
+    return (sign_bits | mag_bits).view(torch.float32).to(torch.bfloat16)
+
+
+def _e4m3_u8_to_bf16(u8: torch.Tensor) -> torch.Tensor:
+    """Native FP8 E4M3FN bitcast -> bfloat16 (zero LUT gathers on TPU VPU)."""
+    vals = u8.contiguous().view(torch.float8_e4m3fn).to(torch.bfloat16)
+    return torch.where((u8 & 0x7F) == 0x7F, torch.zeros_like(vals), vals)
+
+
+def _ue8m0_u8_to_bf16(u8: torch.Tensor) -> torch.Tensor:
+    """Bit-exact UE8M0 power-of-two decode -> bfloat16 (zero LUT gathers on TPU VPU)."""
+    e = u8.to(torch.int32)
+    valid = (e > 0) & (e < 255)
+    bits = torch.where(valid, e << 23, torch.zeros_like(e))
+    return bits.view(torch.float32).to(torch.bfloat16)
+
+
+# ---------------------------------------------------------------------------
+# NVFP4 (E2M1 nibbles + E4M3FN group-16 scales + outer scale) for Inkling-2-Mini
+# ---------------------------------------------------------------------------
+
+def inkling2_expert_layout(hidden_size: int, inter_size: int) -> dict:
+    """Compute exact 512-byte row-aligned byte offsets for one native NVFP4 Inkling-2-Mini expert blob."""
+    hdr_bytes = 512
+    w13_p_bytes = (2 * inter_size) * (hidden_size // 2)
+    w13_s_bytes = (2 * inter_size) * (hidden_size // 16)
+    w2_p_bytes = hidden_size * (inter_size // 2)
+    w2_s_bytes = hidden_size * (inter_size // 16)
+    off = hdr_bytes
+    w13_p_off = off; off = align_up(off + w13_p_bytes, 512)
+    w13_s_off = off; off = align_up(off + w13_s_bytes, 512)
+    w2_p_off = off; off = align_up(off + w2_p_bytes, 512)
+    w2_s_off = off; off = align_up(off + w2_s_bytes, 512)
+    rows, cols = slot_shape_for_bytes(off)
+    return {
+        "hdr_bytes": hdr_bytes,
+        "w13_p_off": w13_p_off,
+        "w13_p_bytes": w13_p_bytes,
+        "w13_s_off": w13_s_off,
+        "w13_s_bytes": w13_s_bytes,
+        "w2_p_off": w2_p_off,
+        "w2_p_bytes": w2_p_bytes,
+        "w2_s_off": w2_s_off,
+        "w2_s_bytes": w2_s_bytes,
+        "total_bytes": off,
+        "slot_shape": (rows, cols),
+        "hidden_size": hidden_size,
+        "inter_size": inter_size,
+    }
+
+
+def pack_inkling2_expert_nvfp4(
+    w13_packed_u8: np.ndarray,
+    w13_scale_u8: np.ndarray,
+    w13_outer: float,
+    w2_packed_u8: np.ndarray,
+    w2_scale_u8: np.ndarray,
+    w2_outer: float,
+    layout: dict,
+) -> np.ndarray:
+    """Pack one native HF NVFP4 Inkling-2-Mini expert into int32 [slot_rows, 128]."""
+    slot_rows, slot_cols = layout["slot_shape"]
+    buf = np.zeros(slot_rows * slot_cols * 4, dtype=np.uint8)
+    hdr = np.array([w13_outer, w2_outer, 0.0, 0.0], dtype=np.float32)
+    buf[0:16] = hdr.view(np.uint8)
+    for key_off, arr in (
+        ("w13_p_off", w13_packed_u8),
+        ("w13_s_off", w13_scale_u8),
+        ("w2_p_off", w2_packed_u8),
+        ("w2_s_off", w2_scale_u8),
+    ):
+        flat = np.ascontiguousarray(arr).view(np.uint8).reshape(-1)
+        off = layout[key_off]
+        buf[off : off + flat.size] = flat
+    return buf.view(np.int32).reshape(slot_rows, slot_cols)
+
+
+def dequant_nvfp4_torch(
+    packed_u8: torch.Tensor,
+    scales_u8: torch.Tensor,
+    outer_scale: torch.Tensor,
+    rows: int,
+    cols: int,
+) -> torch.Tensor:
+    """Dequantize NVFP4 tensor on TorchTPU to bfloat16 [..., rows, cols]."""
+    batch_shape = packed_u8.shape[:-1]
+    p = packed_u8.reshape(*batch_shape, rows, cols // 2)
+    lo = _e2m1_nibbles_to_bf16(p & 0x0F)
+    hi = _e2m1_nibbles_to_bf16((p >> 4) & 0x0F)
+    w = torch.stack([lo, hi], dim=-1).reshape(*batch_shape, rows, cols // 16, 16)
+    sc_blk = _e4m3_u8_to_bf16(scales_u8).reshape(*batch_shape, rows, cols // 16, 1)
+    outer = outer_scale.to(torch.bfloat16).reshape(*batch_shape, 1, 1, 1)
+    return (w * (sc_blk * outer)).reshape(*batch_shape, rows, cols)
+
+
+# ---------------------------------------------------------------------------
+# MXFP8 (FP8 E4M3FN weights + UE8M0 group-32 scales) for Inkling-2-Mini L20..23
+# ---------------------------------------------------------------------------
+
+def inkling2_mxfp8_expert_layout(hidden_size: int, inter_size: int) -> dict:
+    """Compute exact 512-byte row-aligned byte offsets for one native MXFP8 Inkling-2-Mini expert blob."""
+    w13_w_bytes = (2 * inter_size) * hidden_size
+    w13_s_bytes = (2 * inter_size) * (hidden_size // 32)
+    w2_w_bytes = hidden_size * inter_size
+    w2_s_bytes = hidden_size * (inter_size // 32)
+    off = 0
+    w13_w_off = off; off = align_up(off + w13_w_bytes, 512)
+    w13_s_off = off; off = align_up(off + w13_s_bytes, 512)
+    w2_w_off = off; off = align_up(off + w2_w_bytes, 512)
+    w2_s_off = off; off = align_up(off + w2_s_bytes, 512)
+    rows, cols = slot_shape_for_bytes(off)
+    return {
+        "w13_w_off": w13_w_off,
+        "w13_w_bytes": w13_w_bytes,
+        "w13_s_off": w13_s_off,
+        "w13_s_bytes": w13_s_bytes,
+        "w2_w_off": w2_w_off,
+        "w2_w_bytes": w2_w_bytes,
+        "w2_s_off": w2_s_off,
+        "w2_s_bytes": w2_s_bytes,
+        "total_bytes": off,
+        "slot_shape": (rows, cols),
+        "hidden_size": hidden_size,
+        "inter_size": inter_size,
+    }
+
+
+def pack_inkling2_expert_mxfp8(
+    w13_w_u8: np.ndarray,
+    w13_s_u8: np.ndarray,
+    w2_w_u8: np.ndarray,
+    w2_s_u8: np.ndarray,
+    layout: dict,
+) -> np.ndarray:
+    """Pack one native HF MXFP8 Inkling-2-Mini expert into int32 [slot_rows, 128]."""
+    slot_rows, slot_cols = layout["slot_shape"]
+    buf = np.zeros(slot_rows * slot_cols * 4, dtype=np.uint8)
+    for key_off, arr in (
+        ("w13_w_off", w13_w_u8),
+        ("w13_s_off", w13_s_u8),
+        ("w2_w_off", w2_w_u8),
+        ("w2_s_off", w2_s_u8),
+    ):
+        flat = np.ascontiguousarray(arr).view(np.uint8).reshape(-1)
+        off = layout[key_off]
+        buf[off : off + flat.size] = flat
+    return buf.view(np.int32).reshape(slot_rows, slot_cols)
+
+
+def dequant_mxfp8_torch(
+    weights_u8: torch.Tensor,
+    scales_ue8m0_u8: torch.Tensor,
+    rows: int,
+    cols: int,
+) -> torch.Tensor:
+    """Dequantize MXFP8 tensor on TorchTPU to bfloat16 [..., rows, cols]."""
+    batch_shape = weights_u8.shape[:-1]
+    w = _e4m3_u8_to_bf16(weights_u8).reshape(*batch_shape, rows, cols // 32, 32)
+    sc = _ue8m0_u8_to_bf16(scales_ue8m0_u8).reshape(*batch_shape, rows, cols // 32, 1)
+    return (w * sc).reshape(*batch_shape, rows, cols)
+
+
+# ---------------------------------------------------------------------------
+# MXFP4 (FP4 E2M1 nibbles + UE8M0 group-32 scales) for NemoChonk / Qwen3.6
+# ---------------------------------------------------------------------------
+
+def pair_mxfp4_layout(
+    m1_rows: int, m1_cols: int, m2_rows: int, m2_cols: int
+) -> dict:
+    """Compute exact 512-byte row-aligned byte offsets for one native MXFP4 2-matrix expert blob."""
+    w1_p_bytes = m1_rows * (m1_cols // 2)
+    w1_s_bytes = m1_rows * (m1_cols // 32)
+    w2_p_bytes = m2_rows * (m2_cols // 2)
+    w2_s_bytes = m2_rows * (m2_cols // 32)
+    off = 0
+    w1_p_off = off; off = align_up(off + w1_p_bytes, 512)
+    w1_s_off = off; off = align_up(off + w1_s_bytes, 512)
+    w2_p_off = off; off = align_up(off + w2_p_bytes, 512)
+    w2_s_off = off; off = align_up(off + w2_s_bytes, 512)
+    rows, cols = slot_shape_for_bytes(off)
+    return {
+        "w1_p_off": w1_p_off,
+        "w1_p_bytes": w1_p_bytes,
+        "w1_s_off": w1_s_off,
+        "w1_s_bytes": w1_s_bytes,
+        "w2_p_off": w2_p_off,
+        "w2_p_bytes": w2_p_bytes,
+        "w2_s_off": w2_s_off,
+        "w2_s_bytes": w2_s_bytes,
+        "total_bytes": off,
+        "slot_shape": (rows, cols),
+        "m1_rows": m1_rows,
+        "m1_cols": m1_cols,
+        "m2_rows": m2_rows,
+        "m2_cols": m2_cols,
+    }
+
+
+def pack_pair_mxfp4(
+    w1_p_u8: np.ndarray,
+    w1_s_u8: np.ndarray,
+    w2_p_u8: np.ndarray,
+    w2_s_u8: np.ndarray,
+    layout: dict,
+) -> np.ndarray:
+    """Pack one native MXFP4 2-matrix expert into int32 [slot_rows, 128]."""
+    slot_rows, slot_cols = layout["slot_shape"]
+    buf = np.zeros(slot_rows * slot_cols * 4, dtype=np.uint8)
+    for key_off, arr in (
+        ("w1_p_off", w1_p_u8),
+        ("w1_s_off", w1_s_u8),
+        ("w2_p_off", w2_p_u8),
+        ("w2_s_off", w2_s_u8),
+    ):
+        flat = np.ascontiguousarray(arr).view(np.uint8).reshape(-1)
+        off = layout[key_off]
+        buf[off : off + flat.size] = flat
+    return buf.view(np.int32).reshape(slot_rows, slot_cols)
+
+
+def dequant_mxfp4_torch(
+    packed_u8: torch.Tensor,
+    scales_ue8m0_u8: torch.Tensor,
+    rows: int,
+    cols: int,
+    split_half_nibbles: bool = False,
+) -> torch.Tensor:
+    """Dequantize MXFP4 tensor on TorchTPU to bfloat16 [..., rows, cols].
+
+    Args:
+      split_half_nibbles: If False (safetensors/OCP), lo=even col, hi=odd col.
+        If True (GGML GGML_TYPE_MXFP4), within each 32-elem block (16 bytes),
+        bytes 0..15 lo nibbles are elems 0..15 and hi nibbles are elems 16..31.
+    """
+    batch_shape = packed_u8.shape[:-1]
+    if split_half_nibbles:
+        p = packed_u8.reshape(*batch_shape, rows, cols // 32, 16)
+        lo = _e2m1_nibbles_to_bf16(p & 0x0F)
+        hi = _e2m1_nibbles_to_bf16((p >> 4) & 0x0F)
+        w = torch.cat([lo, hi], dim=-1)  # [..., rows, cols // 32, 32]
+    else:
+        p = packed_u8.reshape(*batch_shape, rows, cols // 2)
+        lo = _e2m1_nibbles_to_bf16(p & 0x0F)
+        hi = _e2m1_nibbles_to_bf16((p >> 4) & 0x0F)
+        w = torch.stack([lo, hi], dim=-1).reshape(*batch_shape, rows, cols // 32, 32)
+    sc = _ue8m0_u8_to_bf16(scales_ue8m0_u8).reshape(*batch_shape, rows, cols // 32, 1)
+    return (w * sc).reshape(*batch_shape, rows, cols)

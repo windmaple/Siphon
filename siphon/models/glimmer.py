@@ -1,0 +1,433 @@
+"""Meta Muse-Glimmer 1.5 30B (glimmer) in PyTorch + TorchTPU + google/tpu-sync.
+
+Implements Meta Muse-Glimmer 1.5 30B (52-layer dense 30B transformer) on a single 16 GiB TPU v5e-1:
+  - D=6656, I=19968, 32 Q heads / 2 KV heads (head_dim=128)
+  - Hybrid SWA-2048 (interleaved RoPE, base=500000) + Full Attention (NoPE)
+  - Per-head Q/K RMSNorm (eps=1e-5), sigmoid `attn_gate`, post-attn & post-FFN RMSNorm (eps=1e-8)
+  - Final logit scale + logit softcap 20.0
+  - Dense 30B SwiGLU FFN (~11 GB in INT4-g64) sliced into 6 equal slabs per layer (312 slabs total)
+    and streamed between TPU HBM and tpu-sync Host DRAM via TpuSyncExpertPool!
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from pathlib import Path
+import time
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from siphon.gguf_io import GgufModelReader
+from siphon.quant import (
+    dequant_int4_g64_torch,
+    fetch_single_blob,
+    int8_linear,
+    pair_int4_g64_layout,
+    slice_blob_u8,
+)
+from siphon.tpu_sync_pool import TpuSyncExpertPool, get_device, sync_device
+
+
+@dataclass
+class GlimmerConfig:
+    hidden_size: int = 6656
+    intermediate_size: int = 19968
+    num_hidden_layers: int = 52
+    vocab_size: int = 202048
+    num_attention_heads: int = 32
+    num_key_value_heads: int = 2
+    head_dim: int = 128
+    sliding_window: int = 2048
+    rms_eps: float = 1e-5
+    post_norm_eps: float = 1e-8
+    rope_base: float = 500000.0
+    logit_softcap: float = 20.0
+    logit_scale: float = 1.0
+    eos_token_id: int = 200001
+    eot_token_id: int = 200008
+    sw_pattern: Tuple[int, ...] = tuple(1 if (i + 1) % 4 != 0 else 0 for i in range(52))
+    ffn_slices: int = 6  # 19968 / 6 = 3328 (divisible by 64!)
+
+    @classmethod
+    def from_gguf(cls, reader: GgufModelReader) -> "GlimmerConfig":
+        m = reader.meta
+        arch = reader.arch or "glimmer"
+        def g(k: str, default):
+            return m.get(f"{arch}.{k}", m.get(k, default))
+
+        n_layers = int(g("block_count", 52))
+        n_embd = int(g("embedding_length", 6656))
+        n_ff = int(g("feed_forward_length", 19968))
+        n_head = int(g("attention.head_count", 32))
+        n_kv = int(g("attention.head_count_kv", 2))
+        hd = int(g("attention.key_length", 128))
+        sw = int(g("attention.sliding_window", 2048))
+        rms_eps = float(g("attention.layer_norm_rms_epsilon", 1e-5))
+        rope_base = float(g("rope.freq_base", 500000.0))
+        softcap = float(g("final_logit_softcapping", 20.0))
+        lscale = float(g("logit_scale", 1.0))
+        vocab = int(reader.tensors["token_embd.weight"].dims[1])
+        eos = int(m.get("tokenizer.ggml.eos_token_id", 200001))
+        eot = int(m.get("tokenizer.ggml.eot_token_id", 200008))
+
+        raw_sw = g("attention.sliding_window_pattern", None)
+        if raw_sw is not None and len(raw_sw) == n_layers:
+            sw_pat = tuple(int(x) for x in raw_sw)
+        else:
+            # Default Glimmer pattern: 3 local + 1 global
+            sw_pat = tuple(1 if (i + 1) % 4 != 0 else 0 for i in range(n_layers))
+
+        # Pick ffn_slices dividing n_ff evenly with slice_i % 64 == 0
+        ffn_slices = 6
+        for cand in (6, 4, 8, 2, 1):
+            if n_ff % cand == 0 and (n_ff // cand) % 64 == 0:
+                ffn_slices = cand
+                break
+
+        return cls(
+            hidden_size=n_embd,
+            intermediate_size=n_ff,
+            num_hidden_layers=n_layers,
+            vocab_size=vocab,
+            num_attention_heads=n_head,
+            num_key_value_heads=n_kv,
+            head_dim=hd,
+            sliding_window=sw,
+            rms_eps=rms_eps,
+            post_norm_eps=1e-8,
+            rope_base=rope_base,
+            logit_softcap=softcap,
+            logit_scale=lscale,
+            eos_token_id=eos,
+            eot_token_id=eot,
+            sw_pattern=sw_pat,
+            ffn_slices=ffn_slices,
+        )
+
+
+def _rms_norm(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
+    xf = x.to(torch.float32)
+    return xf * torch.rsqrt(torch.mean(xf * xf, dim=-1, keepdim=True) + eps) * w.to(torch.float32)
+
+
+def _apply_interleaved_rope(x: torch.Tensor, positions: torch.Tensor, rope_base: float) -> torch.Tensor:
+    """Interleaved (even/odd pair) RoPE matching glimmer_kernels.cuh."""
+    D = x.shape[-1]
+    idx = torch.arange(0, D, 2, dtype=torch.float32, device=x.device)
+    freqs = 1.0 / (rope_base ** (idx / float(D)))
+    angles = positions.to(torch.float32).unsqueeze(-1) * freqs.unsqueeze(0)  # [T, D//2]
+    cos = torch.cos(angles).unsqueeze(1)  # [T, 1, D//2]
+    sin = torch.sin(angles).unsqueeze(1)
+    x0 = x[..., 0::2]
+    x1 = x[..., 1::2]
+    out0 = x0 * cos - x1 * sin
+    out1 = x0 * sin + x1 * cos
+    return torch.stack([out0, out1], dim=-1).reshape_as(x)
+
+
+class _Int8Linear(nn.Module):
+    def __init__(self, q: torch.Tensor, scale: torch.Tensor):
+        super().__init__()
+        self.register_buffer("q", q, persistent=False)
+        self.register_buffer("scale", scale, persistent=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return int8_linear(x, self.q, self.scale)
+
+
+class GlimmerLayerTrunk(nn.Module):
+    def __init__(
+        self,
+        is_swa: bool,
+        attn_norm: torch.Tensor,
+        post_attn_norm: torch.Tensor,
+        ffn_norm: torch.Tensor,
+        post_ffw_norm: torch.Tensor,
+        q_norm: torch.Tensor,
+        k_norm: torch.Tensor,
+        wq: _Int8Linear,
+        wk: _Int8Linear,
+        wv: _Int8Linear,
+        wgate: _Int8Linear,
+        wo: _Int8Linear,
+    ):
+        super().__init__()
+        self.is_swa = is_swa
+        self.register_buffer("attn_norm", attn_norm, persistent=False)
+        self.register_buffer("post_attn_norm", post_attn_norm, persistent=False)
+        self.register_buffer("ffn_norm", ffn_norm, persistent=False)
+        self.register_buffer("post_ffw_norm", post_ffw_norm, persistent=False)
+        self.register_buffer("q_norm", q_norm, persistent=False)
+        self.register_buffer("k_norm", k_norm, persistent=False)
+        self.wq = wq
+        self.wk = wk
+        self.wv = wv
+        self.wgate = wgate
+        self.wo = wo
+
+
+@dataclass
+class GlimmerCache:
+    max_ctx: int
+    kv_k: List[torch.Tensor]
+    kv_v: List[torch.Tensor]
+    seq_len: int = 0
+
+    @classmethod
+    def create(cls, cfg: GlimmerConfig, max_ctx: int = 4096, device: Optional[torch.device] = None) -> "GlimmerCache":
+        dev = device if device is not None else get_device()
+        kv_k, kv_v = [], []
+        for il in range(cfg.num_hidden_layers):
+            cap = cfg.sliding_window if cfg.sw_pattern[il] != 0 else max_ctx
+            kv_k.append(torch.zeros((cap, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16, device=dev))
+            kv_v.append(torch.zeros((cap, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16, device=dev))
+        return cls(max_ctx=max_ctx, kv_k=kv_k, kv_v=kv_v, seq_len=0)
+
+
+class GlimmerModel(nn.Module):
+    """Meta Muse-Glimmer 1.5 30B with tpu-sync tiered dense FFN slices on TorchTPU."""
+
+    def __init__(
+        self,
+        cfg: GlimmerConfig,
+        embed_q: torch.Tensor,
+        embed_scale: torch.Tensor,
+        output_norm: torch.Tensor,
+        lm_head: _Int8Linear,
+        layers: List[GlimmerLayerTrunk],
+        expert_pool: TpuSyncExpertPool,
+        slice_layout: dict,
+        device: Optional[torch.device] = None,
+    ):
+        super().__init__()
+        self.cfg = cfg
+        self.device = device if device is not None else embed_q.device
+        self.register_buffer("embed_q", embed_q, persistent=False)
+        self.register_buffer("embed_scale", embed_scale, persistent=False)
+        self.register_buffer("output_norm", output_norm, persistent=False)
+        self.lm_head = lm_head
+        self.layers = nn.ModuleList(layers)
+        self.expert_pool = expert_pool
+        self.slice_layout = slice_layout
+
+    def create_cache(self, max_ctx: int = 4096) -> GlimmerCache:
+        return GlimmerCache.create(self.cfg, max_ctx=max_ctx, device=self.device)
+
+    @torch.inference_mode()
+    def forward(
+        self, token_ids: np.ndarray | Sequence[int], cache: GlimmerCache, return_last_only: bool = True
+    ) -> torch.Tensor:
+        ids = torch.tensor([int(t) for t in token_ids], dtype=torch.long, device=self.device)
+        T = int(ids.shape[0])
+        pos_start = cache.seq_len
+        cfg = self.cfg
+        D = cfg.hidden_size
+        n_head, n_kv, hd = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim
+        n_rep = n_head // n_kv
+        slice_i = cfg.intermediate_size // cfg.ffn_slices
+        lay = self.slice_layout
+        positions = pos_start + torch.arange(T, dtype=torch.long, device=self.device)
+
+        res = self.embed_q[ids].to(torch.float32) * self.embed_scale[ids].unsqueeze(-1)
+        # Glimmer applies weightless RMSNorm to token embeddings (glimmer_engine.cu: rms_norm=true)
+        res = res * torch.rsqrt(torch.mean(res * res, dim=-1, keepdim=True) + cfg.rms_eps)
+
+        for il in range(cfg.num_hidden_layers):
+            layer: GlimmerLayerTrunk = self.layers[il]
+            h = _rms_norm(res, layer.attn_norm, cfg.rms_eps)
+
+            q_raw = layer.wq(h).reshape(T, n_head, hd)
+            k_raw = layer.wk(h).reshape(T, n_kv, hd)
+            v_raw = layer.wv(h).reshape(T, n_kv, hd)
+            gate_a = layer.wgate(h)  # [T, n_head * hd]
+
+            q = _rms_norm(q_raw, layer.q_norm.reshape(1, 1, hd), cfg.rms_eps)
+            k = _rms_norm(k_raw, layer.k_norm.reshape(1, 1, hd), cfg.rms_eps)
+            if layer.is_swa:
+                q = _apply_interleaved_rope(q, positions, cfg.rope_base)
+                k = _apply_interleaved_rope(k, positions, cfg.rope_base)
+
+            k_cache, v_cache = cache.kv_k[il], cache.kv_v[il]
+            cap = k_cache.shape[0]
+            slot_ids = torch.arange(cap, dtype=torch.long, device=self.device)
+            if layer.is_swa:
+                slots = positions % cap
+                k_cache[slots] = k.to(torch.bfloat16)
+                v_cache[slots] = v_raw.to(torch.bfloat16)
+                dist = (positions.unsqueeze(1) - slot_ids.unsqueeze(0)) % cap
+                key_pos = positions.unsqueeze(1) - dist
+                mask = (key_pos >= 0) & (dist < cap)
+            else:
+                k_cache[positions] = k.to(torch.bfloat16)
+                v_cache[positions] = v_raw.to(torch.bfloat16)
+                mask = slot_ids.unsqueeze(0) <= positions.unsqueeze(1)
+
+            q_g = q.reshape(T, n_kv, n_rep, hd).to(torch.bfloat16)
+            scores = torch.einsum("tgrd,sgd->tgrs", q_g, k_cache).to(torch.float32).reshape(T, n_head, cap) / math.sqrt(hd)
+            scores = torch.where(mask.unsqueeze(1), scores, torch.full_like(scores, -1e30))
+            probs = torch.softmax(scores, dim=-1)
+            attn_out = torch.einsum(
+                "tgrs,sgd->tgrd",
+                probs.reshape(T, n_kv, n_rep, cap).to(torch.bfloat16),
+                v_cache,
+            ).to(torch.float32).reshape(T, n_head * hd)
+            attn_out = attn_out * torch.sigmoid(gate_a)
+            branch = layer.wo(attn_out)
+            res = res + _rms_norm(branch, layer.post_attn_norm, cfg.post_norm_eps)
+
+            # Tiered Dense SwiGLU FFN via TpuSyncExpertPool (ffn_slices slabs per layer!)
+            h_ffn = _rms_norm(res, layer.ffn_norm, cfg.rms_eps).to(torch.bfloat16)
+            gids = [self.expert_pool.global_id(il, s) for s in range(cfg.ffn_slices)]
+            hbm_slots = self.expert_pool.ensure_resident_batch(gids)
+            ffn_acc = torch.zeros((T, D), dtype=torch.float32, device=self.device)
+            for sid in hbm_slots:
+                blob = fetch_single_blob(self.expert_pool.hbm_pool, sid)
+                w_gu = dequant_int4_g64_torch(
+                    slice_blob_u8(blob, lay["gu_p_off"], lay["gu_p_bytes"]),
+                    slice_blob_u8(blob, lay["gu_s_off"], lay["gu_s_bytes"]),
+                    2 * slice_i,
+                    D,
+                )
+                w_dn = dequant_int4_g64_torch(
+                    slice_blob_u8(blob, lay["dn_p_off"], lay["dn_p_bytes"]),
+                    slice_blob_u8(blob, lay["dn_s_off"], lay["dn_s_bytes"]),
+                    D,
+                    slice_i,
+                )
+                gu = torch.matmul(h_ffn, w_gu.t()).to(torch.float32)  # [T, 2*slice_i]
+                act = (F.silu(gu[:, :slice_i]) * gu[:, slice_i:]).to(torch.bfloat16)
+                ffn_acc = ffn_acc + torch.matmul(act, w_dn.t()).to(torch.float32)
+            res = res + _rms_norm(ffn_acc, layer.post_ffw_norm, cfg.post_norm_eps)
+
+        cache.seq_len += T
+        res_sel = res[-1:] if return_last_only else res
+        logits = self.lm_head(_rms_norm(res_sel, self.output_norm, cfg.rms_eps)) * cfg.logit_scale
+        if cfg.logit_softcap > 0.0:
+            logits = cfg.logit_softcap * torch.tanh(logits / cfg.logit_softcap)
+        return logits
+
+    @classmethod
+    def from_gguf(
+        cls,
+        gguf_path: str | Path,
+        *,
+        hbm_expert_gb: float = 6.0,
+        cache_dir: Optional[str | Path] = None,
+        use_tpu_sync: bool = True,
+        enable_shm: bool = False,
+        device: Optional[torch.device] = None,
+    ) -> "GlimmerModel":
+        t0 = time.perf_counter()
+        dev = device if device is not None else get_device(prefer_tpu=use_tpu_sync)
+        reader = GgufModelReader(gguf_path)
+        cfg = GlimmerConfig.from_gguf(reader)
+        slice_i = cfg.intermediate_size // cfg.ffn_slices
+        layout = pair_int4_g64_layout(2 * slice_i, cfg.hidden_size, cfg.hidden_size, slice_i)
+        slot_rows, slot_cols = layout["slot_shape"]
+        slot_bytes = slot_rows * slot_cols * 4
+        total_slots = cfg.num_hidden_layers * cfg.ffn_slices
+        hbm_slots = max(cfg.ffn_slices, int((hbm_expert_gb * (1024**3)) // slot_bytes))
+
+        print(
+            f"[siphon/torch] Loading Muse-Glimmer 1.5 30B from {gguf_path} on {dev} "
+            f"(FFN slab={slot_bytes/1e6:.2f} MB, HBM pool={min(hbm_slots, total_slots)} / {total_slots} slabs)"
+        )
+
+        def load_i8(name: str) -> _Int8Linear:
+            q, s = reader.get_int8(name)
+            return _Int8Linear(
+                torch.from_numpy(q).to(device=dev, dtype=torch.int8),
+                torch.from_numpy(s).to(device=dev, dtype=torch.float32),
+            )
+
+        def load_f32(name: str) -> torch.Tensor:
+            return torch.from_numpy(reader.get_f32(name)).to(device=dev, dtype=torch.float32)
+
+        emb_q, emb_s = reader.get_int8("token_embd.weight")
+        embed_q = torch.from_numpy(emb_q).to(device=dev, dtype=torch.int8)
+        embed_scale = torch.from_numpy(emb_s).to(device=dev, dtype=torch.float32)
+        output_norm = load_f32("output_norm.weight")
+        lm_head = load_i8("output.weight" if reader.has_tensor("output.weight") else "token_embd.weight")
+
+        layers: List[GlimmerLayerTrunk] = []
+        for il in range(cfg.num_hidden_layers):
+            p = f"blk.{il}"
+            layers.append(
+                GlimmerLayerTrunk(
+                    is_swa=(cfg.sw_pattern[il] != 0),
+                    attn_norm=load_f32(f"{p}.attn_norm.weight"),
+                    post_attn_norm=load_f32(f"{p}.post_attention_norm.weight"),
+                    ffn_norm=load_f32(f"{p}.ffn_norm.weight"),
+                    post_ffw_norm=load_f32(f"{p}.post_ffw_norm.weight"),
+                    q_norm=load_f32(f"{p}.attn_q_norm.weight"),
+                    k_norm=load_f32(f"{p}.attn_k_norm.weight"),
+                    wq=load_i8(f"{p}.attn_q.weight"),
+                    wk=load_i8(f"{p}.attn_k.weight"),
+                    wv=load_i8(f"{p}.attn_v.weight"),
+                    wgate=load_i8(f"{p}.attn_gate.weight"),
+                    wo=load_i8(f"{p}.attn_output.weight"),
+                )
+            )
+            if (il + 1) % 13 == 0:
+                print(f"[siphon/torch]   loaded Glimmer attention layer {il+1}/{cfg.num_hidden_layers}", flush=True)
+
+        slab_path = Path(cache_dir) / "glimmer_ffn.slab" if cache_dir else None
+        pool = TpuSyncExpertPool(
+            num_layers=cfg.num_hidden_layers,
+            num_experts_per_layer=cfg.ffn_slices,
+            slot_shape=(slot_rows, slot_cols),
+            hbm_slots=hbm_slots,
+            use_tpu_sync=use_tpu_sync,
+            enable_shm=enable_shm,
+            ssd_slab_path=slab_path,
+            eviction_policy="mru",
+            device=dev,
+        )
+
+        if not pool.warm_booted:
+            from siphon.quant import quantize_int4_g64_np
+            for il in range(cfg.num_hidden_layers):
+                p = f"blk.{il}"
+                # Dequantize gate/up/down via 24-core OpenMP and slice along intermediate dim!
+                g_f32 = reader.get_f32(f"{p}.ffn_gate.weight")  # [I, D]
+                u_f32 = reader.get_f32(f"{p}.ffn_up.weight")    # [I, D]
+                d_f32 = reader.get_f32(f"{p}.ffn_down.weight")  # [D, I]
+                packed_layer = np.zeros((cfg.ffn_slices, slot_bytes), dtype=np.uint8)
+                for s_idx in range(cfg.ffn_slices):
+                    i0, i1 = s_idx * slice_i, (s_idx + 1) * slice_i
+                    gu_s = np.concatenate([g_f32[i0:i1], u_f32[i0:i1]], axis=0)
+                    dn_s = np.ascontiguousarray(d_f32[:, i0:i1])
+                    gp, gs = quantize_int4_g64_np(gu_s)
+                    dp, ds = quantize_int4_g64_np(dn_s)
+                    packed_layer[s_idx, layout["gu_p_off"] : layout["gu_p_off"] + layout["gu_p_bytes"]] = gp.reshape(-1)
+                    packed_layer[s_idx, layout["gu_s_off"] : layout["gu_s_off"] + layout["gu_s_bytes"]] = gs.view(np.uint8).reshape(-1)
+                    packed_layer[s_idx, layout["dn_p_off"] : layout["dn_p_off"] + layout["dn_p_bytes"]] = dp.reshape(-1)
+                    packed_layer[s_idx, layout["dn_s_off"] : layout["dn_s_off"] + layout["dn_s_bytes"]] = ds.view(np.uint8).reshape(-1)
+                pool.populate_batch(
+                    [pool.global_id(il, s_idx) for s_idx in range(cfg.ffn_slices)],
+                    packed_layer.view(np.int32).reshape(cfg.ffn_slices, slot_rows, slot_cols),
+                )
+                del g_f32, u_f32, d_f32, packed_layer
+                if (il + 1) % 13 == 0 or il == cfg.num_hidden_layers - 1:
+                    print(f"[siphon/torch]   packed Glimmer FFN slabs layer {il+1}/{cfg.num_hidden_layers}", flush=True)
+
+        pool.finalize_loading()
+        reader.close()
+        sync_device(dev)
+        print(f"[siphon/torch] Muse-Glimmer 1.5 30B ready in {time.perf_counter()-t0:.1f}s (backend={pool.backend_name})")
+        return cls(
+            cfg=cfg,
+            embed_q=embed_q,
+            embed_scale=embed_scale,
+            output_norm=output_norm,
+            lm_head=lm_head,
+            layers=layers,
+            expert_pool=pool,
+            slice_layout=layout,
+            device=dev,
+        )

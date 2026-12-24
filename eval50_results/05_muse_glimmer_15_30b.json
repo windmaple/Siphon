@@ -1,0 +1,591 @@
+{
+  "model": "Meta-Muse-Glimmer-1.5-30B",
+  "backend": "tpu_sync_dma",
+  "passed": 44,
+  "total": 50,
+  "accuracy_pct": 88.0,
+  "by_category": {
+    "math": {
+      "passed": 10,
+      "total": 10
+    },
+    "logic": {
+      "passed": 5,
+      "total": 8
+    },
+    "coding": {
+      "passed": 8,
+      "total": 10
+    },
+    "knowledge": {
+      "passed": 8,
+      "total": 8
+    },
+    "science": {
+      "passed": 7,
+      "total": 7
+    },
+    "structured": {
+      "passed": 6,
+      "total": 7
+    }
+  },
+  "elapsed_s": 4123.64,
+  "total_prefill_tokens": 9913,
+  "total_decode_tokens": 179,
+  "avg_prefill_tok_s": 3.13,
+  "avg_decode_tok_s": 0.19,
+  "telemetry": "lookups=172848 hit_rate=47.7% (hits=82496, misses=90352, evictions=90352) h2d=3189.73GB in 226383.5ms (14.1 GB/s)",
+  "results": [
+    {
+      "id": 1,
+      "category": "math",
+      "expected": "200",
+      "output": "200",
+      "passed": true,
+      "prompt_tokens": 203,
+      "generated_tokens": 2,
+      "prefill_s": 73.492,
+      "decode_s": 7.422
+    },
+    {
+      "id": 2,
+      "category": "math",
+      "expected": "3",
+      "output": "3",
+      "passed": true,
+      "prompt_tokens": 205,
+      "generated_tokens": 2,
+      "prefill_s": 67.329,
+      "decode_s": 7.408
+    },
+    {
+      "id": 3,
+      "category": "math",
+      "expected": "2",
+      "output": "2",
+      "passed": true,
+      "prompt_tokens": 187,
+      "generated_tokens": 2,
+      "prefill_s": 67.565,
+      "decode_s": 7.408
+    },
+    {
+      "id": 4,
+      "category": "math",
+      "expected": "2",
+      "output": "2",
+      "passed": true,
+      "prompt_tokens": 207,
+      "generated_tokens": 2,
+      "prefill_s": 74.294,
+      "decode_s": 7.415
+    },
+    {
+      "id": 5,
+      "category": "math",
+      "expected": "100",
+      "output": "100",
+      "passed": true,
+      "prompt_tokens": 197,
+      "generated_tokens": 2,
+      "prefill_s": 59.42,
+      "decode_s": 7.409
+    },
+    {
+      "id": 6,
+      "category": "math",
+      "expected": "42",
+      "output": "42",
+      "passed": true,
+      "prompt_tokens": 189,
+      "generated_tokens": 2,
+      "prefill_s": 66.849,
+      "decode_s": 7.39
+    },
+    {
+      "id": 7,
+      "category": "math",
+      "expected": "35",
+      "output": "35",
+      "passed": true,
+      "prompt_tokens": 189,
+      "generated_tokens": 2,
+      "prefill_s": 66.647,
+      "decode_s": 7.423
+    },
+    {
+      "id": 8,
+      "category": "math",
+      "expected": "14",
+      "output": "14",
+      "passed": true,
+      "prompt_tokens": 194,
+      "generated_tokens": 2,
+      "prefill_s": 52.028,
+      "decode_s": 7.409
+    },
+    {
+      "id": 9,
+      "category": "math",
+      "expected": "12",
+      "output": "12",
+      "passed": true,
+      "prompt_tokens": 201,
+      "generated_tokens": 2,
+      "prefill_s": 59.586,
+      "decode_s": 7.454
+    },
+    {
+      "id": 10,
+      "category": "math",
+      "expected": "7",
+      "output": "7",
+      "passed": true,
+      "prompt_tokens": 195,
+      "generated_tokens": 2,
+      "prefill_s": 59.556,
+      "decode_s": 7.405
+    },
+    {
+      "id": 11,
+      "category": "logic",
+      "expected": "Maya",
+      "output": "Noah",
+      "passed": false,
+      "prompt_tokens": 198,
+      "generated_tokens": 3,
+      "prefill_s": 59.571,
+      "decode_s": 14.814
+    },
+    {
+      "id": 12,
+      "category": "logic",
+      "expected": "4",
+      "output": "4",
+      "passed": true,
+      "prompt_tokens": 203,
+      "generated_tokens": 2,
+      "prefill_s": 66.941,
+      "decode_s": 7.403
+    },
+    {
+      "id": 13,
+      "category": "logic",
+      "expected": "Friday",
+      "output": "Sunday",
+      "passed": false,
+      "prompt_tokens": 192,
+      "generated_tokens": 2,
+      "prefill_s": 44.692,
+      "decode_s": 7.421
+    },
+    {
+      "id": 14,
+      "category": "logic",
+      "expected": "4",
+      "output": "7",
+      "passed": false,
+      "prompt_tokens": 211,
+      "generated_tokens": 2,
+      "prefill_s": 66.997,
+      "decode_s": 7.468
+    },
+    {
+      "id": 15,
+      "category": "logic",
+      "expected": "A is a knight, B is a knave",
+      "output": "A is a knight, B is a knave",
+      "passed": true,
+      "prompt_tokens": 227,
+      "generated_tokens": 11,
+      "prefill_s": 67.007,
+      "decode_s": 74.569
+    },
+    {
+      "id": 16,
+      "category": "logic",
+      "expected": "Yes",
+      "output": "Yes",
+      "passed": true,
+      "prompt_tokens": 213,
+      "generated_tokens": 2,
+      "prefill_s": 66.589,
+      "decode_s": 7.421
+    },
+    {
+      "id": 17,
+      "category": "logic",
+      "expected": "True",
+      "output": "True",
+      "passed": true,
+      "prompt_tokens": 190,
+      "generated_tokens": 2,
+      "prefill_s": 66.793,
+      "decode_s": 7.402
+    },
+    {
+      "id": 18,
+      "category": "logic",
+      "expected": "56",
+      "output": "56",
+      "passed": true,
+      "prompt_tokens": 200,
+      "generated_tokens": 2,
+      "prefill_s": 51.936,
+      "decode_s": 7.474
+    },
+    {
+      "id": 19,
+      "category": "coding",
+      "expected": "48",
+      "output": "720",
+      "passed": false,
+      "prompt_tokens": 219,
+      "generated_tokens": 2,
+      "prefill_s": 74.368,
+      "decode_s": 7.432
+    },
+    {
+      "id": 20,
+      "category": "coding",
+      "expected": "4",
+      "output": "4",
+      "passed": true,
+      "prompt_tokens": 215,
+      "generated_tokens": 2,
+      "prefill_s": 74.519,
+      "decode_s": 7.425
+    },
+    {
+      "id": 21,
+      "category": "coding",
+      "expected": "20",
+      "output": "20",
+      "passed": true,
+      "prompt_tokens": 206,
+      "generated_tokens": 2,
+      "prefill_s": 66.71,
+      "decode_s": 7.41
+    },
+    {
+      "id": 22,
+      "category": "coding",
+      "expected": "12",
+      "output": "12",
+      "passed": true,
+      "prompt_tokens": 192,
+      "generated_tokens": 2,
+      "prefill_s": 44.545,
+      "decode_s": 7.432
+    },
+    {
+      "id": 23,
+      "category": "coding",
+      "expected": "14",
+      "output": "14",
+      "passed": true,
+      "prompt_tokens": 198,
+      "generated_tokens": 2,
+      "prefill_s": 59.515,
+      "decode_s": 7.43
+    },
+    {
+      "id": 24,
+      "category": "coding",
+      "expected": "O(log n)",
+      "output": "O(log n)",
+      "passed": true,
+      "prompt_tokens": 200,
+      "generated_tokens": 5,
+      "prefill_s": 51.989,
+      "decode_s": 29.659
+    },
+    {
+      "id": 25,
+      "category": "coding",
+      "expected": "b",
+      "output": "b",
+      "passed": true,
+      "prompt_tokens": 225,
+      "generated_tokens": 2,
+      "prefill_s": 59.554,
+      "decode_s": 7.446
+    },
+    {
+      "id": 26,
+      "category": "coding",
+      "expected": "A",
+      "output": "A",
+      "passed": true,
+      "prompt_tokens": 231,
+      "generated_tokens": 2,
+      "prefill_s": 74.253,
+      "decode_s": 7.389
+    },
+    {
+      "id": 27,
+      "category": "coding",
+      "expected": "power of two",
+      "output": "Whether n is a power of two",
+      "passed": true,
+      "prompt_tokens": 196,
+      "generated_tokens": 8,
+      "prefill_s": 52.06,
+      "decode_s": 51.928
+    },
+    {
+      "id": 28,
+      "category": "coding",
+      "expected": "4",
+      "output": "8",
+      "passed": false,
+      "prompt_tokens": 188,
+      "generated_tokens": 2,
+      "prefill_s": 59.319,
+      "decode_s": 7.43
+    },
+    {
+      "id": 29,
+      "category": "knowledge",
+      "expected": "Canberra",
+      "output": "Canberra",
+      "passed": true,
+      "prompt_tokens": 181,
+      "generated_tokens": 3,
+      "prefill_s": 59.488,
+      "decode_s": 14.827
+    },
+    {
+      "id": 30,
+      "category": "knowledge",
+      "expected": "Nile",
+      "output": "Nile",
+      "passed": true,
+      "prompt_tokens": 182,
+      "generated_tokens": 3,
+      "prefill_s": 59.458,
+      "decode_s": 14.852
+    },
+    {
+      "id": 31,
+      "category": "knowledge",
+      "expected": "Adam Smith",
+      "output": "Adam Smith",
+      "passed": true,
+      "prompt_tokens": 189,
+      "generated_tokens": 3,
+      "prefill_s": 66.88,
+      "decode_s": 14.814
+    },
+    {
+      "id": 32,
+      "category": "knowledge",
+      "expected": "1648",
+      "output": "1648",
+      "passed": true,
+      "prompt_tokens": 191,
+      "generated_tokens": 3,
+      "prefill_s": 74.229,
+      "decode_s": 14.838
+    },
+    {
+      "id": 33,
+      "category": "knowledge",
+      "expected": "Ural Mountains",
+      "output": "Ural Mountains",
+      "passed": true,
+      "prompt_tokens": 187,
+      "generated_tokens": 4,
+      "prefill_s": 67.206,
+      "decode_s": 22.296
+    },
+    {
+      "id": 34,
+      "category": "knowledge",
+      "expected": "Hafnium",
+      "output": "Hafnium",
+      "passed": true,
+      "prompt_tokens": 191,
+      "generated_tokens": 4,
+      "prefill_s": 74.347,
+      "decode_s": 22.414
+    },
+    {
+      "id": 35,
+      "category": "knowledge",
+      "expected": "Tim Berners-Lee",
+      "output": "Tim Berners-Lee",
+      "passed": true,
+      "prompt_tokens": 187,
+      "generated_tokens": 6,
+      "prefill_s": 66.852,
+      "decode_s": 37.12
+    },
+    {
+      "id": 36,
+      "category": "knowledge",
+      "expected": "France",
+      "output": "France",
+      "passed": true,
+      "prompt_tokens": 187,
+      "generated_tokens": 2,
+      "prefill_s": 66.815,
+      "decode_s": 7.422
+    },
+    {
+      "id": 37,
+      "category": "science",
+      "expected": "2",
+      "output": "2",
+      "passed": true,
+      "prompt_tokens": 195,
+      "generated_tokens": 2,
+      "prefill_s": 59.434,
+      "decode_s": 7.452
+    },
+    {
+      "id": 38,
+      "category": "science",
+      "expected": "3",
+      "output": "3",
+      "passed": true,
+      "prompt_tokens": 200,
+      "generated_tokens": 2,
+      "prefill_s": 51.987,
+      "decode_s": 7.437
+    },
+    {
+      "id": 39,
+      "category": "science",
+      "expected": "TACGCT",
+      "output": "TACGCT",
+      "passed": true,
+      "prompt_tokens": 207,
+      "generated_tokens": 4,
+      "prefill_s": 74.419,
+      "decode_s": 22.312
+    },
+    {
+      "id": 40,
+      "category": "science",
+      "expected": "O(n)",
+      "output": "O(n)",
+      "passed": true,
+      "prompt_tokens": 206,
+      "generated_tokens": 4,
+      "prefill_s": 67.043,
+      "decode_s": 22.197
+    },
+    {
+      "id": 41,
+      "category": "science",
+      "expected": "SYN, SYN-ACK, ACK",
+      "output": "SYN, SYN-ACK, ACK",
+      "passed": true,
+      "prompt_tokens": 195,
+      "generated_tokens": 9,
+      "prefill_s": 59.332,
+      "decode_s": 59.328
+    },
+    {
+      "id": 42,
+      "category": "science",
+      "expected": "2",
+      "output": "2",
+      "passed": true,
+      "prompt_tokens": 196,
+      "generated_tokens": 2,
+      "prefill_s": 52.015,
+      "decode_s": 7.448
+    },
+    {
+      "id": 43,
+      "category": "science",
+      "expected": "W",
+      "output": "W",
+      "passed": true,
+      "prompt_tokens": 181,
+      "generated_tokens": 2,
+      "prefill_s": 59.394,
+      "decode_s": 7.43
+    },
+    {
+      "id": 44,
+      "category": "structured",
+      "expected": "{\"name\": \"Elena Vance\", \"city\": \"Zurich\"}",
+      "output": "{\"name\": \"Dr. Elena Vance\", \"city\": \"Zurich\"}",
+      "passed": true,
+      "prompt_tokens": 204,
+      "generated_tokens": 18,
+      "prefill_s": 59.373,
+      "decode_s": 126.014
+    },
+    {
+      "id": 45,
+      "category": "structured",
+      "expected": "40",
+      "output": "36",
+      "passed": false,
+      "prompt_tokens": 214,
+      "generated_tokens": 2,
+      "prefill_s": 66.646,
+      "decode_s": 7.386
+    },
+    {
+      "id": 46,
+      "category": "structured",
+      "expected": "2026-03-05",
+      "output": "2026-03-05",
+      "passed": true,
+      "prompt_tokens": 199,
+      "generated_tokens": 7,
+      "prefill_s": 66.855,
+      "decode_s": 44.626
+    },
+    {
+      "id": 47,
+      "category": "structured",
+      "expected": "20",
+      "output": "20",
+      "passed": true,
+      "prompt_tokens": 181,
+      "generated_tokens": 2,
+      "prefill_s": 59.441,
+      "decode_s": 7.42
+    },
+    {
+      "id": 48,
+      "category": "structured",
+      "expected": "3",
+      "output": "3",
+      "passed": true,
+      "prompt_tokens": 190,
+      "generated_tokens": 2,
+      "prefill_s": 66.705,
+      "decode_s": 7.416
+    },
+    {
+      "id": 49,
+      "category": "structured",
+      "expected": "[11, 13, 17, 19]",
+      "output": "[11, 13, 17, 19]",
+      "passed": true,
+      "prompt_tokens": 190,
+      "generated_tokens": 13,
+      "prefill_s": 66.809,
+      "decode_s": 88.954
+    },
+    {
+      "id": 50,
+      "category": "structured",
+      "expected": "fast experts streams sync tpu",
+      "output": "fast experts streams sync tpu",
+      "passed": true,
+      "prompt_tokens": 189,
+      "generated_tokens": 7,
+      "prefill_s": 67.027,
+      "decode_s": 44.546
+    }
+  ]
+}
