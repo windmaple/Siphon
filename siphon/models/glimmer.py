@@ -179,6 +179,8 @@ class GlimmerCache:
     max_ctx: int
     kv_k: List[torch.Tensor]
     kv_v: List[torch.Tensor]
+    slot_ids_swa: torch.Tensor
+    slot_ids_full: torch.Tensor
     seq_len: int = 0
 
     @classmethod
@@ -189,7 +191,14 @@ class GlimmerCache:
             cap = cfg.sliding_window if cfg.sw_pattern[il] != 0 else max_ctx
             kv_k.append(torch.zeros((cap, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.float32, device=dev))
             kv_v.append(torch.zeros((cap, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.float32, device=dev))
-        return cls(max_ctx=max_ctx, kv_k=kv_k, kv_v=kv_v, seq_len=0)
+        return cls(
+            max_ctx=max_ctx,
+            kv_k=kv_k,
+            kv_v=kv_v,
+            slot_ids_swa=torch.arange(cfg.sliding_window, dtype=torch.long, device=dev),
+            slot_ids_full=torch.arange(max_ctx, dtype=torch.long, device=dev),
+            seq_len=0,
+        )
 
 
 class GlimmerModel(nn.Module):
@@ -223,10 +232,15 @@ class GlimmerModel(nn.Module):
 
     @torch.inference_mode()
     def forward(
-        self, token_ids: np.ndarray | Sequence[int], cache: GlimmerCache, return_last_only: bool = True
+        self,
+        token_ids: np.ndarray | Sequence[int],
+        cache: GlimmerCache,
+        return_last_only: bool = True,
+        valid_len: Optional[int] = None,
     ) -> torch.Tensor:
         ids = torch.tensor([int(t) for t in token_ids], dtype=torch.long, device=self.device)
         T = int(ids.shape[0])
+        vlen = T if valid_len is None else int(valid_len)
         pos_start = cache.seq_len
         cfg = self.cfg
         D = cfg.hidden_size
@@ -241,76 +255,131 @@ class GlimmerModel(nn.Module):
         res = res * torch.rsqrt(torch.mean(res * res, dim=-1, keepdim=True) + cfg.rms_eps)
         record_layer("embed", res)
 
+        from siphon.kernels import (
+            eval_int4_g64_dense_slabs_fast,
+            glimmer_attn_post_ffn_prep_fast,
+            glimmer_attn_qkv_rope_fast,
+            glimmer_ffn_post_fast,
+            is_fast_mode,
+            sdpa_gqa_cached_fast,
+        )
+
+        use_fast_slabs = is_fast_mode() and self.device.type == "tpu"
+        pending_pf = None
+        recent_gids: List[List[int]] = []
         for il in range(cfg.num_hidden_layers):
             layer: GlimmerLayerTrunk = self.layers[il]
-            h = _rms_norm(res, layer.attn_norm, cfg.rms_eps)
-
-            q_raw = layer.wq(h).reshape(T, n_head, hd)
-            k_raw = layer.wk(h).reshape(T, n_kv, hd)
-            v_raw = layer.wv(h).reshape(T, n_kv, hd)
-            gate_a = layer.wgate(h)  # [T, n_head * hd]
-
-            q = _rms_norm(q_raw, layer.q_norm.reshape(1, 1, hd), cfg.rms_eps)
-            k = _rms_norm(k_raw, layer.k_norm.reshape(1, 1, hd), cfg.rms_eps)
-            if layer.is_swa:
-                q = _apply_interleaved_rope(q, positions, cfg.rope_base)
-                k = _apply_interleaved_rope(k, positions, cfg.rope_base)
+            if use_fast_slabs:
+                q, k, v_raw, gate_a = glimmer_attn_qkv_rope_fast(
+                    res,
+                    layer,
+                    positions,
+                    n_head=n_head,
+                    n_kv=n_kv,
+                    hd=hd,
+                    rope_base=cfg.rope_base,
+                    eps=cfg.rms_eps,
+                )
+            else:
+                h = _rms_norm(res, layer.attn_norm, cfg.rms_eps)
+                q_raw = layer.wq(h).reshape(T, n_head, hd)
+                k_raw = layer.wk(h).reshape(T, n_kv, hd)
+                v_raw = layer.wv(h).reshape(T, n_kv, hd)
+                gate_a = layer.wgate(h)  # [T, n_head * hd]
+                q = _rms_norm(q_raw, layer.q_norm.reshape(1, 1, hd), cfg.rms_eps)
+                k = _rms_norm(k_raw, layer.k_norm.reshape(1, 1, hd), cfg.rms_eps)
+                if layer.is_swa:
+                    q = _apply_interleaved_rope(q, positions, cfg.rope_base)
+                    k = _apply_interleaved_rope(k, positions, cfg.rope_base)
 
             k_cache, v_cache = cache.kv_k[il], cache.kv_v[il]
             cap = k_cache.shape[0]
-            slot_ids = torch.arange(cap, dtype=torch.long, device=self.device)
+            slot_ids = cache.slot_ids_swa if layer.is_swa else cache.slot_ids_full
             if layer.is_swa:
                 slots = positions % cap
                 k_cache[slots] = k.to(torch.float32)
                 v_cache[slots] = v_raw.to(torch.float32)
-                dist = (positions.unsqueeze(1) - slot_ids.unsqueeze(0)) % cap
-                key_pos = positions.unsqueeze(1) - dist
-                mask = (key_pos >= 0) & (dist < cap)
             else:
                 k_cache[positions] = k.to(torch.float32)
                 v_cache[positions] = v_raw.to(torch.float32)
-                mask = slot_ids.unsqueeze(0) <= positions.unsqueeze(1)
 
-            q_g = q.reshape(T, n_kv, n_rep, hd)
-            scores = bf16_einsum_f32("tgrd,sgd->tgrs", q_g, k_cache).reshape(T, n_head, cap) / math.sqrt(hd)
-            scores = torch.where(mask.unsqueeze(1), scores, torch.full_like(scores, -1e30))
-            probs = torch.softmax(scores, dim=-1)
-            attn_out = bf16_einsum_f32(
-                "tgrs,sgd->tgrd",
-                probs.reshape(T, n_kv, n_rep, cap),
-                v_cache,
-            ).reshape(T, n_head * hd)
-            attn_out = attn_out * torch.sigmoid(gate_a)
-            branch = layer.wo(attn_out)
-            res = res + _rms_norm(branch, layer.post_attn_norm, cfg.post_norm_eps)
+            if use_fast_slabs:
+                attn_out = sdpa_gqa_cached_fast(
+                    q, k_cache, v_cache, positions, slot_ids, is_swa=layer.is_swa, scale=1.0 / math.sqrt(hd)
+                )
+                res, h_ffn = glimmer_attn_post_ffn_prep_fast(
+                    res, attn_out, gate_a, layer, post_eps=cfg.post_norm_eps, rms_eps=cfg.rms_eps
+                )
+            else:
+                if layer.is_swa:
+                    dist = (positions.unsqueeze(1) - slot_ids.unsqueeze(0)) % cap
+                    key_pos = positions.unsqueeze(1) - dist
+                    mask = (key_pos >= 0) & (dist < cap)
+                else:
+                    mask = slot_ids.unsqueeze(0) <= positions.unsqueeze(1)
+                q_g = q.reshape(T, n_kv, n_rep, hd)
+                scores = bf16_einsum_f32("tgrd,sgd->tgrs", q_g, k_cache).reshape(T, n_head, cap) / math.sqrt(hd)
+                scores = torch.where(mask.unsqueeze(1), scores, torch.full_like(scores, -1e30))
+                probs = torch.softmax(scores, dim=-1)
+                attn_out = bf16_einsum_f32(
+                    "tgrs,sgd->tgrd",
+                    probs.reshape(T, n_kv, n_rep, cap),
+                    v_cache,
+                ).reshape(T, n_head * hd)
+                attn_out = attn_out * torch.sigmoid(gate_a)
+                branch = layer.wo(attn_out)
+                res = res + _rms_norm(branch, layer.post_attn_norm, cfg.post_norm_eps)
+                h_ffn = _rms_norm(res, layer.ffn_norm, cfg.rms_eps)
 
-            # Tiered Dense SwiGLU FFN via TpuSyncExpertPool (ffn_slices slabs per layer!)
-            h_ffn = _rms_norm(res, layer.ffn_norm, cfg.rms_eps)
+            # Tiered Dense SwiGLU FFN via TpuSyncExpertPool (ffn_slices slabs + async H2D prefetch!)
+            if pending_pf is not None:
+                self.expert_pool.await_prefetch(pending_pf)
+                pending_pf = None
             gids = [self.expert_pool.global_id(il, s) for s in range(cfg.ffn_slices)]
             hbm_slots = self.expert_pool.ensure_resident_batch(gids)
-            ffn_acc = torch.zeros((T, D), dtype=torch.float32, device=self.device)
-            for sid in hbm_slots:
-                blob = fetch_single_blob(self.expert_pool.hbm_pool, sid)
-                w_gu = dequant_int4_g64_torch(
-                    slice_blob_u8(blob, lay["gu_p_off"], lay["gu_p_bytes"]),
-                    slice_blob_u8(blob, lay["gu_s_off"], lay["gu_s_bytes"]),
-                    2 * slice_i,
-                    D,
+            if use_fast_slabs and il + 1 < cfg.num_hidden_layers:
+                next_gids = [self.expert_pool.global_id(il + 1, s) for s in range(cfg.ffn_slices)]
+                pin_all = list(gids)
+                for rg in recent_gids:
+                    pin_all.extend(rg)
+                pending_pf = self.expert_pool.prefetch_async(next_gids, pinned_gids=pin_all)
+            recent_gids.append(gids)
+            if len(recent_gids) > 3:
+                recent_gids.pop(0)
+            if use_fast_slabs:
+                ffn_acc = eval_int4_g64_dense_slabs_fast(
+                    self.expert_pool.hbm_pool,
+                    hbm_slots,
+                    h_ffn,
+                    lay,
+                    activation="silu",
+                    batch_size=6,
                 )
-                w_dn = dequant_int4_g64_torch(
-                    slice_blob_u8(blob, lay["dn_p_off"], lay["dn_p_bytes"]),
-                    slice_blob_u8(blob, lay["dn_s_off"], lay["dn_s_bytes"]),
-                    D,
-                    slice_i,
-                )
-                gu = bf16_matmul_f32(h_ffn, w_gu.t())  # [T, 2*slice_i]
-                act = F.silu(gu[:, :slice_i]) * gu[:, slice_i:]
-                ffn_acc = ffn_acc + bf16_matmul_f32(act, w_dn.t())
-            res = res + _rms_norm(ffn_acc, layer.post_ffw_norm, cfg.post_norm_eps)
+                res = glimmer_ffn_post_fast(res, ffn_acc, layer, post_eps=cfg.post_norm_eps)
+            else:
+                ffn_acc = torch.zeros((T, D), dtype=torch.float32, device=self.device)
+                for sid in hbm_slots:
+                    blob = fetch_single_blob(self.expert_pool.hbm_pool, sid)
+                    w_gu = dequant_int4_g64_torch(
+                        slice_blob_u8(blob, lay["gu_p_off"], lay["gu_p_bytes"]),
+                        slice_blob_u8(blob, lay["gu_s_off"], lay["gu_s_bytes"]),
+                        2 * slice_i,
+                        D,
+                    )
+                    w_dn = dequant_int4_g64_torch(
+                        slice_blob_u8(blob, lay["dn_p_off"], lay["dn_p_bytes"]),
+                        slice_blob_u8(blob, lay["dn_s_off"], lay["dn_s_bytes"]),
+                        D,
+                        slice_i,
+                    )
+                    gu = bf16_matmul_f32(h_ffn, w_gu.t())  # [T, 2*slice_i]
+                    act = F.silu(gu[:, :slice_i]) * gu[:, slice_i:]
+                    ffn_acc = ffn_acc + bf16_matmul_f32(act, w_dn.t())
+                res = res + _rms_norm(ffn_acc, layer.post_ffw_norm, cfg.post_norm_eps)
             record_layer(f"layer.{il:02d}", res)
 
-        cache.seq_len += T
-        res_sel = res[-1:] if return_last_only else res
+        cache.seq_len += vlen
+        res_sel = res[vlen - 1 : vlen] if return_last_only else res[:vlen]
         logits = self.lm_head(_rms_norm(res_sel, self.output_norm, cfg.rms_eps)) * cfg.logit_scale
         if cfg.logit_softcap > 0.0:
             logits = cfg.logit_softcap * torch.tanh(logits / cfg.logit_softcap)

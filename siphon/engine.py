@@ -542,19 +542,39 @@ class SiphonEngine:
         if not prompt_ids:
             raise ValueError("Prompt tokenized to 0 tokens")
 
-        cache = self.model.create_cache(max_ctx=max(self.max_ctx, len(prompt_ids) + max_new_tokens + 16))
+        cache = self.model.create_cache(max_ctx=max(self.max_ctx, len(prompt_ids) + max_new_tokens + 64))
         rng = np.random.default_rng(seed)
+
+        import inspect
+        from siphon.kernels import is_fast_mode
+
+        supports_vlen = is_fast_mode() and ("valid_len" in inspect.signature(self.model.forward).parameters)
+        swa_cap = int(getattr(getattr(self.model, "cfg", None), "sliding_window", 0) or 0)
 
         t_pf0 = time.perf_counter()
         logits = None
-        # Binary-bucket chunking (32, 16, 8, 4, 2, 1) keeps XLA prefill shapes to at most
-        # 6 static sizes across arbitrary prompt lengths, eliminating per-prompt recompiles.
+        # Static-shape prefill buckets:
+        #   - When model supports `valid_len` (fast mode), pad any tail `rem <= 64` to the
+        #     smallest bucket in (8, 16, 32, 64) so e.g. a 55-token prompt runs in ONE pass
+        #     instead of 5 separate full-model forward passes!
+        #   - Otherwise fall back to binary buckets (64, 32, 16, 8, 4, 2, 1).
         pos = 0
         n_prompt = len(prompt_ids)
         while pos < n_prompt:
             rem = n_prompt - pos
+            if supports_vlen and 1 < rem <= prefill_chunk and rem <= 64:
+                bucket = 64
+                for b in (8, 16, 32, 64):
+                    if rem <= b and b <= prefill_chunk:
+                        bucket = b
+                        break
+                if swa_cap == 0 or (pos + bucket <= swa_cap):
+                    chunk = list(prompt_ids[pos : pos + rem]) + [0] * (bucket - rem)
+                    logits = self.model.forward(chunk, cache, return_last_only=True, valid_len=rem)
+                    pos += rem
+                    continue
             step = 1
-            for b in (32, 16, 8, 4, 2, 1):
+            for b in (64, 32, 16, 8, 4, 2, 1):
                 if b <= prefill_chunk and b <= rem:
                     step = b
                     break
@@ -566,7 +586,10 @@ class SiphonEngine:
 
         assert logits is not None
         generated: List[int] = []
-        next_tok = _sample_next_token(logits[0].detach().to(torch.float32).cpu().numpy(), temperature, top_p, rng)
+        if temperature <= 1e-6:
+            next_tok = int(torch.argmax(logits[0]).item())
+        else:
+            next_tok = _sample_next_token(logits[0].detach().to(torch.float32).cpu().numpy(), temperature, top_p, rng)
         generated.append(next_tok)
 
         t_dec0 = time.perf_counter()
@@ -574,11 +597,15 @@ class SiphonEngine:
             if next_tok in self.eos_ids:
                 break
             logits = self.model.forward([next_tok], cache, return_last_only=True)
-            sync_device(self.device)
-            next_tok = _sample_next_token(logits[0].detach().to(torch.float32).cpu().numpy(), temperature, top_p, rng)
+            if temperature <= 1e-6:
+                next_tok = int(torch.argmax(logits[0]).item())
+            else:
+                sync_device(self.device)
+                next_tok = _sample_next_token(logits[0].detach().to(torch.float32).cpu().numpy(), temperature, top_p, rng)
             generated.append(next_tok)
             if next_tok in self.eos_ids:
                 break
+        sync_device(self.device)
         t_dec = time.perf_counter() - t_dec0
 
         out_ids = [t for t in generated if t not in self.eos_ids]

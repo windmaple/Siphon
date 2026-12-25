@@ -19,6 +19,11 @@ dependencies = [
     "uvicorn>=0.30",
 ]
 
+[project.optional-dependencies]
+tokamax = [
+    "tokamax>=0.0.19",
+]
+
 [project.scripts]
 siphon = "siphon.cli:main"
 

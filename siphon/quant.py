@@ -105,17 +105,20 @@ def slice_blob_f32(blob_i32: torch.Tensor, word_off: int, count: int) -> torch.T
 
 
 def bf16_matmul_f32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """IEEE FP32 matmul preserving full 23-bit activations and accumulator without BF16 cliffs.
+    """Matmul respecting SIPHON_PRECISION (`fast`: single-pass BF16 MXU; `parity`: IEEE FP32)."""
+    from siphon.kernels import is_fast_mode
 
-    Combined with `torch.set_float32_matmul_precision("highest")` on Cloud TPU v5e,
-    this matches CPU FP32 accumulation to ~1e-6 across 40-60 layers while keeping
-    weights compressed (INT8 / INT4-g64 / NVFP4 / MXFP8 / MXFP4).
-    """
+    if is_fast_mode() and a.device.type == "tpu":
+        return torch.matmul(a.to(torch.bfloat16), b.to(torch.bfloat16)).to(torch.float32)
     return torch.matmul(a.to(torch.float32), b.to(torch.float32))
 
 
 def bf16_einsum_f32(equation: str, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """IEEE FP32 einsum preserving full 23-bit activations and accumulator."""
+    """Einsum respecting SIPHON_PRECISION (`fast`: single-pass BF16 MXU; `parity`: IEEE FP32)."""
+    from siphon.kernels import is_fast_mode
+
+    if is_fast_mode() and a.device.type == "tpu":
+        return torch.einsum(equation, a.to(torch.bfloat16), b.to(torch.bfloat16)).to(torch.float32)
     return torch.einsum(equation, a.to(torch.float32), b.to(torch.float32))
 
 
@@ -135,6 +138,12 @@ def eval_int4_g64_experts_decode(
 ) -> torch.Tensor:
     """Batched K-expert INT4-g64 SwiGLU evaluation for T=1 decode (single static XLA graph)."""
     import torch.nn.functional as F
+    from siphon.kernels import eval_int4_g64_experts_decode_fast, is_fast_mode
+
+    if is_fast_mode() and hbm_pool.device.type == "tpu":
+        return eval_int4_g64_experts_decode_fast(
+            hbm_pool, slot_ids, x_b, top_w_f, layout, swiglu_limit=swiglu_limit
+        )
 
     if not isinstance(slot_ids, torch.Tensor):
         slot_ids = torch.tensor(slot_ids, dtype=torch.long, device=hbm_pool.device)
@@ -176,6 +185,7 @@ def eval_int4_g64_moe_chunk(
 ) -> torch.Tensor:
     """Fixed-chunk K-batched INT4-g64 SwiGLU MoE evaluator (static XLA shapes for both prefill & decode)."""
     import torch.nn.functional as F
+    from siphon.kernels import eval_int4_g64_moe_ragged, is_fast_mode
 
     T, D = x_moe.shape
     I = int(layout["inter_size"])
@@ -183,10 +193,20 @@ def eval_int4_g64_moe_chunk(
     top_w_f = top_w.to(torch.float32)  # [T, K]
     dev = x_moe.device
 
-    if T == 1 and chunk_k > 1:
+    # Use batched single-graph K-expert path for T == 1 decode (auto-sub-batched in fast TPU mode;
+    # in parity mode honor chunk_k > 1 to keep 467B/754B FP32 peak HBM minimal).
+    if T == 1 and (chunk_k > 1 or (is_fast_mode() and dev.type == "tpu")):
         return eval_int4_g64_experts_decode(
             hbm_pool, slot_mat[0], x_b_all[0], top_w_f[0], layout, swiglu_limit=swiglu_limit
         ).unsqueeze(0)
+
+    # Fast TPU prefill: use grouped ragged_dot (torch.tpu.ops.ragged_dot / Tokamax)
+    if is_fast_mode() and dev.type == "tpu":
+        res = eval_int4_g64_moe_ragged(
+            hbm_pool, x_b_all, slot_mat, top_w_f, layout, swiglu_limit=swiglu_limit
+        )
+        if res is not None:
+            return res
 
     by_slot: dict[int, list[tuple[int, int]]] = {}
     for t in range(T):
@@ -264,11 +284,12 @@ def quantize_int8_rowwise_np(w_f32: np.ndarray) -> Tuple[np.ndarray, np.ndarray]
 
 
 def int8_linear(x: torch.Tensor, w_q: torch.Tensor, w_scale: torch.Tensor) -> torch.Tensor:
-    """Compute x @ (w_q * w_scale[:, None]).T in full IEEE FP32 precision.
+    """Compute x @ (w_q * w_scale[:, None]).T (compiled BF16-MXU in fast mode, IEEE FP32 in parity mode)."""
+    from siphon.kernels import int8_linear_fast, is_fast_mode
 
-    `w_q` is int8 (-127..127), which is exact in FP32. Large projections
-    (e.g. lm_head > 32768 rows) are chunked to keep temporary HBM low.
-    """
+    if is_fast_mode() and x.device.type == "tpu":
+        return int8_linear_fast(x, w_q, w_scale)
+
     x_f = x.to(torch.float32)
     out_dim = int(w_q.shape[0])
     if out_dim <= 32768:

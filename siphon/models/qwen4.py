@@ -536,6 +536,7 @@ class Qwen4Cache:
     ix_k: Dict[int, torch.Tensor]
     ple_hist: torch.Tensor
     ple_ctx: Tuple[int, int]
+    slot_ids: torch.Tensor
     seq_len: int = 0
 
     @classmethod
@@ -569,6 +570,7 @@ class Qwen4Cache:
             ix_k=ix_k,
             ple_hist=ple_hist,
             ple_ctx=(cfg.eos_token_id, cfg.eos_token_id),
+            slot_ids=torch.arange(max_ctx, dtype=torch.long, device=dev),
             seq_len=0,
         )
 
@@ -676,25 +678,32 @@ class Qwen4Model(nn.Module):
         ssm_a = -torch.exp(layer.A_log.to(torch.float32))
         v_a = a + layer.dt_bias.to(torch.float32).unsqueeze(0)
         sp = torch.where(v_a > 20.0, v_a, torch.log1p(torch.exp(torch.clamp(v_a, max=20.0))))
-        g = torch.exp(sp * ssm_a.unsqueeze(0))  # [T, hv]
+        log_g = sp * ssm_a.unsqueeze(0)         # [T, hv]
         beta = torch.sigmoid(b)                 # [T, hv]
 
         inv_sqrt_s = 1.0 / math.sqrt(S)
-        st = cache.gdn_state[il]  # [hv, S, S]
-        outs = []
-        for t in range(T):
-            qt = q_exp[t]  # [hv, S]
-            kt = k_exp[t]
-            vt = v[t]
-            gt = g[t]      # [hv]
-            bt = beta[t]
-            kv = (st * kt.unsqueeze(-1)).sum(dim=1)
-            delta = (vt - gt.unsqueeze(-1) * kv) * bt.unsqueeze(-1)
-            st = gt[:, None, None] * st + kt.unsqueeze(-1) * delta.unsqueeze(1)
-            ot = (st * qt.unsqueeze(-1)).sum(dim=1) * inv_sqrt_s
-            outs.append(ot)
-        cache.gdn_state[il] = st
-        oc = torch.stack(outs, dim=0)  # [T, hv, S]
+        st = cache.gdn_state[il]  # [hv, S_k, S_v]
+        from siphon.kernels import gdn_recurrence_fast, is_fast_mode
+
+        if is_fast_mode() and self.device.type == "tpu":
+            oc, st_t = gdn_recurrence_fast(q_exp, k_exp, v, log_g, beta, st.transpose(1, 2), inv_sqrt_s)
+            cache.gdn_state[il] = st_t.transpose(1, 2)
+        else:
+            g = torch.exp(log_g)  # [T, hv]
+            outs = []
+            for t in range(T):
+                qt = q_exp[t]  # [hv, S]
+                kt = k_exp[t]
+                vt = v[t]
+                gt = g[t]      # [hv]
+                bt = beta[t]
+                kv = (st * kt.unsqueeze(-1)).sum(dim=1)
+                delta = (vt - gt.unsqueeze(-1) * kv) * bt.unsqueeze(-1)
+                st = gt[:, None, None] * st + kt.unsqueeze(-1) * delta.unsqueeze(1)
+                ot = (st * qt.unsqueeze(-1)).sum(dim=1) * inv_sqrt_s
+                outs.append(ot)
+            cache.gdn_state[il] = st
+            oc = torch.stack(outs, dim=0)  # [T, hv, S]
 
         oc_norm = _rms_norm_plain(oc, layer.gdn_norm.reshape(1, 1, S), eps) * torch.sigmoid(z.reshape(T, hv, S))
         y = layer.out_proj(oc_norm.reshape(T, v_dim))
@@ -744,39 +753,46 @@ class Qwen4Model(nn.Module):
 
         kv_len = pos_start + T
         cap = kv_k.shape[0]
-        slot_ids = torch.arange(cap, dtype=torch.long, device=self.device)
-        causal = slot_ids.unsqueeze(0) <= positions.unsqueeze(1)
+        slot_ids = cache.slot_ids
 
-        if kv_len > ix_budget:
-            n_blocks = cap // ix_b
-            k_blk = cache.ix_k[il][: n_blocks * ix_b].reshape(n_blocks, ix_b, ix_d).mean(dim=1)
-            blk_scores = torch.sum(F.relu(bf16_einsum_f32("thd,bd->thb", ix_q, k_blk)), dim=1)
-            blk_pos = (torch.arange(n_blocks, dtype=torch.long, device=self.device) + 1) * ix_b - 1
-            blk_scores = torch.where(blk_pos.unsqueeze(0) <= positions.unsqueeze(1), blk_scores, torch.full_like(blk_scores, -1e30))
-            k_sel = min(n_blocks, ix_budget // ix_b)
-            _, top_b = torch.topk(blk_scores, k_sel, dim=-1)
-            sel_blk = torch.zeros((T, n_blocks), dtype=torch.bool, device=self.device)
-            sel_blk.scatter_(1, top_b, True)
-            sel_tok = sel_blk.repeat_interleave(ix_b, dim=1)
-            if sel_tok.shape[1] < cap:
-                pad = torch.ones((T, cap - sel_tok.shape[1]), dtype=torch.bool, device=self.device)
-                sel_tok = torch.cat([sel_tok, pad], dim=1)
-            tail_start = (positions // ix_b) * ix_b
-            in_tail = (slot_ids.unsqueeze(0) >= tail_start.unsqueeze(1)) & causal
-            use_sparse = (positions >= ix_budget).unsqueeze(1)
-            attn_mask = torch.where(use_sparse, (sel_tok | in_tail) & causal, causal)
+        from siphon.kernels import is_fast_mode, sdpa_gqa_cached_fast
+
+        if kv_len <= ix_budget and is_fast_mode() and self.device.type == "tpu":
+            attn_out = sdpa_gqa_cached_fast(
+                q, kv_k, kv_v, positions, slot_ids, is_swa=False, scale=1.0 / math.sqrt(hd)
+            ).reshape(T, n_head, hd)
         else:
-            attn_mask = causal
+            causal = slot_ids.unsqueeze(0) <= positions.unsqueeze(1)
+            if kv_len > ix_budget:
+                n_blocks = cap // ix_b
+                k_blk = cache.ix_k[il][: n_blocks * ix_b].reshape(n_blocks, ix_b, ix_d).mean(dim=1)
+                blk_scores = torch.sum(F.relu(bf16_einsum_f32("thd,bd->thb", ix_q, k_blk)), dim=1)
+                blk_pos = (torch.arange(n_blocks, dtype=torch.long, device=self.device) + 1) * ix_b - 1
+                blk_scores = torch.where(blk_pos.unsqueeze(0) <= positions.unsqueeze(1), blk_scores, torch.full_like(blk_scores, -1e30))
+                k_sel = min(n_blocks, ix_budget // ix_b)
+                _, top_b = torch.topk(blk_scores, k_sel, dim=-1)
+                sel_blk = torch.zeros((T, n_blocks), dtype=torch.bool, device=self.device)
+                sel_blk.scatter_(1, top_b, True)
+                sel_tok = sel_blk.repeat_interleave(ix_b, dim=1)
+                if sel_tok.shape[1] < cap:
+                    pad = torch.ones((T, cap - sel_tok.shape[1]), dtype=torch.bool, device=self.device)
+                    sel_tok = torch.cat([sel_tok, pad], dim=1)
+                tail_start = (positions // ix_b) * ix_b
+                in_tail = (slot_ids.unsqueeze(0) >= tail_start.unsqueeze(1)) & causal
+                use_sparse = (positions >= ix_budget).unsqueeze(1)
+                attn_mask = torch.where(use_sparse, (sel_tok | in_tail) & causal, causal)
+            else:
+                attn_mask = causal
 
-        q_g = q.reshape(T, n_kv, n_rep, hd)
-        scores = bf16_einsum_f32("tgrd,sgd->tgrs", q_g, kv_k).reshape(T, n_head, cap) / math.sqrt(hd)
-        scores = torch.where(attn_mask.unsqueeze(1), scores, torch.full_like(scores, -1e30))
-        probs = torch.softmax(scores, dim=-1)
-        attn_out = bf16_einsum_f32(
-            "tgrs,sgd->tgrd",
-            probs.reshape(T, n_kv, n_rep, cap),
-            kv_v,
-        ).reshape(T, n_head, hd)
+            q_g = q.reshape(T, n_kv, n_rep, hd)
+            scores = bf16_einsum_f32("tgrd,sgd->tgrs", q_g, kv_k).reshape(T, n_head, cap) / math.sqrt(hd)
+            scores = torch.where(attn_mask.unsqueeze(1), scores, torch.full_like(scores, -1e30))
+            probs = torch.softmax(scores, dim=-1)
+            attn_out = bf16_einsum_f32(
+                "tgrs,sgd->tgrd",
+                probs.reshape(T, n_kv, n_rep, cap),
+                kv_v,
+            ).reshape(T, n_head, hd)
 
         attn_out = (attn_out * torch.sigmoid(gate_a)).reshape(T, n_head * hd)
         y = layer.o_proj(attn_out)
@@ -1205,6 +1221,7 @@ class Qwen4Model(nn.Module):
             enable_shm=enable_shm,
             model_uid=f"qwen4_gguf_{p_path.stem[:24]}",
             on_demand_loader=_load_gguf_expert,
+            ssd_loader_workers=8,
             device=dev,
         )
 

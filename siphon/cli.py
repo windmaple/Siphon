@@ -110,6 +110,8 @@ def _cmd_eval50(args: argparse.Namespace) -> None:
 
 
 def _cmd_parity(args: argparse.Namespace) -> None:
+    # Parity verification always uses strict IEEE-FP32 precision unless explicitly overridden
+    os.environ.setdefault("SIPHON_PRECISION", "parity")
     # Ensure parent orchestrator / probe / compare / CPU-reference never claim the TPU chip
     if args.mode in ("full", "probe", "compare") or (
         args.mode == "capture" and (args.role == "reference" or args.allow_cpu_candidate)

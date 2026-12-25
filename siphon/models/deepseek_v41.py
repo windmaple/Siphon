@@ -335,6 +335,10 @@ class Int4G64Lin(nn.Module):
         self.cols = cols
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        from siphon.kernels import int4_g64_linear_fast, is_fast_mode
+
+        if is_fast_mode() and x.device.type == "tpu":
+            return int4_g64_linear_fast(x, self.p, self.s, self.rows, self.cols)
         if self.rows <= 32768:
             p_u8 = self.p.view(torch.uint8)  # [rows, cols // 2]
             lo = (p_u8 & 0x0F).to(torch.int8) - 8
@@ -415,6 +419,10 @@ def _hc_mix_split(
     hc_eps: float,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """DeepSeek-V4.1 4-stream Sinkhorn-Knopp mHC split (matches hc_mix_kernel + hc_split_body)."""
+    from siphon.kernels import hc_mix_split_fast, is_fast_mode
+
+    if is_fast_mode() and h.device.type == "tpu":
+        return hc_mix_split_fast(h, fn, scale, base, hc, iters, eps, hc_eps)
     T = h.shape[0]
     h_flat = h.reshape(T, -1).to(torch.float32)
     inv_rms = torch.rsqrt(torch.mean(h_flat * h_flat, dim=-1, keepdim=True) + eps)
@@ -994,6 +1002,7 @@ class DeepSeekV41Model:
             enable_shm=enable_shm,
             model_uid=f"ds4_{p_path.stem[:20]}",
             on_demand_loader=_load_ds4_expert,
+            ssd_loader_workers=8,
             device=dev,
         )
         pool.finalize_loading(warm_priority_ids=list(range(min(hbm_slots, 64))))

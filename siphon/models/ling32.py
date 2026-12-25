@@ -284,19 +284,25 @@ class Ling32Model(nn.Module):
         beta = torch.sigmoid(beta_raw)  # [T, H]
 
         S = cache.kda_state[il]  # [H, hd_k, hd_v]
-        outs = []
-        for t in range(T):
-            S = S * decay[t].unsqueeze(-1)  # decay on key dim d
-            kt = k[t]                       # [H, hd]
-            vt = v[t]                       # [H, hd]
-            qt = q[t]                       # [H, hd]
-            pred = (S * kt.unsqueeze(-1)).sum(dim=1)
-            delta = beta[t].unsqueeze(-1) * (vt - pred)
-            S = S + kt.unsqueeze(-1) * delta.unsqueeze(1)
-            ot = (S * qt.unsqueeze(-1)).sum(dim=1)
-            outs.append(ot)
-        cache.kda_state[il] = S
-        o = torch.stack(outs, dim=0)  # [T, H, hd]
+        from siphon.kernels import is_fast_mode, kda_recurrence_fast
+
+        if is_fast_mode() and self.device.type == "tpu":
+            o, S = kda_recurrence_fast(q, k, v, decay, beta, S)
+            cache.kda_state[il] = S
+        else:
+            outs = []
+            for t in range(T):
+                S = S * decay[t].unsqueeze(-1)  # decay on key dim d
+                kt = k[t]                       # [H, hd]
+                vt = v[t]                       # [H, hd]
+                qt = q[t]                       # [H, hd]
+                pred = (S * kt.unsqueeze(-1)).sum(dim=1)
+                delta = beta[t].unsqueeze(-1) * (vt - pred)
+                S = S + kt.unsqueeze(-1) * delta.unsqueeze(1)
+                ot = (S * qt.unsqueeze(-1)).sum(dim=1)
+                outs.append(ot)
+            cache.kda_state[il] = S
+            o = torch.stack(outs, dim=0)  # [T, H, hd]
         o_n = _rms_norm(o, layer.get_buffer("o_norm").reshape(1, 1, hd), cfg.rms_eps)
         y = (o_n * torch.sigmoid(g_raw.reshape(T, H, hd))).reshape(T, C)
         return m["o_proj"](y)
@@ -565,6 +571,7 @@ class Ling32Model(nn.Module):
             enable_shm=enable_shm,
             model_uid=f"ling32_{container_path.stem[:20]}",
             on_demand_loader=_load_ling32_expert,
+            ssd_loader_workers=8,
             device=dev,
         )
 

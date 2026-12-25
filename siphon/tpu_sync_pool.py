@@ -46,9 +46,9 @@ else:
             and torch.accelerator.current_accelerator().type == "tpu"
         )
         if HAS_TORCH_TPU:
-            # Siphon inference is memory/DMA-bound; IEEE FP32 matmul precision eliminates
-            # 7-bit BF16 activation rounding drift across 40-60 layers with zero speed loss.
-            torch.set_float32_matmul_precision("highest")
+            from siphon.kernels import configure_tpu_precision
+
+            configure_tpu_precision(True)
     except Exception:
         HAS_TORCH_TPU = False
 
@@ -234,6 +234,19 @@ class TpuSyncExpertPool:
 
     def _init_tpu_sync_slab(self, model_uid: Optional[str]) -> None:
         assert _TorchKVCacheManager is not None
+        # Reap any orphaned ephemeral SHM files left behind by previously SIGKILLed runs
+        if os.path.isdir("/dev/shm"):
+            for fname in os.listdir("/dev/shm"):
+                if not fname.startswith("siphon_ephem_"):
+                    continue
+                parts = fname.split("_")
+                if len(parts) >= 3 and parts[2].isdigit():
+                    pid = int(parts[2])
+                    if pid != os.getpid() and not os.path.exists(f"/proc/{pid}"):
+                        try:
+                            os.unlink(os.path.join("/dev/shm", fname))
+                        except OSError:
+                            pass
         if self.enable_shm and model_uid and not self.uses_ssd_tier:
             shm_key = f"siphon_{model_uid}"
             srv_name = "warm0"
@@ -563,6 +576,78 @@ class TpuSyncExpertPool:
             self.telemetry.dma_bytes_h2d += len(miss_gids) * self.slot_bytes
 
         return [self._lru[int(g)] for g in global_ids]
+
+    def prefetch_async(
+        self, global_ids: Sequence[int], pinned_gids: Optional[Sequence[int]] = None
+    ) -> Optional[Tuple[object, int, float]]:
+        """Launch non-blocking `tpu-sync` H2D DMA for upcoming slots (overlaps with TPU compute).
+
+        Returns a handle to pass to `await_prefetch()`, or None if all slots are already
+        resident or async `tpu-sync` DMA is unavailable.
+        """
+        if self._mgr is None:
+            return None
+        unique_ids: List[int] = []
+        seen = set()
+        for g in global_ids:
+            ig = int(g)
+            if ig not in seen:
+                seen.add(ig)
+                unique_ids.append(ig)
+
+        pinned = set(unique_ids)
+        if pinned_gids is not None:
+            for g in pinned_gids:
+                pinned.add(int(g))
+
+        miss_gids: List[int] = []
+        miss_hbm_slots: List[int] = []
+
+        for gid in unique_ids:
+            if gid in self._lru:
+                self._lru.move_to_end(gid)
+            else:
+                if self._free_slots:
+                    slot = self._free_slots.pop()
+                else:
+                    victim_gid = None
+                    it_cands = reversed(self._lru) if self.eviction_policy == "mru" else iter(self._lru)
+                    for cand_gid in it_cands:
+                        if cand_gid not in pinned:
+                            victim_gid = cand_gid
+                            break
+                    if victim_gid is None:
+                        # Not enough unpinned HBM slots to double-buffer; skip prefetch safely.
+                        return None
+                    slot = self._lru.pop(victim_gid)
+                    self.telemetry.evictions += 1
+                self._lru[gid] = slot
+                miss_gids.append(gid)
+                miss_hbm_slots.append(slot)
+
+        if not miss_gids:
+            return None
+
+        self.telemetry.hbm_misses += len(miss_gids)
+        # Note: total_lookups will be counted when ensure_resident_batch runs; subtract
+        # prefetched misses from future hbm_hits to keep telemetry accurate.
+        self.telemetry.hbm_hits -= len(miss_gids)
+        miss_host_slots = self._ensure_in_host_tier(miss_gids, record_telemetry=True)
+        src_offs, dst_offs, sizes = _coalesce_spans(miss_host_slots, miss_hbm_slots)
+        fut = self._mgr.h2d(src_offs, dst_offs, sizes)
+        return (fut, len(miss_gids))
+
+    def await_prefetch(self, handle: Optional[Tuple[object, int]]) -> None:
+        """Wait for an in-flight `prefetch_async()` H2D DMA future to complete."""
+        if handle is None:
+            return
+        fut, n_misses = handle
+        t0 = time.perf_counter()
+        if hasattr(fut, "Await"):
+            fut.Await()
+        dt = time.perf_counter() - t0
+        self.telemetry.dma_time_s += dt
+        self.telemetry.dma_bytes_h2d += n_misses * self.slot_bytes
 
 
 class TpuSyncKVOffloader:

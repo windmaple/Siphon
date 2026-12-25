@@ -213,6 +213,12 @@ class Int4G64Lin(nn.Module):
         self.register_buffer("s", s_bf16.reshape(-1, 128) if self._s_tiled else s_bf16, persistent=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        from siphon.kernels import int4_g64_linear_fast, is_fast_mode
+
+        if is_fast_mode() and x.device.type == "tpu":
+            return int4_g64_linear_fast(
+                x, self.p, self.s, self.rows, self.cols, p_tiled=self._p_tiled, s_tiled=self._s_tiled
+            )
         if self.rows <= 32768:
             p_2d = self.p.reshape(self.rows, self.cols // 8) if self._p_tiled else self.p
             s_2d = self.s.reshape(self.rows, self.cols // 64) if self._s_tiled else self.s
@@ -498,9 +504,14 @@ class GlmLoopModel(nn.Module):
         k_cur = torch.cat([kv_cmpr, k_pe], dim=-1).to(torch.float32)  # [T, kv_lora + qk_rope]
 
         # Absorb wk_b [H, kv_lora, qk_nope] into q_nope [T, H, qk_nope] -> [T, H, kv_lora]
-        wk_b = lay.mods["wk_b"].unpack_f32()
-        q_nope_abs = bf16_einsum_f32("thn,hln->thl", q_nope, wk_b)
-        del wk_b
+        from siphon.kernels import int4_g64_batched3d_einsum_fast, is_fast_mode
+
+        if is_fast_mode() and self.device.type == "tpu":
+            q_nope_abs = int4_g64_batched3d_einsum_fast("thn,hln->thl", q_nope, lay.mods["wk_b"])
+        else:
+            wk_b = lay.mods["wk_b"].unpack_f32()
+            q_nope_abs = bf16_einsum_f32("thn,hln->thl", q_nope, wk_b)
+            del wk_b
         q_full = torch.cat([q_nope_abs, q_pe], dim=-1)  # [T, H, kv_lora + qk_rope]
 
         # 4. Update KV cache & compute attention (Pass 2 attends jointly over Pass-1 base + Pass-2 SWA window)
@@ -529,9 +540,12 @@ class GlmLoopModel(nn.Module):
             attn_latent = bf16_einsum_f32("thm,ml->thl", probs, k_bank[:, : cfg.kv_lora_rank])
 
         # Expand values via wv_b [H, v_dim, kv_lora] -> [T, H, v_dim] -> wo
-        wv_b = lay.mods["wv_b"].unpack_f32()
-        attn_heads = bf16_einsum_f32("thl,hvl->thv", attn_latent, wv_b)
-        del wv_b
+        if is_fast_mode() and self.device.type == "tpu":
+            attn_heads = int4_g64_batched3d_einsum_fast("thl,hvl->thv", attn_latent, lay.mods["wv_b"])
+        else:
+            wv_b = lay.mods["wv_b"].unpack_f32()
+            attn_heads = bf16_einsum_f32("thl,hvl->thv", attn_latent, wv_b)
+            del wv_b
         attn_out = lay.mods["wo"](attn_heads.reshape(T, cfg.num_attention_heads * cfg.v_head_dim))
 
         ffn_inp = residual + attn_out

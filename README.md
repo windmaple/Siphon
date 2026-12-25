@@ -56,8 +56,44 @@ Siphon runs frontier sparse MoE and large dense models (up to 754B / 230+ GiB on
 ```bash
 source ~/data/venv-torch/bin/activate
 pip install torch-tpu tpu-sync-torch safetensors tokenizers gguf zstandard fastapi uvicorn pytest
+# Optional: Tokamax Pallas Mosaic TPU kernels (used automatically for ragged_dot MoE prefill on TPU v5e)
+pip install "tokamax>=0.0.19"
 pip install -e .
 ```
+
+## Performance optimizations (Tokamax + TorchTPU `torch.compile` + async `tpu-sync` DMA)
+
+Siphon defaults to `SIPHON_PRECISION=fast` (BF16 MXU matmuls with FP32 norms, routers, KV caches, and GDN/KDA states) while `siphon parity` automatically switches to `SIPHON_PRECISION=parity` (IEEE-FP32 `highest` precision) for strict bit-level CPU-vs-TPU verification.
+
+Key optimizations in `siphon/kernels.py`, `siphon/tpu_sync_pool.py`, `siphon/quant.py`, and `siphon/engine.py`:
+
+- **Tokamax Pallas Mosaic TPU `ragged_dot`** (`tokamax.experimental.torch_tpu.ops.ragged_dot`, automatic fallback to `torch.tpu.ops.ragged_dot`): Groups routed MoE prefill tokens by active HBM expert slot, eliminating ~16x wasted FLOPs and mid-layer TPU sync stalls.
+- **Pure-`int32` zero-split INT4-g64 dequant + matmul**: Unpacks INT4 nibbles and BF16 scales using pure 32-bit `int32` shifts and same-width `view(float32)` in 8-way nibble-plane order, eliminating cross-bitwidth `.view(uint8)` / `.view(bfloat16)` `split_compiler` graph breaks and 64x TPU `(8, 128)` minor-dimension tile padding (`12.36 ms` -> `1.37 ms/slab`, 9x faster).
+- **Whole-block `torch.compile(backend="tpu")`**: Fuses full Attention blocks, GDN blocks, Router+SharedExpert blocks, unrolled multi-slab FFN blocks, GLM-5.4 3D MLA `wk_b`/`wv_b`, DeepSeek-V4.1 20-step Sinkhorn-Knopp mHC, and Ling-3.2 KDA scans into compact XLA graphs (reducing XLA dispatches by **22x-55x**).
+- **Chunkwise parallel WY-representation Gated DeltaNet**: Replaces the sequential Python token loop in Qwen3.6 / Qwen4 / Ornith with exact triangular-solve chunked prefill (`T <= 64`) plus a compiled single-step decode graph.
+- **Padded single-pass prefill (`valid_len`)**: Pads prompt tails (`rem <= 64`) to static power-of-2 buckets `(8, 16, 32, 64)` with masked GDN/MoE/KV updates so 50-60 token prompts execute in **1 forward pass** instead of 3-5 passes.
+- **Async double-buffered `tpu-sync` H2D prefetching**: Overlaps `manager.h2d(...)` DMA for layer `il + 1` behind layer `il` FFN compute on dense-slab models (Gemma-4, Glimmer), achieving **19.3-21.2 GB/s** effective overlapped H2D throughput.
+- **On-TPU greedy `argmax` & 8-worker Tier-3 SSD loader**: Eliminates 1 MB/step D2H logits copies during greedy decode and parallelizes cold SSD expert loading (`1.3-2.4 GB/s`).
+
+Runtime knobs:
+- `SIPHON_PRECISION=fast|parity` (default `fast`; `siphon parity` forces `parity`).
+- `SIPHON_RAGGED_DOT=auto|tokamax|torch|off` (default `auto` -> Tokamax Pallas `ragged_dot` first, then `torch.tpu.ops.ragged_dot`).
+- `SIPHON_COMPILE=1|0` (default `1` in `fast` mode).
+
+### Verified before vs after benchmarks on Cloud TPU v5e-1
+
+Measured on a single `v5litepod-1` chip (16 GiB HBM, 52-207 token prompts, 32 decode tokens unless noted):
+
+| Model | Type | Prefill before | Prefill after | Prefill speedup | Decode before | Decode after | Decode speedup | Fast-mode `eval50` / Parity |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **Qwen3.6-35B-A3B** | Hybrid GDN + MoE (MXFP4) | 3.0 tok/s | **116.6 tok/s**\* | **38.9x** | 1.65 tok/s | **15.49 tok/s** | **9.4x** | **45/50 (90.0%)** / 41/41 PASS |
+| **Gemma-4-31B-it** | 60L Dense-Slab (Q4_K_M) | 1.8 tok/s | **76.5 tok/s** | **42.5x** | 0.12 tok/s | **1.60 tok/s** (`1.96` eval50) | **13.3x** | **48/50 (96.0%)** / 61/61 PASS |
+| **Meta-Muse-Glimmer-1.5-30B** | 52L Dense-Slab (Q4_K) | 3.6 tok/s | **88.6 tok/s** | **24.6x** | 0.14 tok/s | **1.69 tok/s** | **12.1x** | 177.7 GB H2D @ 21.2 GB/s eff. |
+| **DeepSeek-V4.1-Flash-1214** | 467B mHC + MoE (SSD Tier-3) | 0.35 tok/s | **0.53 tok/s** | **1.53x** (~3.3x compute) | 0.04 tok/s† | **0.22 tok/s** | **5.5x** | SSD-bound (103.9 GB @ 2.21 GB/s) |
+| **GLM-5.4 (754B)** | 106-visit Loop MoE (SSD Tier-3) | 370.2s (26t) | **214.2s** (26t) | **1.73x** (~5.4x compute) | 0.025 tok/s† | **0.07 tok/s** | **2.8x** | SSD-bound (286.3 GB @ 1.32 GB/s) |
+
+\* `116.6 tok/s` with Tokamax Pallas `ragged_dot` (`108.5 tok/s` with `torch.tpu.ops.ragged_dot`; `98.3 tok/s` on a 183-token prompt).  
+† Original single-worker Tier-3 SSD baseline; remaining runtime on 467B/754B models is dominated by reading 104-286 GB of cold experts from SSD.
 
 ## Usage
 
@@ -207,15 +243,16 @@ Note: The 9 single-prompt outliers across the 550 runs occur exclusively in spar
 
 ## Project layout
 
-- `siphon/tpu_sync_pool.py` - 3-tier unified cross-layer LRU/MRU `TpuSyncExpertPool` (TPU HBM <-> `tpu-sync-torch` Host DRAM <-> SSD) and `TpuSyncKVOffloader`.
+- `siphon/kernels.py` - High-performance TPU v5e kernels: Tokamax Pallas Mosaic TPU `ragged_dot`, pure-`int32` zero-split INT4-g64 unpack, whole-block `torch.compile(backend="tpu")` Attention/GDN/FFN/MLA/KDA/mHC kernels, and chunkwise parallel WY-GDN.
+- `siphon/tpu_sync_pool.py` - 3-tier unified cross-layer LRU/MRU `TpuSyncExpertPool` (TPU HBM <-> `tpu-sync-torch` Host DRAM <-> parallel 8-worker SSD) with async double-buffered `prefetch_async()` / `await_prefetch()` and `TpuSyncKVOffloader`.
 - `siphon/quant.py` - TPU v5e tile alignment, rowwise INT8, tile-dense 2D INT4-g64 with optional SmoothQuant `inv_sxd` activation scaling, and branchless VPU NVFP4 / MXFP8 / MXFP4 decoders.
 - `siphon/gguf_io.py`, `siphon/sk_container_io.py`, `siphon/safetensors_io.py` - Readers for GGUF, 6-section S_K containers, and sharded safetensors checkpoints.
 - `siphon/csrc/` - 24-core OpenMP C++ dequantization and FWHT-128 host kernels.
 - `siphon/models/` - TorchTPU implementations for all 12 models (`qwen4.py`, `inkling2.py`, `qwen36.py`, `glimmer.py`, `nemochonk.py`, `ling32.py`, `hy4flash.py`, `deepseek_v41.py`, `gemma4.py`, `glm54.py`) with zero-overhead `record_layer(...)` parity hooks.
-- `siphon/engine.py` - Unified auto-detecting inference engine, binary-bucket prefill chunking, tokenizer loaders, and native chat templates.
+- `siphon/engine.py` - Unified auto-detecting inference engine, padded single-pass & binary-bucket prefill chunking, on-TPU greedy argmax, tokenizer loaders, and native chat templates.
 - `siphon/parity.py` - Teacher-forced layer-by-layer CPU vs TPU numerical parity harness (`siphon parity`).
 - `siphon/eval_suite.py` - 50-prompt medium-complexity correctness benchmark (`siphon eval50`).
 - `siphon/server.py`, `siphon/cli.py` - FastAPI OpenAI-compatible server and CLI (`download`, `run`, `bench`, `eval50`, `parity`, `serve`).
 - `eval50_results/`, `parity_results/`, `parity50_results/` - Raw JSON logs for 50-prompt correctness and layer-by-layer parity runs.
 - `notebooks/siphon_colab_tpu_v5e.ipynb` - End-to-end Google Colab TPU v5e-1 walkthrough notebook (installation, model picker, `SiphonEngine`, multi-turn chat, `siphon parity`, `siphon eval50`, and `siphon serve`).
-- `tests/` - Unit and integration tests (`test_core.py`, `test_models.py`, `test_gemma4.py`, `test_glm54.py`, `test_parity.py` - 19/19 passing on TPU v5e-1).
+- `tests/` - Unit and integration tests (`test_core.py`, `test_models.py`, `test_gemma4.py`, `test_glm54.py`, `test_kernels.py`, `test_parity.py` - 29/29 passing on TPU v5e-1).

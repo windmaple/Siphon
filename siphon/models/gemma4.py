@@ -220,6 +220,10 @@ class Int4G64Lin(nn.Module):
         self.cols = cols
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        from siphon.kernels import int4_g64_linear_fast, is_fast_mode
+
+        if is_fast_mode() and x.device.type == "tpu":
+            return int4_g64_linear_fast(x, self.p, self.s, self.rows, self.cols)
         p_u8 = self.p.view(torch.uint8)  # [rows, cols // 2]
         lo = (p_u8 & 0x0F).to(torch.int8) - 8
         hi = ((p_u8 >> 4) & 0x0F).to(torch.int8) - 8
@@ -265,6 +269,10 @@ class TiedInt4G64EmbedHead(nn.Module):
         return w.to(torch.float32) * self.embed_scale
 
     def lm_head(self, x: torch.Tensor) -> torch.Tensor:
+        from siphon.kernels import int4_g64_linear_fast, is_fast_mode
+
+        if is_fast_mode() and x.device.type == "tpu":
+            return int4_g64_linear_fast(x, self.p, self.s, self.vocab_size, self.hidden_size)
         x_b = x.to(torch.float32)
         parts = []
         V = self.vocab_size
@@ -391,8 +399,10 @@ class Gemma4LayerTrunk(nn.Module):
 @dataclass
 class Gemma4Cache:
     max_ctx: int
-    kv_k: List[torch.Tensor]  # per layer: [cap, n_kv, hd] bf16
+    kv_k: List[torch.Tensor]  # per layer: [cap, n_kv, hd]
     kv_v: List[torch.Tensor]
+    slot_ids_swa: torch.Tensor
+    slot_ids_full: torch.Tensor
     seq_len: int = 0
 
     @classmethod
@@ -405,7 +415,14 @@ class Gemma4Cache:
             hd = cfg.head_dim if is_swa else cfg.global_head_dim
             ks.append(torch.zeros((cap, n_kv, hd), dtype=torch.float32, device=dev))
             vs.append(torch.zeros((cap, n_kv, hd), dtype=torch.float32, device=dev))
-        return cls(max_ctx=max_ctx, kv_k=ks, kv_v=vs, seq_len=0)
+        return cls(
+            max_ctx=max_ctx,
+            kv_k=ks,
+            kv_v=vs,
+            slot_ids_swa=torch.arange(cfg.sliding_window, dtype=torch.long, device=dev),
+            slot_ids_full=torch.arange(max_ctx, dtype=torch.long, device=dev),
+            seq_len=0,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -445,10 +462,15 @@ class Gemma4Model(nn.Module):
 
     @torch.inference_mode()
     def forward(
-        self, token_ids: np.ndarray | Sequence[int], cache: Gemma4Cache, return_last_only: bool = True
+        self,
+        token_ids: np.ndarray | Sequence[int],
+        cache: Gemma4Cache,
+        return_last_only: bool = True,
+        valid_len: Optional[int] = None,
     ) -> torch.Tensor:
         ids = torch.tensor([int(t) for t in token_ids], dtype=torch.long, device=self.device)
         T = int(ids.shape[0])
+        vlen = T if valid_len is None else int(valid_len)
         pos_start = cache.seq_len
         cfg = self.cfg
         D = cfg.hidden_size
@@ -460,83 +482,132 @@ class Gemma4Model(nn.Module):
         x = self.embed_head.embed(ids)  # [T, D] f32, scaled by sqrt(D)
         record_layer("embed", x)
 
+        from siphon.kernels import (
+            eval_int4_g64_dense_slabs_fast,
+            gemma4_attn_post_ffn_prep_fast,
+            gemma4_attn_qkv_rope_fast,
+            gemma4_ffn_post_fast,
+            is_fast_mode,
+            sdpa_gqa_cached_fast,
+        )
+
+        use_fast_slabs = is_fast_mode() and self.device.type == "tpu"
+        pending_pf = None
+        recent_gids: List[List[int]] = []
         for il in range(cfg.num_hidden_layers):
             layer: Gemma4LayerTrunk = self.layers[il]
             hd = layer.head_dim
             n_kv = layer.n_kv
             n_rep = n_head // n_kv
+            inv_f = self.inv_freq_swa if layer.is_swa else self.inv_freq_full
 
             # 1. Self-Attention
             residual = x
-            h = _rms_norm(x, layer.input_layernorm, cfg.rms_norm_eps)
-
-            q = layer.wq(h).reshape(T, n_head, hd)
-            k_raw = layer.wk(h).reshape(T, n_kv, hd)
-            v_raw = layer.wv(h).reshape(T, n_kv, hd) if layer.wv is not None else k_raw
-
-            inv_f = self.inv_freq_swa if layer.is_swa else self.inv_freq_full
-            q = _apply_rope_half(_rms_norm(q, layer.q_norm.reshape(1, 1, hd), cfg.rms_norm_eps), positions, inv_f)
-            k = _apply_rope_half(_rms_norm(k_raw, layer.k_norm.reshape(1, 1, hd), cfg.rms_norm_eps), positions, inv_f)
-            v = _rms_norm(v_raw, None, cfg.rms_norm_eps)  # weightless v_norm
+            if use_fast_slabs:
+                q, k, v = gemma4_attn_qkv_rope_fast(
+                    x, layer, positions, inv_f, n_head=n_head, eps=cfg.rms_norm_eps
+                )
+            else:
+                h = _rms_norm(x, layer.input_layernorm, cfg.rms_norm_eps)
+                q = layer.wq(h).reshape(T, n_head, hd)
+                k_raw = layer.wk(h).reshape(T, n_kv, hd)
+                v_raw = layer.wv(h).reshape(T, n_kv, hd) if layer.wv is not None else k_raw
+                q = _apply_rope_half(_rms_norm(q, layer.q_norm.reshape(1, 1, hd), cfg.rms_norm_eps), positions, inv_f)
+                k = _apply_rope_half(_rms_norm(k_raw, layer.k_norm.reshape(1, 1, hd), cfg.rms_norm_eps), positions, inv_f)
+                v = _rms_norm(v_raw, None, cfg.rms_norm_eps)  # weightless v_norm
 
             k_cache, v_cache = cache.kv_k[il], cache.kv_v[il]
             cap = k_cache.shape[0]
-            slot_ids = torch.arange(cap, dtype=torch.long, device=self.device)
+            slot_ids = cache.slot_ids_swa if layer.is_swa else cache.slot_ids_full
             if layer.is_swa:
                 slots = positions % cap
                 k_cache[slots] = k.to(torch.float32)
                 v_cache[slots] = v.to(torch.float32)
-                dist = (positions.unsqueeze(1) - slot_ids.unsqueeze(0)) % cap
-                key_pos = positions.unsqueeze(1) - dist
-                mask = (key_pos >= 0) & (dist < cap)
             else:
                 k_cache[positions] = k.to(torch.float32)
                 v_cache[positions] = v.to(torch.float32)
-                mask = slot_ids.unsqueeze(0) <= positions.unsqueeze(1)
 
             # Gemma 4 uses unit attention scaling (1.0), NOT 1 / sqrt(hd)!
-            q_g = q.reshape(T, n_kv, n_rep, hd)
-            scores = bf16_einsum_f32("tgrd,sgd->tgrs", q_g, k_cache).reshape(T, n_head, cap)
-            scores = torch.where(mask.unsqueeze(1), scores, torch.full_like(scores, -1e30))
-            probs = torch.softmax(scores, dim=-1)
-            attn_out = bf16_einsum_f32(
-                "tgrs,sgd->tgrd",
-                probs.reshape(T, n_kv, n_rep, cap),
-                v_cache,
-            ).reshape(T, n_head * hd)
-            attn_out = layer.wo(attn_out)
-            x = residual + _rms_norm(attn_out, layer.post_attention_layernorm, cfg.rms_norm_eps)
+            if use_fast_slabs:
+                attn_out = sdpa_gqa_cached_fast(
+                    q, k_cache, v_cache, positions, slot_ids, is_swa=layer.is_swa, scale=1.0
+                )
+                x, h_ffn = gemma4_attn_post_ffn_prep_fast(residual, attn_out, layer, eps=cfg.rms_norm_eps)
+                residual = x
+            else:
+                if layer.is_swa:
+                    dist = (positions.unsqueeze(1) - slot_ids.unsqueeze(0)) % cap
+                    key_pos = positions.unsqueeze(1) - dist
+                    mask = (key_pos >= 0) & (dist < cap)
+                else:
+                    mask = slot_ids.unsqueeze(0) <= positions.unsqueeze(1)
+                q_g = q.reshape(T, n_kv, n_rep, hd)
+                scores = bf16_einsum_f32("tgrd,sgd->tgrs", q_g, k_cache).reshape(T, n_head, cap)
+                scores = torch.where(mask.unsqueeze(1), scores, torch.full_like(scores, -1e30))
+                probs = torch.softmax(scores, dim=-1)
+                attn_out = bf16_einsum_f32(
+                    "tgrs,sgd->tgrd",
+                    probs.reshape(T, n_kv, n_rep, cap),
+                    v_cache,
+                ).reshape(T, n_head * hd)
+                attn_out = layer.wo(attn_out)
+                x = residual + _rms_norm(attn_out, layer.post_attention_layernorm, cfg.rms_norm_eps)
+                residual = x
+                h_ffn = _rms_norm(x, layer.pre_feedforward_layernorm, cfg.rms_norm_eps)
 
-            # 2. Tiered Dense GeGLU FFN via TpuSyncExpertPool (MRU eviction)
-            residual = x
-            h_ffn = _rms_norm(x, layer.pre_feedforward_layernorm, cfg.rms_norm_eps)
+            # 2. Tiered Dense GeGLU FFN via TpuSyncExpertPool (MRU eviction + async H2D prefetch!)
+            if pending_pf is not None:
+                self.expert_pool.await_prefetch(pending_pf)
+                pending_pf = None
             gids = [self.expert_pool.global_id(il, s) for s in range(cfg.ffn_slices)]
             hbm_slots = self.expert_pool.ensure_resident_batch(gids)
-            ffn_acc = torch.zeros((T, D), dtype=torch.float32, device=self.device)
-            for sid in hbm_slots:
-                blob = fetch_single_blob(self.expert_pool.hbm_pool, sid)
-                w_gu = dequant_int4_g64_torch(
-                    slice_blob_u8(blob, lay["gu_p_off"], lay["gu_p_bytes"]),
-                    slice_blob_u8(blob, lay["gu_s_off"], lay["gu_s_bytes"]),
-                    2 * slice_i,
-                    D,
+            # Launch non-blocking H2D DMA for next layer's slabs BEFORE running this layer's FFN!
+            # Pin recent layers' slabs so async DMA never overwrites an in-flight TPU read.
+            if use_fast_slabs and il + 1 < cfg.num_hidden_layers:
+                next_gids = [self.expert_pool.global_id(il + 1, s) for s in range(cfg.ffn_slices)]
+                pin_all = list(gids)
+                for rg in recent_gids:
+                    pin_all.extend(rg)
+                pending_pf = self.expert_pool.prefetch_async(next_gids, pinned_gids=pin_all)
+            recent_gids.append(gids)
+            if len(recent_gids) > 3:
+                recent_gids.pop(0)
+            if use_fast_slabs:
+                ffn_acc = eval_int4_g64_dense_slabs_fast(
+                    self.expert_pool.hbm_pool,
+                    hbm_slots,
+                    h_ffn,
+                    lay,
+                    activation="gelu_tanh",
+                    batch_size=cfg.ffn_slices,
                 )
-                w_dn = dequant_int4_g64_torch(
-                    slice_blob_u8(blob, lay["dn_p_off"], lay["dn_p_bytes"]),
-                    slice_blob_u8(blob, lay["dn_s_off"], lay["dn_s_bytes"]),
-                    D,
-                    slice_i,
-                )
-                gu = bf16_matmul_f32(h_ffn, w_gu.t())  # [T, 2*slice_i]
-                act = F.gelu(gu[:, :slice_i], approximate="tanh") * gu[:, slice_i:]
-                ffn_acc = ffn_acc + bf16_matmul_f32(act, w_dn.t())
-                del blob, w_gu, w_dn, gu, act
-            x = residual + _rms_norm(ffn_acc, layer.post_feedforward_layernorm, cfg.rms_norm_eps)
-            x = x * layer.layer_scalar
+                x = gemma4_ffn_post_fast(residual, ffn_acc, layer, eps=cfg.rms_norm_eps)
+            else:
+                ffn_acc = torch.zeros((T, D), dtype=torch.float32, device=self.device)
+                for sid in hbm_slots:
+                    blob = fetch_single_blob(self.expert_pool.hbm_pool, sid)
+                    w_gu = dequant_int4_g64_torch(
+                        slice_blob_u8(blob, lay["gu_p_off"], lay["gu_p_bytes"]),
+                        slice_blob_u8(blob, lay["gu_s_off"], lay["gu_s_bytes"]),
+                        2 * slice_i,
+                        D,
+                    )
+                    w_dn = dequant_int4_g64_torch(
+                        slice_blob_u8(blob, lay["dn_p_off"], lay["dn_p_bytes"]),
+                        slice_blob_u8(blob, lay["dn_s_off"], lay["dn_s_bytes"]),
+                        D,
+                        slice_i,
+                    )
+                    gu = bf16_matmul_f32(h_ffn, w_gu.t())  # [T, 2*slice_i]
+                    act = F.gelu(gu[:, :slice_i], approximate="tanh") * gu[:, slice_i:]
+                    ffn_acc = ffn_acc + bf16_matmul_f32(act, w_dn.t())
+                    del blob, w_gu, w_dn, gu, act
+                x = residual + _rms_norm(ffn_acc, layer.post_feedforward_layernorm, cfg.rms_norm_eps)
+                x = x * layer.layer_scalar
             record_layer(f"layer.{il:02d}", x)
 
-        cache.seq_len += T
-        x_sel = x[-1:] if return_last_only else x
+        cache.seq_len += vlen
+        x_sel = x[vlen - 1 : vlen] if return_last_only else x[:vlen]
         h_final = _rms_norm(x_sel, self.final_norm, cfg.rms_norm_eps)
         head = self.lm_head_separate if self.lm_head_separate is not None else self.embed_head
         logits = head.lm_head(h_final)

@@ -646,6 +646,7 @@ class Hy4FlashModel(nn.Module):
             enable_shm=enable_shm,
             model_uid=f"hy4_{container_path.stem[:20]}",
             on_demand_loader=_load_hy4_expert,
+            ssd_loader_workers=8,
             device=dev,
         )
 

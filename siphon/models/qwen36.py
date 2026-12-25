@@ -195,6 +195,7 @@ class Qwen36Cache:
     gdn_conv: Dict[int, torch.Tensor]
     kv_k: Dict[int, torch.Tensor]
     kv_v: Dict[int, torch.Tensor]
+    slot_ids: torch.Tensor
     seq_len: int = 0
 
     @classmethod
@@ -209,7 +210,15 @@ class Qwen36Cache:
             else:
                 gdn_state[il] = torch.zeros((cfg.ssm_v_heads, cfg.ssm_state_size, cfg.ssm_state_size), dtype=torch.float32, device=dev)
                 gdn_conv[il] = torch.zeros((cfg.ssm_conv_kernel - 1, conv_dim), dtype=torch.float32, device=dev)
-        return cls(max_ctx=max_ctx, gdn_state=gdn_state, gdn_conv=gdn_conv, kv_k=kv_k, kv_v=kv_v, seq_len=0)
+        return cls(
+            max_ctx=max_ctx,
+            gdn_state=gdn_state,
+            gdn_conv=gdn_conv,
+            kv_k=kv_k,
+            kv_v=kv_v,
+            slot_ids=torch.arange(max_ctx, dtype=torch.long, device=dev),
+            seq_len=0,
+        )
 
 
 class Qwen36Model(nn.Module):
@@ -241,9 +250,12 @@ class Qwen36Model(nn.Module):
     def create_cache(self, max_ctx: int = 4096) -> Qwen36Cache:
         return Qwen36Cache.create(self.cfg, max_ctx=max_ctx, device=self.device)
 
-    def _run_gdn(self, layer: Qwen36LayerTrunk, il: int, h: torch.Tensor, cache: Qwen36Cache) -> torch.Tensor:
+    def _run_gdn(
+        self, layer: Qwen36LayerTrunk, il: int, h: torch.Tensor, cache: Qwen36Cache, valid_len: Optional[int] = None
+    ) -> torch.Tensor:
         cfg = self.cfg
         T = h.shape[0]
+        vlen = T if valid_len is None else int(valid_len)
         hk, hv, S = cfg.ssm_k_heads, cfg.ssm_v_heads, cfg.ssm_state_size
         qk_dim, v_dim = hk * S, hv * S
         gdn_rep = hv // hk
@@ -262,7 +274,7 @@ class Qwen36Model(nn.Module):
             + ext[2 : T + 2] * cw[:, 2].unsqueeze(0)
             + ext[3 : T + 3] * cw[:, 3].unsqueeze(0)
         )
-        cache.gdn_conv[il] = ext[T : T + 3].clone()
+        cache.gdn_conv[il] = ext[vlen : vlen + 3].clone()
         conv_act = F.silu(conv_out)
 
         q = conv_act[:, :qk_dim].reshape(T, hk, S)
@@ -278,21 +290,28 @@ class Qwen36Model(nn.Module):
 
         v_a = a + layer.dt_bias.to(torch.float32).unsqueeze(0)
         sp = torch.where(v_a > 20.0, v_a, torch.log1p(torch.exp(torch.clamp(v_a, max=20.0))))
-        g = torch.exp(sp * layer.ssm_a.to(torch.float32).unsqueeze(0))
+        log_g = sp * layer.ssm_a.to(torch.float32).unsqueeze(0)
         beta = torch.sigmoid(b)
 
         inv_sqrt_s = 1.0 / math.sqrt(S)
         st = cache.gdn_state[il]  # [hv, S_v, S_k] -> matching q36ref: S[h, i, j] * k[j]
-        outs = []
-        for t in range(T):
-            qt, kt, vt, gt, bt = q_exp[t], k_exp[t], v[t], g[t], beta[t]
-            sk = (st * kt.unsqueeze(1)).sum(dim=-1)
-            delta = (vt - gt.unsqueeze(-1) * sk) * bt.unsqueeze(-1)
-            st = gt[:, None, None] * st + delta.unsqueeze(-1) * kt.unsqueeze(1)
-            ot = (st * qt.unsqueeze(1)).sum(dim=-1) * inv_sqrt_s
-            outs.append(ot)
-        cache.gdn_state[il] = st
-        oc = torch.stack(outs, dim=0)
+        from siphon.kernels import gdn_recurrence_fast, is_fast_mode
+
+        if is_fast_mode() and self.device.type == "tpu":
+            oc, st = gdn_recurrence_fast(q_exp, k_exp, v, log_g, beta, st, inv_sqrt_s, valid_len=vlen)
+            cache.gdn_state[il] = st
+        else:
+            g = torch.exp(log_g)
+            outs = []
+            for t in range(T):
+                qt, kt, vt, gt, bt = q_exp[t], k_exp[t], v[t], g[t], beta[t]
+                sk = (st * kt.unsqueeze(1)).sum(dim=-1)
+                delta = (vt - gt.unsqueeze(-1) * sk) * bt.unsqueeze(-1)
+                st = gt[:, None, None] * st + delta.unsqueeze(-1) * kt.unsqueeze(1)
+                ot = (st * qt.unsqueeze(1)).sum(dim=-1) * inv_sqrt_s
+                outs.append(ot)
+            cache.gdn_state[il] = st
+            oc = torch.stack(outs, dim=0)
 
         # qwen35moe uses SiLU(z) gated RMSNorm (NOT sigmoid(z) like Qwen4!)
         oc_norm = _rms_norm(oc, layer.ssm_norm.reshape(1, 1, S), eps) * F.silu(z.reshape(T, hv, S))
@@ -317,19 +336,24 @@ class Qwen36Model(nn.Module):
         cache.kv_k[il][positions] = k.to(torch.float32)
         cache.kv_v[il][positions] = v_raw.to(torch.float32)
 
-        cap = cache.kv_k[il].shape[0]
-        slot_ids = torch.arange(cap, dtype=torch.long, device=self.device)
-        causal = slot_ids.unsqueeze(0) <= positions.unsqueeze(1)
+        from siphon.kernels import is_fast_mode, sdpa_gqa_cached_fast
 
-        q_g = q.reshape(T, n_kv, n_rep, hd)
-        scores = bf16_einsum_f32("tgrd,sgd->tgrs", q_g, cache.kv_k[il]).reshape(T, n_head, cap) / math.sqrt(hd)
-        scores = torch.where(causal.unsqueeze(1), scores, torch.full_like(scores, -1e30))
-        probs = torch.softmax(scores, dim=-1)
-        attn_out = bf16_einsum_f32(
-            "tgrs,sgd->tgrd",
-            probs.reshape(T, n_kv, n_rep, cap),
-            cache.kv_v[il],
-        ).reshape(T, n_head, hd)
+        if is_fast_mode() and self.device.type == "tpu":
+            attn_out = sdpa_gqa_cached_fast(
+                q, cache.kv_k[il], cache.kv_v[il], positions, cache.slot_ids, is_swa=False, scale=1.0 / math.sqrt(hd)
+            ).reshape(T, n_head, hd)
+        else:
+            cap = cache.kv_k[il].shape[0]
+            causal = cache.slot_ids.unsqueeze(0) <= positions.unsqueeze(1)
+            q_g = q.reshape(T, n_kv, n_rep, hd)
+            scores = bf16_einsum_f32("tgrd,sgd->tgrs", q_g, cache.kv_k[il]).reshape(T, n_head, cap) / math.sqrt(hd)
+            scores = torch.where(causal.unsqueeze(1), scores, torch.full_like(scores, -1e30))
+            probs = torch.softmax(scores, dim=-1)
+            attn_out = bf16_einsum_f32(
+                "tgrs,sgd->tgrd",
+                probs.reshape(T, n_kv, n_rep, cap),
+                cache.kv_v[il],
+            ).reshape(T, n_head, hd)
         attn_out = (attn_out * torch.sigmoid(gate_a)).reshape(T, n_head * hd)
         return layer.o_proj(attn_out)
 
@@ -345,42 +369,101 @@ class Qwen36Model(nn.Module):
 
     @torch.inference_mode()
     def forward(
-        self, token_ids: np.ndarray | Sequence[int], cache: Qwen36Cache, return_last_only: bool = True
+        self,
+        token_ids: np.ndarray | Sequence[int],
+        cache: Qwen36Cache,
+        return_last_only: bool = True,
+        valid_len: Optional[int] = None,
     ) -> torch.Tensor:
         ids = torch.tensor([int(t) for t in token_ids], dtype=torch.long, device=self.device)
         T = int(ids.shape[0])
+        vlen = T if valid_len is None else int(valid_len)
         pos_start = cache.seq_len
         cfg = self.cfg
 
         x = self.embed_q[ids].to(torch.float32) * self.embed_scale[ids].unsqueeze(-1)
         record_layer("embed", x)
 
+        from siphon.kernels import (
+            is_fast_mode,
+            qwen36_full_attn_out_fast,
+            qwen36_full_attn_qkv_rope_fast,
+            qwen36_gdn_block_fast,
+            qwen36_router_shared_fast,
+            sdpa_gqa_cached_fast,
+        )
+
+        use_fast = is_fast_mode() and self.device.type == "tpu"
+        positions = pos_start + torch.arange(T, dtype=torch.long, device=self.device)
         for il in range(cfg.num_hidden_layers):
             layer: Qwen36LayerTrunk = self.layers[il]
-            h = _rms_norm(x, layer.attn_norm, cfg.rms_norm_eps)
-            if layer.is_full:
-                y = self._run_full_attn(layer, il, h, cache, pos_start)
+            if use_fast and not layer.is_full and T <= 64:
+                x, cache.gdn_conv[il], cache.gdn_state[il] = qwen36_gdn_block_fast(
+                    x,
+                    layer,
+                    cache.gdn_conv[il],
+                    cache.gdn_state[il],
+                    hk=cfg.ssm_k_heads,
+                    hv=cfg.ssm_v_heads,
+                    S=cfg.ssm_state_size,
+                    eps=cfg.rms_norm_eps,
+                    valid_len=vlen,
+                )
+            elif use_fast and layer.is_full:
+                q, k, v_raw, gate_a = qwen36_full_attn_qkv_rope_fast(
+                    x,
+                    layer,
+                    positions,
+                    n_head=cfg.num_attention_heads,
+                    n_kv=cfg.num_key_value_heads,
+                    hd=cfg.head_dim,
+                    n_rot=cfg.n_rot,
+                    theta=cfg.rope_theta,
+                    eps=cfg.rms_norm_eps,
+                )
+                cache.kv_k[il][positions] = k.to(torch.float32)
+                cache.kv_v[il][positions] = v_raw.to(torch.float32)
+                attn_out = sdpa_gqa_cached_fast(
+                    q,
+                    cache.kv_k[il],
+                    cache.kv_v[il],
+                    positions,
+                    cache.slot_ids,
+                    is_swa=False,
+                    scale=1.0 / math.sqrt(cfg.head_dim),
+                ).reshape(T, cfg.num_attention_heads, cfg.head_dim)
+                x = qwen36_full_attn_out_fast(x, attn_out, gate_a, layer)
             else:
-                y = self._run_gdn(layer, il, h, cache)
-            x = x + y
+                h = _rms_norm(x, layer.attn_norm, cfg.rms_norm_eps)
+                if layer.is_full:
+                    y = self._run_full_attn(layer, il, h, cache, pos_start)
+                else:
+                    y = self._run_gdn(layer, il, h, cache, valid_len=vlen)
+                x = x + y
 
-            h2 = _rms_norm(x, layer.post_attn_norm, cfg.rms_norm_eps)
-            r_logits = bf16_matmul_f32(h2, layer.router_w.t())
-            probs = torch.softmax(r_logits, dim=-1)
-            top_w, top_idx = torch.topk(probs, cfg.num_experts_per_tok, dim=-1)
-            top_w = top_w / (torch.sum(top_w, dim=-1, keepdim=True) + 1e-20)
+            if use_fast:
+                h2, top_w, top_idx, sh_out = qwen36_router_shared_fast(
+                    x, layer, top_k=cfg.num_experts_per_tok, eps=cfg.rms_norm_eps
+                )
+            else:
+                h2 = _rms_norm(x, layer.post_attn_norm, cfg.rms_norm_eps)
+                r_logits = bf16_matmul_f32(h2, layer.router_w.t())
+                probs = torch.softmax(r_logits, dim=-1)
+                top_w, top_idx = torch.topk(probs, cfg.num_experts_per_tok, dim=-1)
+                top_w = top_w / (torch.sum(top_w, dim=-1, keepdim=True) + 1e-20)
 
-            sh_act = F.silu(layer.sh_gate(h2)) * layer.sh_up(h2)
-            sh_y = layer.sh_down(sh_act)
-            sg = (h2 * layer.sh_gate_w.to(torch.float32).unsqueeze(0)).sum(dim=-1)
-            sh_out = sh_y * torch.sigmoid(sg).unsqueeze(-1)
+                sh_act = F.silu(layer.sh_gate(h2)) * layer.sh_up(h2)
+                sh_y = layer.sh_down(sh_act)
+                sg = (h2 * layer.sh_gate_w.to(torch.float32).unsqueeze(0)).sum(dim=-1)
+                sh_out = sh_y * torch.sigmoid(sg).unsqueeze(-1)
 
-            top_idx_np = top_idx.cpu().numpy()
+            # Skip dummy padded tokens [vlen..T-1] in MoE routing to avoid spurious H2D misses!
+            top_idx_np = top_idx[:vlen].cpu().numpy()
             layer_base = il * cfg.num_experts
             parts = []
-            step_t = max(1, min(T, max(1, self.expert_pool.hbm_slots // cfg.num_experts_per_tok)))
-            for t0 in range(0, T, step_t):
-                t1 = min(T, t0 + step_t)
+            step_t = max(1, min(vlen, max(1, self.expert_pool.hbm_slots // cfg.num_experts_per_tok)))
+            for t0 in range(0, vlen, step_t):
+                t1 = min(vlen, t0 + step_t)
                 sub_idx = top_idx_np[t0:t1]
                 flat_gids = [layer_base + int(e) for e in sub_idx.reshape(-1)]
                 flat_slots = self.expert_pool.ensure_resident_batch(flat_gids)
@@ -389,12 +472,16 @@ class Qwen36Model(nn.Module):
                     for r in range(t1 - t0)
                 ]
                 parts.append(self._eval_moe_tokens(h2[t0:t1], slot_mat, top_w[t0:t1]))
-            routed = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+            routed_v = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+            if vlen < T:
+                routed = F.pad(routed_v, (0, 0, 0, T - vlen))
+            else:
+                routed = routed_v
             x = x + routed + sh_out
             record_layer(f"layer.{il:02d}", x)
 
-        cache.seq_len += T
-        x_sel = x[-1:] if return_last_only else x
+        cache.seq_len += vlen
+        x_sel = x[vlen - 1 : vlen] if return_last_only else x[:vlen]
         return self.lm_head(_rms_norm(x_sel, self.output_norm, cfg.rms_norm_eps))
 
     @classmethod
