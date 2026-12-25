@@ -137,21 +137,22 @@ pytest -v tests/
 
 ## Verified 50-prompt correctness results on Cloud TPU v5e-1
 
-All 11 models were verified end-to-end on a single `v5litepod-1` chip (16 GiB HBM, 24 vCPUs, 47 GiB host RAM, greedy decoding, `--max-ctx 1024`) using the 50-prompt medium-complexity correctness suite (`siphon/eval_suite.py`: 10 math, 8 logic, 10 coding, 8 knowledge, 7 science, 7 structured). Raw JSON logs for all 11 runs are stored in `eval50_results/`.
+All 12 models were verified end-to-end on a single `v5litepod-1` chip (16 GiB HBM, 24 vCPUs, 47 GiB host RAM, greedy decoding) using the 50-prompt medium-complexity correctness suite (`siphon/eval_suite.py`: 10 math, 8 logic, 10 coding, 8 knowledge, 7 science, 7 structured). Raw JSON logs for all 12 runs are stored in `eval50_results/`.
 
 | # | Model | Format | Tiering backend | Score | Math | Logic | Coding | Knowl. | Sci. | Struct. | Decode | HBM hit | `tpu-sync` H2D DMA |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 1 | **Ling-3.2-Air** | S_K SQ-96 | `tpu_sync_dma+ssd` | **48/50 (96.0%)** | 10/10 | 8/8 | 9/10 | 8/8 | 7/7 | 6/7 | 0.79 tok/s | 18.8% | **13.9 GB/s** |
-| 2 | **Gemma-4-31B-it** | GGUF Q4_K_M | `tpu_sync_dma` | **47/50 (94.0%)**\* | 10/10 | 7/8 | 8/10 | 8/8 | 7/7 | 7/7 | 0.16 tok/s | 57.4% | **14.1 GB/s** |
-| 3 | **Qwen4-35B-A3B** | HF BF16 + PLE | `tpu_sync_dma` | **46/50 (92.0%)** | 10/10 | 5/8 | 10/10 | 8/8 | 7/7 | 6/7 | 1.27 tok/s | 78.9% | **13.1 GB/s** |
-| 4 | **Tencent-Hy4-Flash** | S_K SQ-64 + Engram | `tpu_sync_dma+ssd` | **46/50 (92.0%)** | 9/10 | 6/8 | 10/10 | 8/8 | 7/7 | 6/7 | 0.35 tok/s | 11.0% | **14.0 GB/s** |
-| 5 | **Qwen3.6-35B-A3B** | GGUF MXFP4_MOE | `tpu_sync_dma` | **45/50 (90.0%)** | 9/10 | 7/8 | 8/10 | 8/8 | 7/7 | 6/7 | 1.96 tok/s | 78.9% | **13.2 GB/s** |
-| 6 | **Meta-Muse-Glimmer-1.5-30B** | GGUF Q4_K_M | `tpu_sync_dma` | **44/50 (88.0%)** | 10/10 | 5/8 | 8/10 | 8/8 | 7/7 | 6/7 | 0.19 tok/s | 47.7% | **14.1 GB/s** |
-| 7 | **Inkling-2-Mini** | HF NVFP4 + MXFP8 | `tpu_sync_dma` | **43/50 (86.0%)** | 10/10 | 6/8 | 7/10 | 8/8 | 7/7 | 5/7 | 0.25 tok/s | 74.1% / 63.7% | **13.8-14.0 GB/s** |
-| 8 | **Ornith-1.5-35B-A3B** | GGUF Q4_K_M | `tpu_sync_dma` | **41/50 (82.0%)** | 9/10 | 4/8 | 7/10 | 8/8 | 7/7 | 6/7 | 1.93 tok/s | 78.4% | **13.1 GB/s** |
-| 9 | **Mistral-5-NemoChonk-Nano** | HF MXFP4 | `tpu_sync_dma+ssd` | **41/50 (82.0%)** | 8/10 | 6/8 | 8/10 | 8/8 | 7/7 | 4/7 | 0.86 tok/s | 29.0% | **13.9 GB/s** |
-| 10 | **Qwen3.8-Flash-Next** | GGUF Q2_0 | `tpu_sync_dma+ssd` | **40/50 (80.0%)** | 8/10 | 4/8 | 7/10 | 8/8 | 7/7 | 6/7 | 0.74 tok/s | 23.4% | **13.8 GB/s** |
-| 11 | **DeepSeek-V4.1-Flash-1214** | GGUF IQ1_S/Q1_0 + Engram | `tpu_sync_dma+ssd` | **39/50 (78.0%)** | 8/10 | 4/8 | 7/10 | 8/8 | 6/7 | 6/7 | 0.17 tok/s | 7.0% | **14.1 GB/s** |
+| 1 | **GLM-5.4 (754B)** | GGUF IQ2_S | `tpu_sync_dma+ssd` | **48/50 (96.0%)** | 10/10 | 8/8 | 9/10 | 8/8 | 7/7 | 6/7 | 0.05 tok/s | 11.1% | **14.1 GB/s** |
+| 2 | **Ling-3.2-Air** | S_K SQ-96 | `tpu_sync_dma+ssd` | **48/50 (96.0%)** | 10/10 | 8/8 | 9/10 | 8/8 | 7/7 | 6/7 | 0.79 tok/s | 18.8% | **13.9 GB/s** |
+| 3 | **Gemma-4-31B-it** | GGUF Q4_K_M | `tpu_sync_dma` | **47/50 (94.0%)**\* | 10/10 | 7/8 | 8/10 | 8/8 | 7/7 | 7/7 | 0.16 tok/s | 57.4% | **14.1 GB/s** |
+| 4 | **Qwen4-35B-A3B** | HF BF16 + PLE | `tpu_sync_dma` | **46/50 (92.0%)** | 10/10 | 5/8 | 10/10 | 8/8 | 7/7 | 6/7 | 1.27 tok/s | 78.9% | **13.1 GB/s** |
+| 5 | **Tencent-Hy4-Flash** | S_K SQ-64 + Engram | `tpu_sync_dma+ssd` | **46/50 (92.0%)** | 9/10 | 6/8 | 10/10 | 8/8 | 7/7 | 6/7 | 0.35 tok/s | 11.0% | **14.0 GB/s** |
+| 6 | **Qwen3.6-35B-A3B** | GGUF MXFP4_MOE | `tpu_sync_dma` | **45/50 (90.0%)** | 9/10 | 7/8 | 8/10 | 8/8 | 7/7 | 6/7 | 1.96 tok/s | 78.9% | **13.2 GB/s** |
+| 7 | **Meta-Muse-Glimmer-1.5-30B** | GGUF Q4_K_M | `tpu_sync_dma` | **44/50 (88.0%)** | 10/10 | 5/8 | 8/10 | 8/8 | 7/7 | 6/7 | 0.19 tok/s | 47.7% | **14.1 GB/s** |
+| 8 | **Inkling-2-Mini** | HF NVFP4 + MXFP8 | `tpu_sync_dma` | **43/50 (86.0%)** | 10/10 | 6/8 | 7/10 | 8/8 | 7/7 | 5/7 | 0.25 tok/s | 74.1% / 63.7% | **13.8-14.0 GB/s** |
+| 9 | **Ornith-1.5-35B-A3B** | GGUF Q4_K_M | `tpu_sync_dma` | **41/50 (82.0%)** | 9/10 | 4/8 | 7/10 | 8/8 | 7/7 | 6/7 | 1.93 tok/s | 78.4% | **13.1 GB/s** |
+| 10 | **Mistral-5-NemoChonk-Nano** | HF MXFP4 | `tpu_sync_dma+ssd` | **41/50 (82.0%)** | 8/10 | 6/8 | 8/10 | 8/8 | 7/7 | 4/7 | 0.86 tok/s | 29.0% | **13.9 GB/s** |
+| 11 | **Qwen3.8-Flash-Next** | GGUF Q2_0 | `tpu_sync_dma+ssd` | **40/50 (80.0%)** | 8/10 | 4/8 | 7/10 | 8/8 | 7/7 | 6/7 | 0.74 tok/s | 23.4% | **13.8 GB/s** |
+| 12 | **DeepSeek-V4.1-Flash-1214** | GGUF IQ1_S/Q1_0 + Engram | `tpu_sync_dma+ssd` | **39/50 (78.0%)** | 8/10 | 4/8 | 7/10 | 8/8 | 6/7 | 6/7 | 0.17 tok/s | 7.0% | **14.1 GB/s** |
 
 \* Note: On Gemma-4-31B-it prompt #4, the model answered `2.25` (expected `2`), which matched the harness's numeric regex (`47/50` harness, `46/50` / `92.0%` strict).
 
