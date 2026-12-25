@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import atexit
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -149,6 +150,7 @@ class TpuSyncExpertPool:
         max_host_gb: float = 21.0,
         ssd_slab_path: Optional[str | Path] = None,
         on_demand_loader: Optional[Callable[[int], np.ndarray]] = None,
+        ssd_loader_workers: int = 1,
         eviction_policy: str = "lru",
         device: Optional[torch.device] = None,
     ):
@@ -166,6 +168,11 @@ class TpuSyncExpertPool:
         self.eviction_policy = eviction_policy
         self.telemetry = PoolTelemetry()
         self._on_demand_loader = on_demand_loader
+        self._io_pool: Optional[ThreadPoolExecutor] = (
+            ThreadPoolExecutor(max_workers=int(ssd_loader_workers))
+            if int(ssd_loader_workers) > 1
+            else None
+        )
 
         # Determine Tier 2 host slab capacity (capped to fit cleanly in /dev/shm)
         max_host_slots = max(self.hbm_slots, int((max_host_gb * (1024**3)) // self.slot_bytes))
@@ -302,6 +309,9 @@ class TpuSyncExpertPool:
         self.telemetry = PoolTelemetry()
 
     def close(self) -> None:
+        if self._io_pool is not None:
+            self._io_pool.shutdown(wait=True)
+            self._io_pool = None
         if self._ssd_fd is not None:
             try:
                 os.close(self._ssd_fd)
@@ -461,9 +471,19 @@ class TpuSyncExpertPool:
         if miss_pairs:
             t0 = time.perf_counter()
             if self._on_demand_loader is not None:
-                for ig, h_slot in miss_pairs:
-                    arr = np.ascontiguousarray(self._on_demand_loader(ig), dtype=np.int32)
-                    host_v[h_slot] = arr.reshape(self.slot_rows, self.slot_cols)
+                if self._io_pool is not None and len(miss_pairs) >= 2:
+                    loader = self._on_demand_loader
+
+                    def _load_one(pair: Tuple[int, int]) -> None:
+                        ig, h_slot = pair
+                        arr = np.ascontiguousarray(loader(ig), dtype=np.int32)
+                        host_v[h_slot] = arr.reshape(self.slot_rows, self.slot_cols)
+
+                    list(self._io_pool.map(_load_one, miss_pairs))
+                else:
+                    for ig, h_slot in miss_pairs:
+                        arr = np.ascontiguousarray(self._on_demand_loader(ig), dtype=np.int32)
+                        host_v[h_slot] = arr.reshape(self.slot_rows, self.slot_cols)
             else:
                 assert self._ssd_fd is not None
                 for ig, h_slot in miss_pairs:

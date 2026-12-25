@@ -1,5 +1,7 @@
 # Siphon
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/windmaple/Siphon/blob/main/notebooks/siphon_colab_tpu_v5e.ipynb)
+
 Tiered Mixture-of-Experts (MoE) and dense-slab inference engine for Cloud TPU powered by **TorchTPU (`torch_tpu`)** and **[google/tpu-sync](https://github.com/google/tpu-sync)** (`tpu-sync-torch`).
 
 Siphon runs frontier sparse MoE and large dense models (up to 754B / 230+ GiB on disk) on a single 16 GiB Cloud TPU `v5e-1` chip by combining three storage tiers:
@@ -214,4 +216,5 @@ Note: The 9 single-prompt outliers across the 550 runs occur exclusively in spar
 - `siphon/eval_suite.py` - 50-prompt medium-complexity correctness benchmark (`siphon eval50`).
 - `siphon/server.py`, `siphon/cli.py` - FastAPI OpenAI-compatible server and CLI (`download`, `run`, `bench`, `eval50`, `parity`, `serve`).
 - `eval50_results/`, `parity_results/`, `parity50_results/` - Raw JSON logs for 50-prompt correctness and layer-by-layer parity runs.
+- `notebooks/siphon_colab_tpu_v5e.ipynb` - End-to-end Google Colab TPU v5e-1 walkthrough notebook (installation, model picker, `SiphonEngine`, multi-turn chat, `siphon parity`, `siphon eval50`, and `siphon serve`).
 - `tests/` - Unit and integration tests (`test_core.py`, `test_models.py`, `test_gemma4.py`, `test_glm54.py`, `test_parity.py` - 19/19 passing on TPU v5e-1).

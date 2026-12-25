@@ -873,6 +873,7 @@ class GlmLoopModel(nn.Module):
             max_host_gb=max_host_gb,
             model_uid=f"glm54_{p_path.stem[:20]}",
             on_demand_loader=_load_glm54_expert,
+            ssd_loader_workers=8,
             device=dev,
         )
         pool.finalize_loading(warm_priority_ids=list(range(min(hbm_slots, 32))))
