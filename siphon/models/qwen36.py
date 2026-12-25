@@ -26,6 +26,8 @@ import torch.nn.functional as F
 
 from siphon.gguf_io import GgufModelReader
 from siphon.quant import (
+    bf16_einsum_f32,
+    bf16_matmul_f32,
     eval_int4_g64_moe_chunk,
     int8_linear,
     pair_int4_g64_layout,
@@ -202,8 +204,8 @@ class Qwen36Cache:
         gdn_state, gdn_conv, kv_k, kv_v = {}, {}, {}, {}
         for il in range(cfg.num_hidden_layers):
             if cfg.is_full(il):
-                kv_k[il] = torch.zeros((max_ctx, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16, device=dev)
-                kv_v[il] = torch.zeros((max_ctx, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16, device=dev)
+                kv_k[il] = torch.zeros((max_ctx, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.float32, device=dev)
+                kv_v[il] = torch.zeros((max_ctx, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.float32, device=dev)
             else:
                 gdn_state[il] = torch.zeros((cfg.ssm_v_heads, cfg.ssm_state_size, cfg.ssm_state_size), dtype=torch.float32, device=dev)
                 gdn_conv[il] = torch.zeros((cfg.ssm_conv_kernel - 1, conv_dim), dtype=torch.float32, device=dev)
@@ -249,9 +251,8 @@ class Qwen36Model(nn.Module):
 
         qkv = layer.in_proj_qkv(h)
         z = layer.in_proj_z(h)
-        hb = h.to(torch.bfloat16)
-        a = torch.matmul(hb, layer.w_alpha.t()).to(torch.float32)
-        b = torch.matmul(hb, layer.w_beta.t()).to(torch.float32)
+        a = bf16_matmul_f32(h, layer.w_alpha.t())
+        b = bf16_matmul_f32(h, layer.w_beta.t())
 
         ext = torch.cat([cache.gdn_conv[il], qkv], dim=0)
         cw = layer.conv1d
@@ -285,10 +286,10 @@ class Qwen36Model(nn.Module):
         outs = []
         for t in range(T):
             qt, kt, vt, gt, bt = q_exp[t], k_exp[t], v[t], g[t], beta[t]
-            sk = torch.einsum("hij,hj->hi", st, kt)
+            sk = (st * kt.unsqueeze(1)).sum(dim=-1)
             delta = (vt - gt.unsqueeze(-1) * sk) * bt.unsqueeze(-1)
             st = gt[:, None, None] * st + delta.unsqueeze(-1) * kt.unsqueeze(1)
-            ot = torch.einsum("hij,hj->hi", st, qt) * inv_sqrt_s
+            ot = (st * qt.unsqueeze(1)).sum(dim=-1) * inv_sqrt_s
             outs.append(ot)
         cache.gdn_state[il] = st
         oc = torch.stack(outs, dim=0)
@@ -313,22 +314,22 @@ class Qwen36Model(nn.Module):
         q = _apply_partial_rope(_rms_norm(q_raw, layer.q_norm.reshape(1, 1, hd), eps), positions, cfg.n_rot, cfg.rope_theta)
         k = _apply_partial_rope(_rms_norm(k_raw, layer.k_norm.reshape(1, 1, hd), eps), positions, cfg.n_rot, cfg.rope_theta)
 
-        cache.kv_k[il][positions] = k.to(torch.bfloat16)
-        cache.kv_v[il][positions] = v_raw.to(torch.bfloat16)
+        cache.kv_k[il][positions] = k.to(torch.float32)
+        cache.kv_v[il][positions] = v_raw.to(torch.float32)
 
         cap = cache.kv_k[il].shape[0]
         slot_ids = torch.arange(cap, dtype=torch.long, device=self.device)
         causal = slot_ids.unsqueeze(0) <= positions.unsqueeze(1)
 
-        q_g = q.reshape(T, n_kv, n_rep, hd).to(torch.bfloat16)
-        scores = torch.einsum("tgrd,sgd->tgrs", q_g, cache.kv_k[il]).to(torch.float32).reshape(T, n_head, cap) / math.sqrt(hd)
+        q_g = q.reshape(T, n_kv, n_rep, hd)
+        scores = bf16_einsum_f32("tgrd,sgd->tgrs", q_g, cache.kv_k[il]).reshape(T, n_head, cap) / math.sqrt(hd)
         scores = torch.where(causal.unsqueeze(1), scores, torch.full_like(scores, -1e30))
         probs = torch.softmax(scores, dim=-1)
-        attn_out = torch.einsum(
+        attn_out = bf16_einsum_f32(
             "tgrs,sgd->tgrd",
-            probs.reshape(T, n_kv, n_rep, cap).to(torch.bfloat16),
+            probs.reshape(T, n_kv, n_rep, cap),
             cache.kv_v[il],
-        ).to(torch.float32).reshape(T, n_head, hd)
+        ).reshape(T, n_head, hd)
         attn_out = (attn_out * torch.sigmoid(gate_a)).reshape(T, n_head * hd)
         return layer.o_proj(attn_out)
 
@@ -364,14 +365,14 @@ class Qwen36Model(nn.Module):
             x = x + y
 
             h2 = _rms_norm(x, layer.post_attn_norm, cfg.rms_norm_eps)
-            r_logits = torch.matmul(h2.to(torch.bfloat16), layer.router_w.t()).to(torch.float32)
+            r_logits = bf16_matmul_f32(h2, layer.router_w.t())
             probs = torch.softmax(r_logits, dim=-1)
             top_w, top_idx = torch.topk(probs, cfg.num_experts_per_tok, dim=-1)
             top_w = top_w / (torch.sum(top_w, dim=-1, keepdim=True) + 1e-20)
 
             sh_act = F.silu(layer.sh_gate(h2)) * layer.sh_up(h2)
             sh_y = layer.sh_down(sh_act)
-            sg = torch.einsum("td,d->t", h2, layer.sh_gate_w.to(torch.float32))
+            sg = (h2 * layer.sh_gate_w.to(torch.float32).unsqueeze(0)).sum(dim=-1)
             sh_out = sh_y * torch.sigmoid(sg).unsqueeze(-1)
 
             top_idx_np = top_idx.cpu().numpy()

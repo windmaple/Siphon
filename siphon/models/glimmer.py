@@ -24,6 +24,8 @@ import torch.nn.functional as F
 
 from siphon.gguf_io import GgufModelReader
 from siphon.quant import (
+    bf16_einsum_f32,
+    bf16_matmul_f32,
     dequant_int4_g64_torch,
     fetch_single_blob,
     int8_linear,
@@ -185,8 +187,8 @@ class GlimmerCache:
         kv_k, kv_v = [], []
         for il in range(cfg.num_hidden_layers):
             cap = cfg.sliding_window if cfg.sw_pattern[il] != 0 else max_ctx
-            kv_k.append(torch.zeros((cap, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16, device=dev))
-            kv_v.append(torch.zeros((cap, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16, device=dev))
+            kv_k.append(torch.zeros((cap, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.float32, device=dev))
+            kv_v.append(torch.zeros((cap, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.float32, device=dev))
         return cls(max_ctx=max_ctx, kv_k=kv_k, kv_v=kv_v, seq_len=0)
 
 
@@ -259,31 +261,31 @@ class GlimmerModel(nn.Module):
             slot_ids = torch.arange(cap, dtype=torch.long, device=self.device)
             if layer.is_swa:
                 slots = positions % cap
-                k_cache[slots] = k.to(torch.bfloat16)
-                v_cache[slots] = v_raw.to(torch.bfloat16)
+                k_cache[slots] = k.to(torch.float32)
+                v_cache[slots] = v_raw.to(torch.float32)
                 dist = (positions.unsqueeze(1) - slot_ids.unsqueeze(0)) % cap
                 key_pos = positions.unsqueeze(1) - dist
                 mask = (key_pos >= 0) & (dist < cap)
             else:
-                k_cache[positions] = k.to(torch.bfloat16)
-                v_cache[positions] = v_raw.to(torch.bfloat16)
+                k_cache[positions] = k.to(torch.float32)
+                v_cache[positions] = v_raw.to(torch.float32)
                 mask = slot_ids.unsqueeze(0) <= positions.unsqueeze(1)
 
-            q_g = q.reshape(T, n_kv, n_rep, hd).to(torch.bfloat16)
-            scores = torch.einsum("tgrd,sgd->tgrs", q_g, k_cache).to(torch.float32).reshape(T, n_head, cap) / math.sqrt(hd)
+            q_g = q.reshape(T, n_kv, n_rep, hd)
+            scores = bf16_einsum_f32("tgrd,sgd->tgrs", q_g, k_cache).reshape(T, n_head, cap) / math.sqrt(hd)
             scores = torch.where(mask.unsqueeze(1), scores, torch.full_like(scores, -1e30))
             probs = torch.softmax(scores, dim=-1)
-            attn_out = torch.einsum(
+            attn_out = bf16_einsum_f32(
                 "tgrs,sgd->tgrd",
-                probs.reshape(T, n_kv, n_rep, cap).to(torch.bfloat16),
+                probs.reshape(T, n_kv, n_rep, cap),
                 v_cache,
-            ).to(torch.float32).reshape(T, n_head * hd)
+            ).reshape(T, n_head * hd)
             attn_out = attn_out * torch.sigmoid(gate_a)
             branch = layer.wo(attn_out)
             res = res + _rms_norm(branch, layer.post_attn_norm, cfg.post_norm_eps)
 
             # Tiered Dense SwiGLU FFN via TpuSyncExpertPool (ffn_slices slabs per layer!)
-            h_ffn = _rms_norm(res, layer.ffn_norm, cfg.rms_eps).to(torch.bfloat16)
+            h_ffn = _rms_norm(res, layer.ffn_norm, cfg.rms_eps)
             gids = [self.expert_pool.global_id(il, s) for s in range(cfg.ffn_slices)]
             hbm_slots = self.expert_pool.ensure_resident_batch(gids)
             ffn_acc = torch.zeros((T, D), dtype=torch.float32, device=self.device)
@@ -301,9 +303,9 @@ class GlimmerModel(nn.Module):
                     D,
                     slice_i,
                 )
-                gu = torch.matmul(h_ffn, w_gu.t()).to(torch.float32)  # [T, 2*slice_i]
-                act = (F.silu(gu[:, :slice_i]) * gu[:, slice_i:]).to(torch.bfloat16)
-                ffn_acc = ffn_acc + torch.matmul(act, w_dn.t()).to(torch.float32)
+                gu = bf16_matmul_f32(h_ffn, w_gu.t())  # [T, 2*slice_i]
+                act = F.silu(gu[:, :slice_i]) * gu[:, slice_i:]
+                ffn_acc = ffn_acc + bf16_matmul_f32(act, w_dn.t())
             res = res + _rms_norm(ffn_acc, layer.post_ffw_norm, cfg.post_norm_eps)
             record_layer(f"layer.{il:02d}", res)
 

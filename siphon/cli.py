@@ -126,7 +126,12 @@ def _cmd_parity(args: argparse.Namespace) -> None:
         run_full_parity,
     )
 
-    prompts = args.prompts if args.prompts else DEFAULT_PROMPTS
+    if args.eval50_prompts:
+        from siphon.eval_suite import EVAL_SUITE_50
+
+        prompts = [item.prompt for item in EVAL_SUITE_50]
+    else:
+        prompts = args.prompts if args.prompts else DEFAULT_PROMPTS
     if args.mode == "probe":
         if not args.model_dir or not args.probe_dir:
             raise SystemExit("--mode probe requires --model-dir and --probe-dir")
@@ -291,8 +296,13 @@ def main(argv: list[str] | None = None) -> None:
     p_par.add_argument("--candidate", default=None, help="Candidate capture prefix for --mode compare")
     p_par.add_argument("--label", default=None, help="Display model ID / label")
     p_par.add_argument("--prompts", nargs="*", default=None, help="Override probe prompt(s)")
+    p_par.add_argument(
+        "--eval50-prompts",
+        action="store_true",
+        help="Run teacher-forced parity across all 50 prompts from siphon.eval_suite",
+    )
     p_par.add_argument("--raw-prompt", action="store_true", help="Do not apply chat template to probe")
-    p_par.add_argument("--max-probe-tokens", type=int, default=64)
+    p_par.add_argument("--max-probe-tokens", type=int, default=128)
     p_par.add_argument("--hbm-expert-gb", type=float, default=6.5, help="TPU HBM expert pool budget (GiB)")
     p_par.add_argument("--cpu-hbm-expert-gb", type=float, default=1.5, help="CPU reference pool budget (GiB)")
     p_par.add_argument("--max-ctx", type=int, default=256)

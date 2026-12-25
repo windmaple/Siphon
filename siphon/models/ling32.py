@@ -27,6 +27,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from siphon.quant import (
+    bf16_einsum_f32,
+    bf16_matmul_f32,
     eval_int4_g64_moe_chunk,
     int8_linear,
     pair_int4_g64_layout,
@@ -200,7 +202,7 @@ class Ling32Cache:
         for il in range(cfg.n_layers):
             if cfg.is_mla(il):
                 kda_q.append(None); kda_k.append(None); kda_v.append(None); kda_s.append(None)
-                mla_kv.append(torch.zeros((max_ctx, cfg.kv_lora_rank + cfg.qk_rope_dim), dtype=torch.bfloat16, device=dev))
+                mla_kv.append(torch.zeros((max_ctx, cfg.kv_lora_rank + cfg.qk_rope_dim), dtype=torch.float32, device=dev))
             else:
                 kda_q.append(torch.zeros((3, C), dtype=torch.float32, device=dev))
                 kda_k.append(torch.zeros((3, C), dtype=torch.float32, device=dev))
@@ -263,7 +265,7 @@ class Ling32Model(nn.Module):
         v_raw = m["v_proj"](h)
         f_raw = m["f_proj"](h)
         g_raw = m["g_proj"](h)
-        beta_raw = torch.matmul(h.to(torch.bfloat16), layer.get_buffer("b_proj").t()).to(torch.float32)
+        beta_raw = bf16_matmul_f32(h, layer.get_buffer("b_proj").t())
 
         q_c, cache.kda_q_conv[il] = _conv4_silu(q_raw, layer.get_buffer("q_conv1d"), cache.kda_q_conv[il])
         k_c, cache.kda_k_conv[il] = _conv4_silu(k_raw, layer.get_buffer("k_conv1d"), cache.kda_k_conv[il])
@@ -288,10 +290,10 @@ class Ling32Model(nn.Module):
             kt = k[t]                       # [H, hd]
             vt = v[t]                       # [H, hd]
             qt = q[t]                       # [H, hd]
-            pred = torch.einsum("hd,hdv->hv", kt, S)
+            pred = (S * kt.unsqueeze(-1)).sum(dim=1)
             delta = beta[t].unsqueeze(-1) * (vt - pred)
-            S = S + torch.einsum("hd,hv->hdv", kt, delta)
-            ot = torch.einsum("hd,hdv->hv", qt, S)
+            S = S + kt.unsqueeze(-1) * delta.unsqueeze(1)
+            ot = (S * qt.unsqueeze(-1)).sum(dim=1)
             outs.append(ot)
         cache.kda_state[il] = S
         o = torch.stack(outs, dim=0)  # [T, H, hd]
@@ -313,7 +315,7 @@ class Ling32Model(nn.Module):
         kva = m["kv_a_proj"](h)  # [T, kv_lora + rope]
         c_kv = _rms_norm(kva[:, :kv_lora], layer.get_buffer("kva_ln"), cfg.rms_eps)
         k_rope = _apply_interleaved_rope(kva[:, kv_lora:], positions, cfg.rope_theta)
-        kv_row = torch.cat([c_kv, k_rope], dim=-1).to(torch.bfloat16)
+        kv_row = torch.cat([c_kv, k_rope], dim=-1).to(torch.float32)
 
         kv_cache = cache.mla_kv[il]
         kv_cache[positions] = kv_row
@@ -324,22 +326,22 @@ class Ling32Model(nn.Module):
         # Absorbed MLA attention (avoids expanding K/V across cap!)
         wk_b = layer.get_buffer("wk_b")  # [H, nope, kv_lora] bf16
         wv_b = layer.get_buffer("wv_b")  # [H, vhead, kv_lora] bf16
-        q_abs = torch.einsum("thn,hnl->thl", q_nope.to(torch.bfloat16), wk_b)  # [T, H, kv_lora] bf16
+        q_abs = bf16_einsum_f32("thn,hnl->thl", q_nope, wk_b)  # [T, H, kv_lora]
 
         scale = 1.0 / math.sqrt(float(nope + rope))
-        scores_nope = torch.einsum("thl,sl->ths", q_abs, c_all).to(torch.float32)
-        scores_rope = torch.einsum("thr,sr->ths", q_rope.to(torch.bfloat16), kr_all).to(torch.float32)
+        scores_nope = bf16_einsum_f32("thl,sl->ths", q_abs, c_all)
+        scores_rope = bf16_einsum_f32("thr,sr->ths", q_rope, kr_all)
         scores = (scores_nope + scores_rope) * scale
 
         slot_ids = torch.arange(cap, dtype=torch.long, device=self.device)
         causal = slot_ids.unsqueeze(0) <= positions.unsqueeze(1)
         scores = torch.where(causal.unsqueeze(1), scores, torch.full_like(scores, -1e30))
-        probs = torch.softmax(scores, dim=-1).to(torch.bfloat16)
+        probs = torch.softmax(scores, dim=-1)
 
-        ctx_lat = torch.einsum("ths,sl->thl", probs, c_all)  # [T, H, kv_lora] bf16
-        attn_out = torch.einsum("thl,hvl->thv", ctx_lat, wv_b).to(torch.float32)  # [T, H, vhead]
+        ctx_lat = bf16_einsum_f32("ths,sl->thl", probs, c_all)  # [T, H, kv_lora]
+        attn_out = bf16_einsum_f32("thl,hvl->thv", ctx_lat, wv_b)  # [T, H, vhead]
 
-        gate_logit = torch.matmul(h.to(torch.bfloat16), layer.get_buffer("g_proj").t()).to(torch.float32)  # [T, H]
+        gate_logit = bf16_matmul_f32(h, layer.get_buffer("g_proj").t())  # [T, H]
         attn_out = (attn_out * torch.sigmoid(gate_logit).unsqueeze(-1)).reshape(T, H * vhead)
         return m["dense"](attn_out)
 
@@ -369,7 +371,7 @@ class Ling32Model(nn.Module):
                 x = x + layer.mods["dense_down"](_swiglu_lim(g, u, cfg.shared_limit(il)))
             else:
                 # Group-routed sigmoid MoE (n_group=8, topk_group=4, top-2 sum per group)
-                r_logits = torch.matmul(h2.to(torch.bfloat16), layer.get_buffer("gate_w").t()).to(torch.float32)
+                r_logits = bf16_matmul_f32(h2, layer.get_buffer("gate_w").t())
                 sig = torch.sigmoid(r_logits)
                 sc = sig + layer.get_buffer("gate_bias").unsqueeze(0)
                 E_g = cfg.n_experts // cfg.n_group

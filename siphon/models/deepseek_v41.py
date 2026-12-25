@@ -25,6 +25,8 @@ import torch.nn.functional as F
 
 from siphon.gguf_io import GgufModelReader, dequant_raw_to_f32, ggml_row_bytes
 from siphon.quant import (
+    bf16_einsum_f32,
+    bf16_matmul_f32,
     eval_int4_g64_moe_chunk,
     qwen4_expert_layout,
 )
@@ -333,16 +335,32 @@ class Int4G64Lin(nn.Module):
         self.cols = cols
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        p_u8 = self.p.view(torch.uint8)  # [rows, cols // 2]
-        lo = (p_u8 & 0x0F).to(torch.int8) - 8
-        hi = ((p_u8 >> 4) & 0x0F).to(torch.int8) - 8
-        w = (
-            torch.stack([lo, hi], dim=-1)
-            .reshape(self.rows, self.cols // 64, 64)
-            .to(torch.bfloat16)
-            * self.s.unsqueeze(-1)
-        ).reshape(self.rows, self.cols)
-        return torch.matmul(x.to(torch.bfloat16), w.transpose(-1, -2)).to(torch.float32)
+        if self.rows <= 32768:
+            p_u8 = self.p.view(torch.uint8)  # [rows, cols // 2]
+            lo = (p_u8 & 0x0F).to(torch.int8) - 8
+            hi = ((p_u8 >> 4) & 0x0F).to(torch.int8) - 8
+            w = (
+                torch.stack([lo, hi], dim=-1)
+                .reshape(self.rows, self.cols // 64, 64)
+                .to(torch.bfloat16)
+                * self.s.unsqueeze(-1)
+            ).reshape(self.rows, self.cols)
+            return bf16_matmul_f32(x, w.transpose(-1, -2))
+        parts = []
+        for r0 in range(0, self.rows, 32768):
+            r1 = min(self.rows, r0 + 32768)
+            nr = r1 - r0
+            p_u8 = self.p[r0:r1].view(torch.uint8)
+            lo = (p_u8 & 0x0F).to(torch.int8) - 8
+            hi = ((p_u8 >> 4) & 0x0F).to(torch.int8) - 8
+            w = (
+                torch.stack([lo, hi], dim=-1)
+                .reshape(nr, self.cols // 64, 64)
+                .to(torch.bfloat16)
+                * self.s[r0:r1].unsqueeze(-1)
+            ).reshape(nr, self.cols)
+            parts.append(bf16_matmul_f32(x, w.transpose(-1, -2)))
+        return torch.cat(parts, dim=-1)
 
 
 def _rms_norm(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
@@ -400,7 +418,7 @@ def _hc_mix_split(
     T = h.shape[0]
     h_flat = h.reshape(T, -1).to(torch.float32)
     inv_rms = torch.rsqrt(torch.mean(h_flat * h_flat, dim=-1, keepdim=True) + eps)
-    mx = torch.matmul(h_flat, fn.transpose(-1, -2)) * inv_rms  # [T, (2+hc)*hc]
+    mx = bf16_matmul_f32(h_flat, fn.transpose(-1, -2)) * inv_rms  # [T, (2+hc)*hc]
 
     pre = torch.sigmoid(mx[:, :hc] * scale[0] + base[:hc]) + hc_eps
     post = 2.0 * torch.sigmoid(mx[:, hc : 2 * hc] * scale[1] + base[hc : 2 * hc])
@@ -415,13 +433,13 @@ def _hc_mix_split(
 
 
 def _hc_pre_norm(h: torch.Tensor, pre: torch.Tensor, norm_w: torch.Tensor, eps: float) -> torch.Tensor:
-    a = torch.einsum("th,thd->td", pre, h)
+    a = (pre.unsqueeze(-1) * h).sum(dim=1)
     return _rms_norm(a, norm_w, eps)
 
 
 def _hc_post(y: torch.Tensor, h: torch.Tensor, post: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
     # Matches hc_post_kernel: out[t, k, e] = post[t, k] * y[t, e] + sum_j comb[t, j, k] * h[t, j, e]
-    return post.unsqueeze(-1) * y.unsqueeze(1) + torch.einsum("tjk,tjd->tkd", comb, h)
+    return post.unsqueeze(-1) * y.unsqueeze(1) + (comb.unsqueeze(-1) * h.unsqueeze(2)).sum(dim=1)
 
 
 def _swiglu_clamped(g: torch.Tensor, u: torch.Tensor, lim: float) -> torch.Tensor:
@@ -470,7 +488,7 @@ class DS4Cache:
 
         # Per-layer window KV cache [max_ctx, HD] bf16 (fixed static shape -> zero XLA recompilation!)
         self.win_kv: List[torch.Tensor] = [
-            torch.zeros((max_ctx, cfg.head_dim), dtype=torch.bfloat16, device=device)
+            torch.zeros((max_ctx, cfg.head_dim), dtype=torch.float32, device=device)
             for _ in range(cfg.num_hidden_layers)
         ]
 
@@ -483,8 +501,8 @@ class DS4Cache:
         self.src_slot_ids: List[torch.Tensor] = []
         for r in src_ratios:
             cap = max(1, (max_ctx + r - 1) // r + 1)
-            self.src_ckv.append(torch.zeros((cap, cfg.head_dim), dtype=torch.bfloat16, device=device))
-            self.src_ik.append(torch.zeros((cap, cfg.index_head_dim), dtype=torch.bfloat16, device=device))
+            self.src_ckv.append(torch.zeros((cap, cfg.head_dim), dtype=torch.float32, device=device))
+            self.src_ik.append(torch.zeros((cap, cfg.index_head_dim), dtype=torch.float32, device=device))
             self.src_slot_ids.append(torch.arange(cap, dtype=torch.int32, device=device))
             if r > 1:
                 self.src_c_kv_buf.append(torch.zeros((r, cfg.head_dim), dtype=torch.float32, device=device))
@@ -618,7 +636,7 @@ class DeepSeekV41Model:
             qr = _rms_norm(lay.mods["wq_a"](x), lay.q_norm, cfg.rms_norm_eps)  # [T, q_lora]
             kvr = _rms_norm(lay.mods["wkv"](x), lay.kv_norm, cfg.rms_norm_eps)  # [T, HD]
             kvr = _apply_tail_interleaved_rope(kvr, positions, freqs, cfg.qk_rope_head_dim, inverse=False)
-            cache.win_kv[il].index_copy_(0, pos_long, kvr.to(torch.bfloat16))
+            cache.win_kv[il].index_copy_(0, pos_long, kvr.to(torch.float32))
 
             # 4. Compressed KV & Indexer (when ratio > 0)
             sel_mask: Optional[torch.Tensor] = None
@@ -658,20 +676,20 @@ class DeepSeekV41Model:
                         if lay.ix_src and "i_wk" in lay.mods:
                             ik = _rms_norm(lay.mods["i_wk"](latent), lay.ik_norm, cfg.rms_norm_eps)
                             ik = _apply_tail_interleaved_rope(ik, g_positions, freqs, cfg.qk_rope_head_dim, inverse=False)
-                            cache.src_ik[si].index_copy_(0, g_idx, ik.to(torch.bfloat16))
+                            cache.src_ik[si].index_copy_(0, g_idx, ik.to(torch.float32))
                         lat_rope = _apply_tail_interleaved_rope(latent, g_positions, freqs, cfg.qk_rope_head_dim, inverse=False)
-                        cache.src_ckv[si].index_copy_(0, g_idx, lat_rope.to(torch.bfloat16))
+                        cache.src_ckv[si].index_copy_(0, g_idx, lat_rope.to(torch.float32))
 
                 # Build valid compressed-KV mask [T, cap] (index_topk=512; for max_ctx<=1024 cap<=1025)
                 cap = cache.src_ckv[si].shape[0]
                 comp_valid = cache.src_slot_ids[si].unsqueeze(0) < ((positions + 1) // R).unsqueeze(1)  # [T, cap]
                 if lay.ix_src and cap > cfg.index_topk:
-                    iw = torch.matmul(x.to(torch.bfloat16), lay.i_wproj.transpose(-1, -2)).to(torch.float32) * ix_w_scale
+                    iw = bf16_matmul_f32(x, lay.i_wproj.transpose(-1, -2)) * ix_w_scale
                     iq = lay.mods["i_wq_b"](qr).reshape(T, cfg.index_n_heads, cfg.index_head_dim)
                     iq = _apply_tail_interleaved_rope(iq, positions, freqs, cfg.qk_rope_head_dim, inverse=False)
-                    ik_all = cache.src_ik[si].to(torch.float32)  # [cap, ix_hd]
-                    dots = F.relu(torch.einsum("thd,md->thm", iq, ik_all))
-                    ix_sc = torch.einsum("thm,th->tm", dots, iw)
+                    ik_all = cache.src_ik[si]  # [cap, ix_hd]
+                    dots = F.relu(bf16_einsum_f32("thd,md->thm", iq, ik_all))
+                    ix_sc = (dots * iw.unsqueeze(-1)).sum(dim=1)
                     ix_sc = torch.where(comp_valid, ix_sc, torch.full_like(ix_sc, -1e30))
                     _, top_m = torch.topk(ix_sc, k=cfg.index_topk, dim=-1)
                     sel_mask = torch.zeros_like(comp_valid)
@@ -687,18 +705,18 @@ class DeepSeekV41Model:
             # 5. Sparse/Window Shared-KV Attention with learned sinks
             q = lay.mods["wq_b"](qr).reshape(T, cfg.num_attention_heads, cfg.head_dim)
             q = _apply_tail_interleaved_rope(q, positions, freqs, cfg.qk_rope_head_dim, inverse=False)
-            q_bf = q.to(torch.bfloat16)
+            q_bf = q.to(torch.float32)
 
             win_kv = cache.win_kv[il]  # [max_ctx, HD] bf16
             win_valid = (cache.slot_ids.unsqueeze(0) <= positions.unsqueeze(1)) & (
                 cache.slot_ids.unsqueeze(0) >= (positions - (cfg.sliding_window - 1)).unsqueeze(1)
             )  # [T, max_ctx]
-            win_logits = torch.einsum("thd,md->thm", q_bf, win_kv).to(torch.float32) * inv_sqrt_hd
+            win_logits = bf16_einsum_f32("thd,md->thm", q_bf, win_kv) * inv_sqrt_hd
             win_logits = torch.where(win_valid.unsqueeze(1), win_logits, torch.full_like(win_logits, -1e30))
 
             if lay.ratio > 0 and sel_mask is not None:
                 ckv = cache.src_ckv[lay.src_idx]  # [cap, HD] bf16
-                comp_logits = torch.einsum("thd,md->thm", q_bf, ckv).to(torch.float32) * inv_sqrt_hd
+                comp_logits = bf16_einsum_f32("thd,md->thm", q_bf, ckv) * inv_sqrt_hd
                 comp_logits = torch.where(sel_mask.unsqueeze(1), comp_logits, torch.full_like(comp_logits, -1e30))
                 all_logits = torch.cat([win_logits, comp_logits], dim=-1)  # [T, H, max_ctx + cap]
                 all_kv = torch.cat([win_kv, ckv], dim=0)
@@ -710,8 +728,8 @@ class DeepSeekV41Model:
             m_max = torch.maximum(all_logits.max(dim=-1, keepdim=True).values, sink)
             exp_l = torch.exp(all_logits - m_max)
             den = exp_l.sum(dim=-1, keepdim=True) + torch.exp(sink - m_max)
-            probs = (exp_l / den).to(torch.bfloat16)
-            o = torch.einsum("thm,md->thd", probs, all_kv).to(torch.float32)  # [T, H, HD]
+            probs = exp_l / den
+            o = bf16_einsum_f32("thm,md->thd", probs, all_kv)  # [T, H, HD]
 
             # 6. Inverse RoPE on output rotary tail + 8-group wo_a + wo_b
             o = _apply_tail_interleaved_rope(o, positions, freqs, cfg.qk_rope_head_dim, inverse=True)
@@ -736,7 +754,7 @@ class DeepSeekV41Model:
             sh_out = lay.mods["s2"](_swiglu_clamped(sh_g, sh_u, cfg.swiglu_limit))
 
             # 9. sqrt-softplus biased top-6/384 router + 3-tier TpuSyncExpertPool
-            r_logits = torch.matmul(x_ff, lay.gate_w.transpose(-1, -2))  # [T, 384] f32
+            r_logits = bf16_matmul_f32(x_ff, lay.gate_w.transpose(-1, -2))  # [T, 384] f32
             sp = F.softplus(r_logits, beta=1.0, threshold=20.0)
             sc = torch.sqrt(sp)
             bs = sc + lay.gate_bias.unsqueeze(0)
@@ -745,25 +763,32 @@ class DeepSeekV41Model:
             top_w = (top_sc / (top_sc.sum(dim=-1, keepdim=True) + 1e-20)) * cfg.routed_scaling_factor
 
             top_idx_np = top_idx.cpu().numpy()
-            all_gids = [
-                self.expert_pool.global_id(il, int(e))
-                for row in top_idx_np
-                for e in row
-            ]
-            slot_flat = self.expert_pool.ensure_resident_batch(all_gids)
-            slot_mat = [
-                slot_flat[t * cfg.num_experts_per_tok : (t + 1) * cfg.num_experts_per_tok]
-                for t in range(T)
-            ]
-            routed_out = eval_int4_g64_moe_chunk(
-                self.expert_pool.hbm_pool,
-                x_ff,
-                slot_mat,
-                top_w,
-                self.expert_layout,
-                chunk_k=1,
-                swiglu_limit=cfg.swiglu_limit,
-            )
+            routed_parts = []
+            step_t = max(1, min(T, max(1, self.expert_pool.hbm_slots // cfg.num_experts_per_tok)))
+            for t0 in range(0, T, step_t):
+                t1 = min(T, t0 + step_t)
+                all_gids = [
+                    self.expert_pool.global_id(il, int(e))
+                    for row in top_idx_np[t0:t1]
+                    for e in row
+                ]
+                slot_flat = self.expert_pool.ensure_resident_batch(all_gids)
+                slot_mat = [
+                    slot_flat[r * cfg.num_experts_per_tok : (r + 1) * cfg.num_experts_per_tok]
+                    for r in range(t1 - t0)
+                ]
+                routed_parts.append(
+                    eval_int4_g64_moe_chunk(
+                        self.expert_pool.hbm_pool,
+                        x_ff[t0:t1],
+                        slot_mat,
+                        top_w[t0:t1],
+                        self.expert_layout,
+                        chunk_k=1,
+                        swiglu_limit=cfg.swiglu_limit,
+                    )
+                )
+            routed_out = routed_parts[0] if len(routed_parts) == 1 else torch.cat(routed_parts, dim=0)
 
             h = _hc_post(sh_out + routed_out, h, f_post, f_comb)
             pre = f_pre

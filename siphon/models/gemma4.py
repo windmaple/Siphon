@@ -30,6 +30,8 @@ import torch.nn.functional as F
 
 from siphon.gguf_io import GgufModelReader
 from siphon.quant import (
+    bf16_einsum_f32,
+    bf16_matmul_f32,
     dequant_int4_g64_torch,
     fetch_single_blob,
     pair_int4_g64_layout,
@@ -227,7 +229,7 @@ class Int4G64Lin(nn.Module):
             .to(torch.bfloat16)
             * self.s.unsqueeze(-1)
         ).reshape(self.rows, self.cols)
-        return torch.matmul(x.to(torch.bfloat16), w.transpose(-1, -2)).to(torch.float32)
+        return bf16_matmul_f32(x, w.transpose(-1, -2))
 
 
 class TiedInt4G64EmbedHead(nn.Module):
@@ -239,7 +241,7 @@ class TiedInt4G64EmbedHead(nn.Module):
         scales_bf16: torch.Tensor,
         vocab_size: int,
         hidden_size: int,
-        lm_chunk_rows: int = 65536,
+        lm_chunk_rows: int = 32768,
     ):
         super().__init__()
         self.register_buffer("p", packed_i32, persistent=False)   # [V, D // 8] int32
@@ -263,7 +265,7 @@ class TiedInt4G64EmbedHead(nn.Module):
         return w.to(torch.float32) * self.embed_scale
 
     def lm_head(self, x: torch.Tensor) -> torch.Tensor:
-        x_b = x.to(torch.bfloat16)
+        x_b = x.to(torch.float32)
         parts = []
         V = self.vocab_size
         D = self.hidden_size
@@ -281,7 +283,7 @@ class TiedInt4G64EmbedHead(nn.Module):
                 .to(torch.bfloat16)
                 * s_c.unsqueeze(-1)
             ).reshape(nr, D)
-            parts.append(torch.matmul(x_b, w.transpose(-1, -2)).to(torch.float32))
+            parts.append(bf16_matmul_f32(x_b, w.transpose(-1, -2)))
             del p_u8, s_c, lo, hi, w
             if x.device.type == "tpu" and r1 < V:
                 torch.accelerator.synchronize()
@@ -401,8 +403,8 @@ class Gemma4Cache:
             cap = cfg.sliding_window if is_swa else max_ctx
             n_kv = cfg.num_key_value_heads if is_swa else cfg.num_global_key_value_heads
             hd = cfg.head_dim if is_swa else cfg.global_head_dim
-            ks.append(torch.zeros((cap, n_kv, hd), dtype=torch.bfloat16, device=dev))
-            vs.append(torch.zeros((cap, n_kv, hd), dtype=torch.bfloat16, device=dev))
+            ks.append(torch.zeros((cap, n_kv, hd), dtype=torch.float32, device=dev))
+            vs.append(torch.zeros((cap, n_kv, hd), dtype=torch.float32, device=dev))
         return cls(max_ctx=max_ctx, kv_k=ks, kv_v=vs, seq_len=0)
 
 
@@ -482,32 +484,32 @@ class Gemma4Model(nn.Module):
             slot_ids = torch.arange(cap, dtype=torch.long, device=self.device)
             if layer.is_swa:
                 slots = positions % cap
-                k_cache[slots] = k.to(torch.bfloat16)
-                v_cache[slots] = v.to(torch.bfloat16)
+                k_cache[slots] = k.to(torch.float32)
+                v_cache[slots] = v.to(torch.float32)
                 dist = (positions.unsqueeze(1) - slot_ids.unsqueeze(0)) % cap
                 key_pos = positions.unsqueeze(1) - dist
                 mask = (key_pos >= 0) & (dist < cap)
             else:
-                k_cache[positions] = k.to(torch.bfloat16)
-                v_cache[positions] = v.to(torch.bfloat16)
+                k_cache[positions] = k.to(torch.float32)
+                v_cache[positions] = v.to(torch.float32)
                 mask = slot_ids.unsqueeze(0) <= positions.unsqueeze(1)
 
             # Gemma 4 uses unit attention scaling (1.0), NOT 1 / sqrt(hd)!
-            q_g = q.reshape(T, n_kv, n_rep, hd).to(torch.bfloat16)
-            scores = torch.einsum("tgrd,sgd->tgrs", q_g, k_cache).to(torch.float32).reshape(T, n_head, cap)
+            q_g = q.reshape(T, n_kv, n_rep, hd)
+            scores = bf16_einsum_f32("tgrd,sgd->tgrs", q_g, k_cache).reshape(T, n_head, cap)
             scores = torch.where(mask.unsqueeze(1), scores, torch.full_like(scores, -1e30))
             probs = torch.softmax(scores, dim=-1)
-            attn_out = torch.einsum(
+            attn_out = bf16_einsum_f32(
                 "tgrs,sgd->tgrd",
-                probs.reshape(T, n_kv, n_rep, cap).to(torch.bfloat16),
+                probs.reshape(T, n_kv, n_rep, cap),
                 v_cache,
-            ).to(torch.float32).reshape(T, n_head * hd)
+            ).reshape(T, n_head * hd)
             attn_out = layer.wo(attn_out)
             x = residual + _rms_norm(attn_out, layer.post_attention_layernorm, cfg.rms_norm_eps)
 
             # 2. Tiered Dense GeGLU FFN via TpuSyncExpertPool (MRU eviction)
             residual = x
-            h_ffn = _rms_norm(x, layer.pre_feedforward_layernorm, cfg.rms_norm_eps).to(torch.bfloat16)
+            h_ffn = _rms_norm(x, layer.pre_feedforward_layernorm, cfg.rms_norm_eps)
             gids = [self.expert_pool.global_id(il, s) for s in range(cfg.ffn_slices)]
             hbm_slots = self.expert_pool.ensure_resident_batch(gids)
             ffn_acc = torch.zeros((T, D), dtype=torch.float32, device=self.device)
@@ -525,9 +527,9 @@ class Gemma4Model(nn.Module):
                     D,
                     slice_i,
                 )
-                gu = torch.matmul(h_ffn, w_gu.t()).to(torch.float32)  # [T, 2*slice_i]
-                act = (F.gelu(gu[:, :slice_i], approximate="tanh") * gu[:, slice_i:]).to(torch.bfloat16)
-                ffn_acc = ffn_acc + torch.matmul(act, w_dn.t()).to(torch.float32)
+                gu = bf16_matmul_f32(h_ffn, w_gu.t())  # [T, 2*slice_i]
+                act = F.gelu(gu[:, :slice_i], approximate="tanh") * gu[:, slice_i:]
+                ffn_acc = ffn_acc + bf16_matmul_f32(act, w_dn.t())
                 del blob, w_gu, w_dn, gu, act
             x = residual + _rms_norm(ffn_acc, layer.post_feedforward_layernorm, cfg.rms_norm_eps)
             x = x * layer.layer_scalar

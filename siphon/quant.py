@@ -104,6 +104,21 @@ def slice_blob_f32(blob_i32: torch.Tensor, word_off: int, count: int) -> torch.T
     raise ValueError(f"Expected 2D or 3D blob, got shape {tuple(blob_i32.shape)}")
 
 
+def bf16_matmul_f32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """IEEE FP32 matmul preserving full 23-bit activations and accumulator without BF16 cliffs.
+
+    Combined with `torch.set_float32_matmul_precision("highest")` on Cloud TPU v5e,
+    this matches CPU FP32 accumulation to ~1e-6 across 40-60 layers while keeping
+    weights compressed (INT8 / INT4-g64 / NVFP4 / MXFP8 / MXFP4).
+    """
+    return torch.matmul(a.to(torch.float32), b.to(torch.float32))
+
+
+def bf16_einsum_f32(equation: str, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """IEEE FP32 einsum preserving full 23-bit activations and accumulator."""
+    return torch.einsum(equation, a.to(torch.float32), b.to(torch.float32))
+
+
 def fetch_single_blob(hbm_pool: torch.Tensor, sid: int) -> torch.Tensor:
     """Fetch a single slot [rows, 128] via dynamic index_select (avoids per-sid XLA recompilation)."""
     idx = torch.tensor([int(sid)], dtype=torch.long, device=hbm_pool.device)
@@ -131,7 +146,7 @@ def eval_int4_g64_experts_decode(
         2 * I,
         D,
     )  # [K, 2*I, D] bf16
-    gu_out = torch.einsum("kid,d->ki", gu, x_b).to(torch.float32)  # [K, 2*I]
+    gu_out = bf16_einsum_f32("kid,d->ki", gu, x_b)  # [K, 2*I]
     g, u = gu_out[:, :I], gu_out[:, I:]
     if swiglu_limit > 0.0:
         g = torch.clamp(g, max=swiglu_limit)
@@ -140,15 +155,14 @@ def eval_int4_g64_experts_decode(
     if layout.get("sxd_bytes", 0) > 0:
         inv_sxd = slice_blob_u8(blobs, layout["sxd_off"], layout["sxd_bytes"]).view(torch.float32).reshape(-1, I)
         act_f = act_f * inv_sxd
-    act = act_f.to(torch.bfloat16)  # [K, I]
     dn = dequant_int4_g64_torch(
         slice_blob_u8(blobs, layout["dn_p_off"], layout["dn_p_bytes"]),
         slice_blob_u8(blobs, layout["dn_s_off"], layout["dn_s_bytes"]),
         D,
         I,
     )  # [K, D, I] bf16
-    dn_out = torch.einsum("kdi,ki->kd", dn, act).to(torch.float32)  # [K, D]
-    return torch.einsum("k,kd->d", top_w_f, dn_out)
+    dn_out = bf16_einsum_f32("kdi,ki->kd", dn, act_f)  # [K, D]
+    return (top_w_f.unsqueeze(-1) * dn_out).sum(dim=0)
 
 
 def eval_int4_g64_moe_chunk(
@@ -165,7 +179,7 @@ def eval_int4_g64_moe_chunk(
 
     T, D = x_moe.shape
     I = int(layout["inter_size"])
-    x_b_all = x_moe.to(torch.bfloat16)  # [T, D]
+    x_b_all = x_moe.to(torch.float32)  # [T, D]
     top_w_f = top_w.to(torch.float32)  # [T, K]
     dev = x_moe.device
 
@@ -199,7 +213,7 @@ def eval_int4_g64_moe_chunk(
             2 * I,
             D,
         )  # [chunk_k, 2*I, D]
-        gu_out = torch.einsum("kid,td->kti", gu, x_b_all).to(torch.float32)
+        gu_out = bf16_einsum_f32("kid,td->kti", gu, x_b_all)
         g, u = gu_out[..., :I], gu_out[..., I:]
         if swiglu_limit > 0.0:
             g = torch.clamp(g, max=swiglu_limit)
@@ -208,17 +222,16 @@ def eval_int4_g64_moe_chunk(
         if layout.get("sxd_bytes", 0) > 0:
             inv_sxd = slice_blob_u8(blobs, layout["sxd_off"], layout["sxd_bytes"]).view(torch.float32).reshape(chunk_k, 1, I)
             act_f = act_f * inv_sxd
-        act = act_f.to(torch.bfloat16)
         dn = dequant_int4_g64_torch(
             slice_blob_u8(blobs, layout["dn_p_off"], layout["dn_p_bytes"]),
             slice_blob_u8(blobs, layout["dn_s_off"], layout["dn_s_bytes"]),
             D,
             I,
         )
-        ye = torch.einsum("kdi,kti->ktd", dn, act).to(torch.float32)
+        ye = bf16_einsum_f32("kdi,kti->ktd", dn, act_f)
         w_t = torch.from_numpy(w_np).to(dev)
-        out = out + torch.einsum("kt,ktd->td", w_t, ye)
-        del blobs, gu, gu_out, g, u, act, dn, ye, w_t, idx_t
+        out = out + (w_t.unsqueeze(-1) * ye).sum(dim=0)
+        del blobs, gu, gu_out, g, u, act_f, dn, ye, w_t, idx_t
         sync_stride = max(1, 8 // chunk_k)
         if dev.type == "tpu" and len(unique_items) > chunk_k and (((c0 // chunk_k) + 1) % sync_stride == 0):
             torch.accelerator.synchronize()
@@ -251,11 +264,22 @@ def quantize_int8_rowwise_np(w_f32: np.ndarray) -> Tuple[np.ndarray, np.ndarray]
 
 
 def int8_linear(x: torch.Tensor, w_q: torch.Tensor, w_scale: torch.Tensor) -> torch.Tensor:
-    """Compute x @ (w_q * w_scale[:, None]).T on TorchTPU in bf16/fp32."""
-    x_bf16 = x.to(torch.bfloat16)
-    w_bf16 = w_q.to(torch.bfloat16)
-    y = torch.matmul(x_bf16, w_bf16.transpose(-1, -2)).to(torch.float32)
-    return y * w_scale.to(torch.float32)
+    """Compute x @ (w_q * w_scale[:, None]).T in full IEEE FP32 precision.
+
+    `w_q` is int8 (-127..127), which is exact in FP32. Large projections
+    (e.g. lm_head > 32768 rows) are chunked to keep temporary HBM low.
+    """
+    x_f = x.to(torch.float32)
+    out_dim = int(w_q.shape[0])
+    if out_dim <= 32768:
+        y = torch.matmul(x_f, w_q.to(torch.float32).transpose(-1, -2))
+        return y * w_scale.to(torch.float32)
+    parts = []
+    for o0 in range(0, out_dim, 32768):
+        o1 = min(out_dim, o0 + 32768)
+        yc = torch.matmul(x_f, w_q[o0:o1].to(torch.float32).transpose(-1, -2))
+        parts.append(yc * w_scale[o0:o1].to(torch.float32))
+    return torch.cat(parts, dim=-1)
 
 
 # ---------------------------------------------------------------------------

@@ -30,6 +30,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from siphon.quant import (
+    bf16_einsum_f32,
+    bf16_matmul_f32,
     eval_int4_g64_moe_chunk,
     int8_linear,
     pack_qwen4_layer_int4_g64_batch,
@@ -546,8 +548,8 @@ class Qwen4Cache:
         gdn_state, gdn_conv, kv_k, kv_v, ix_k = {}, {}, {}, {}, {}
         for il in range(cfg.num_hidden_layers):
             if cfg.is_full[il]:
-                kv_k[il] = torch.zeros((max_ctx, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16, device=dev)
-                kv_v[il] = torch.zeros((max_ctx, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16, device=dev)
+                kv_k[il] = torch.zeros((max_ctx, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.float32, device=dev)
+                kv_v[il] = torch.zeros((max_ctx, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.float32, device=dev)
                 ix_k[il] = torch.zeros((max_ctx, cfg.indexer_head_dim), dtype=torch.float32, device=dev)
             else:
                 gdn_state[il] = torch.zeros(
@@ -643,9 +645,8 @@ class Qwen4Model(nn.Module):
         assert raw is not None
         qkv = layer.in_proj_qkv(x)
         z = layer.in_proj_z(x)
-        xb = x.to(torch.bfloat16)
-        a = torch.matmul(xb, layer.in_proj_a.t()).to(torch.float32)
-        b = torch.matmul(xb, layer.in_proj_b.t()).to(torch.float32)
+        a = bf16_matmul_f32(x, layer.in_proj_a.t())
+        b = bf16_matmul_f32(x, layer.in_proj_b.t())
 
         ext = torch.cat([cache.gdn_conv[il], qkv], dim=0)
         cw = layer.conv1d
@@ -687,10 +688,10 @@ class Qwen4Model(nn.Module):
             vt = v[t]
             gt = g[t]      # [hv]
             bt = beta[t]
-            kv = torch.einsum("hrc,hr->hc", st, kt)
+            kv = (st * kt.unsqueeze(-1)).sum(dim=1)
             delta = (vt - gt.unsqueeze(-1) * kv) * bt.unsqueeze(-1)
             st = gt[:, None, None] * st + kt.unsqueeze(-1) * delta.unsqueeze(1)
-            ot = torch.einsum("hrc,hr->hc", st, qt) * inv_sqrt_s
+            ot = (st * qt.unsqueeze(-1)).sum(dim=1) * inv_sqrt_s
             outs.append(ot)
         cache.gdn_state[il] = st
         oc = torch.stack(outs, dim=0)  # [T, hv, S]
@@ -727,8 +728,8 @@ class Qwen4Model(nn.Module):
 
         kv_k = cache.kv_k[il]
         kv_v = cache.kv_v[il]
-        kv_k[positions] = k.to(torch.bfloat16)
-        kv_v[positions] = v_raw.to(torch.bfloat16)
+        kv_k[positions] = k.to(torch.float32)
+        kv_v[positions] = v_raw.to(torch.float32)
 
         ix_qk = layer.ix_qk_proj(x)
         ix_q = _apply_partial_rope(
@@ -749,7 +750,7 @@ class Qwen4Model(nn.Module):
         if kv_len > ix_budget:
             n_blocks = cap // ix_b
             k_blk = cache.ix_k[il][: n_blocks * ix_b].reshape(n_blocks, ix_b, ix_d).mean(dim=1)
-            blk_scores = torch.sum(F.relu(torch.einsum("thd,bd->thb", ix_q, k_blk)), dim=1)
+            blk_scores = torch.sum(F.relu(bf16_einsum_f32("thd,bd->thb", ix_q, k_blk)), dim=1)
             blk_pos = (torch.arange(n_blocks, dtype=torch.long, device=self.device) + 1) * ix_b - 1
             blk_scores = torch.where(blk_pos.unsqueeze(0) <= positions.unsqueeze(1), blk_scores, torch.full_like(blk_scores, -1e30))
             k_sel = min(n_blocks, ix_budget // ix_b)
@@ -767,15 +768,15 @@ class Qwen4Model(nn.Module):
         else:
             attn_mask = causal
 
-        q_g = q.reshape(T, n_kv, n_rep, hd).to(torch.bfloat16)
-        scores = torch.einsum("tgrd,sgd->tgrs", q_g, kv_k).to(torch.float32).reshape(T, n_head, cap) / math.sqrt(hd)
+        q_g = q.reshape(T, n_kv, n_rep, hd)
+        scores = bf16_einsum_f32("tgrd,sgd->tgrs", q_g, kv_k).reshape(T, n_head, cap) / math.sqrt(hd)
         scores = torch.where(attn_mask.unsqueeze(1), scores, torch.full_like(scores, -1e30))
         probs = torch.softmax(scores, dim=-1)
-        attn_out = torch.einsum(
+        attn_out = bf16_einsum_f32(
             "tgrs,sgd->tgrd",
-            probs.reshape(T, n_kv, n_rep, cap).to(torch.bfloat16),
+            probs.reshape(T, n_kv, n_rep, cap),
             kv_v,
-        ).to(torch.float32).reshape(T, n_head, hd)
+        ).reshape(T, n_head, hd)
 
         attn_out = (attn_out * torch.sigmoid(gate_a)).reshape(T, n_head * hd)
         y = layer.o_proj(attn_out)
@@ -826,7 +827,7 @@ class Qwen4Model(nn.Module):
 
             x_moe, raw_moe = layer.hc_mlp.read(h, hc, D, cfg.rms_norm_eps)
             assert raw_moe is not None
-            r_logits = torch.matmul(x_moe.to(torch.bfloat16), layer.router_w.t()).to(torch.float32)
+            r_logits = bf16_matmul_f32(x_moe, layer.router_w.t())
             probs = torch.softmax(r_logits, dim=-1)
             top_w, top_idx = torch.topk(probs, cfg.num_experts_per_tok, dim=-1)
             if cfg.norm_topk_prob:
@@ -834,7 +835,7 @@ class Qwen4Model(nn.Module):
 
             sh_act = F.silu(layer.sh_gate(x_moe)) * layer.sh_up(x_moe)
             sh_y = layer.sh_down(sh_act)
-            sg = torch.einsum("td,d->t", x_moe, layer.sh_gate_w.to(torch.float32))
+            sg = (x_moe * layer.sh_gate_w.to(torch.float32).unsqueeze(0)).sum(dim=-1)
             sh_out = sh_y * torch.sigmoid(sg).unsqueeze(-1)
 
             top_idx_np = top_idx.cpu().numpy()

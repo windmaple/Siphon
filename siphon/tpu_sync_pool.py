@@ -44,6 +44,10 @@ else:
             and torch.accelerator.is_available()
             and torch.accelerator.current_accelerator().type == "tpu"
         )
+        if HAS_TORCH_TPU:
+            # Siphon inference is memory/DMA-bound; IEEE FP32 matmul precision eliminates
+            # 7-bit BF16 activation rounding drift across 40-60 layers with zero speed loss.
+            torch.set_float32_matmul_precision("highest")
     except Exception:
         HAS_TORCH_TPU = False
 

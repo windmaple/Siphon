@@ -24,6 +24,8 @@ import torch
 import torch.nn as nn
 
 from siphon.quant import (
+    bf16_einsum_f32,
+    bf16_matmul_f32,
     dequant_mxfp8_torch,
     dequant_nvfp4_torch,
     inkling2_expert_layout,
@@ -153,10 +155,11 @@ def _attn_res_mix(
     all_states = torch.stack([*blocks, cur], dim=0)  # [S, T, D]
     normed = _rms_norm(all_states, None, eps)  # [S, T, D]
     D = cur.shape[-1]
-    # scores: [T, Q, S]
-    scores = torch.einsum("std,qd->tqs", normed, q2.to(torch.float32)) / math.sqrt(D)
-    weights = torch.softmax(scores, dim=-1)
-    out = torch.einsum("tqs,std->tqd", weights, normed)
+    # scores: [T, Q, S] in exact VPU FP32
+    normed_t = normed.permute(1, 0, 2)  # [T, S, D]
+    scores = (normed_t.unsqueeze(1) * q2.to(torch.float32).unsqueeze(0).unsqueeze(2)).sum(dim=-1) / math.sqrt(D)
+    weights = torch.softmax(scores, dim=-1)  # [T, Q, S]
+    out = (weights.unsqueeze(-1) * normed_t.unsqueeze(1)).sum(dim=2)  # [T, Q, D]
     return out[:, 0, :] if squeeze_q else out
 
 
@@ -169,10 +172,9 @@ def _loop_control(
     eps: float,
 ) -> torch.Tensor:
     cat = torch.cat([_rms_norm(cur, None, eps), _rms_norm(msg, None, eps)], dim=-1)
-    gate = torch.matmul(cat.to(torch.bfloat16), w_down.t()).to(torch.float32)
-    gb = gate.to(torch.bfloat16)
-    g = torch.tanh(torch.matmul(gb, w_gain.t()).to(torch.float32))
-    f = torch.tanh(torch.matmul(gb, w_forget.t()).to(torch.float32))
+    gate = bf16_matmul_f32(cat, w_down.t())
+    g = torch.tanh(bf16_matmul_f32(gate, w_gain.t()))
+    f = torch.tanh(bf16_matmul_f32(gate, w_forget.t()))
     return (1.0 - f) * cur.to(torch.float32) + g * msg.to(torch.float32)
 
 
@@ -300,8 +302,8 @@ class Inkling2Cache:
         k_hist, v_hist, attn_hist, mlp_hist = [], [], [], []
         for swa in visit_is_swa:
             cap = cfg.sliding_window_size if swa else max_ctx
-            k_cache.append(torch.zeros((cap, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16, device=dev))
-            v_cache.append(torch.zeros((cap, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16, device=dev))
+            k_cache.append(torch.zeros((cap, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.float32, device=dev))
+            v_cache.append(torch.zeros((cap, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.float32, device=dev))
             k_hist.append(torch.zeros((3, kv_dim), dtype=torch.float32, device=dev))
             v_hist.append(torch.zeros((3, kv_dim), dtype=torch.float32, device=dev))
             attn_hist.append(torch.zeros((3, cfg.hidden_size), dtype=torch.float32, device=dev))
@@ -377,7 +379,7 @@ class Inkling2Model(nn.Module):
         """Fixed-chunk K-batched MoE evaluation (static XLA shapes, zero per-slot recompilation)."""
         T, D = mlp_in.shape
         K = self.cfg.num_experts_per_tok
-        x_b_all = mlp_in.to(torch.bfloat16)  # [T, D]
+        x_b_all = mlp_in.to(torch.float32)  # [T, D]
         top_w_f = top_w.to(torch.float32)  # [T, K]
         is_mx8 = pool_kind == "mxfp8"
         lay = self.mxfp8_layout if is_mx8 else self.expert_layout
@@ -417,14 +419,14 @@ class Inkling2Model(nn.Module):
                     I,
                 )  # [K, D, I]
             if T == 1:
-                gu = torch.einsum("kid,d->ki", w13, x_b_all[0]).to(torch.float32)  # [K, 2*I]
-                act = _situ(gu[:, 0::2], gu[:, 1::2], self.cfg.situ_beta, self.cfg.situ_linear_bound).to(torch.bfloat16)
-                ye = torch.einsum("kdi,ki->kd", w2, act).to(torch.float32)  # [K, D]
-                return torch.einsum("k,kd->d", w_kt[:, 0], ye).unsqueeze(0)
-            gu = torch.einsum("kid,td->kti", w13, x_b_all).to(torch.float32)  # [K, T, 2*I]
-            act = _situ(gu[..., 0::2], gu[..., 1::2], self.cfg.situ_beta, self.cfg.situ_linear_bound).to(torch.bfloat16)
-            ye = torch.einsum("kdi,kti->ktd", w2, act).to(torch.float32)  # [K, T, D]
-            return torch.einsum("kt,ktd->td", w_kt, ye)
+                gu = bf16_einsum_f32("kid,d->ki", w13, x_b_all[0])  # [K, 2*I]
+                act = _situ(gu[:, 0::2], gu[:, 1::2], self.cfg.situ_beta, self.cfg.situ_linear_bound)
+                ye = bf16_einsum_f32("kdi,ki->kd", w2, act)  # [K, D]
+                return (w_kt[:, 0].unsqueeze(-1) * ye).sum(dim=0).unsqueeze(0)
+            gu = bf16_einsum_f32("kid,td->kti", w13, x_b_all)  # [K, T, 2*I]
+            act = _situ(gu[..., 0::2], gu[..., 1::2], self.cfg.situ_beta, self.cfg.situ_linear_bound)
+            ye = bf16_einsum_f32("kdi,kti->ktd", w2, act)  # [K, T, D]
+            return (w_kt.unsqueeze(-1) * ye).sum(dim=0)
 
         if T == 1:
             return _run_chunk(slot_mat[0], top_w_f[0].unsqueeze(1))
@@ -470,22 +472,18 @@ class Inkling2Model(nn.Module):
         d_rel, rel_ext = cfg.d_rel, cfg.rel_extent
         inv_sqrt_hd = 1.0 / math.sqrt(hd)
 
-        in0_b = in0.to(torch.bfloat16)
-        in1_b = in1.to(torch.bfloat16)
-        in2_b = in2.to(torch.bfloat16)
-
-        q_raw = torch.matmul(in0_b, layer.wq.t()).to(torch.float32).reshape(T, n_head, hd)
-        k_raw = torch.matmul(in1_b, layer.wk.t()).to(torch.float32)
-        v_raw = torch.matmul(in2_b, layer.wv.t()).to(torch.float32)
-        rel_q_raw = torch.matmul(in0_b, layer.wr.t()).to(torch.float32).reshape(T, n_head, d_rel)
-        sinks = torch.matmul(in0_b, layer.attn_sink_proj.t()).to(torch.float32)  # [T, n_head]
-        gate_a = torch.matmul(in0_b, layer.gate_attn.t()).to(torch.float32)
+        q_raw = bf16_matmul_f32(in0, layer.wq.t()).reshape(T, n_head, hd)
+        k_raw = bf16_matmul_f32(in1, layer.wk.t())
+        v_raw = bf16_matmul_f32(in2, layer.wv.t())
+        rel_q_raw = bf16_matmul_f32(in0, layer.wr.t()).reshape(T, n_head, d_rel)
+        sinks = bf16_matmul_f32(in0, layer.attn_sink_proj.t())  # [T, n_head]
+        gate_a = bf16_matmul_f32(in0, layer.gate_attn.t())
 
         if layer.is_swa:
             k_dyn = v_dyn = None
         else:
-            k_dyn = torch.matmul(in1_b, layer.k_sconv_proj.t()).to(torch.float32)
-            v_dyn = torch.matmul(in2_b, layer.v_sconv_proj.t()).to(torch.float32)
+            k_dyn = bf16_matmul_f32(in1, layer.k_sconv_proj.t())
+            v_dyn = bf16_matmul_f32(in2, layer.v_sconv_proj.t())
 
         k_sc, new_kh = _shortconv4_seq(k_raw, layer.k_sconv_static, cache.k_hist[visit], k_dyn, n_kv)
         v_sc, new_vh = _shortconv4_seq(v_raw, layer.v_sconv_static, cache.v_hist[visit], v_dyn, n_kv)
@@ -508,7 +506,7 @@ class Inkling2Model(nn.Module):
             rel_q = rel_q * tau[:, None, None]
 
         # rel_logits: [T, n_head, rel_extent + 1] with last entry = 0.0 for dist >= rel_extent
-        rel_logits_base = torch.einsum("thd,dr->thr", rel_q, layer.rel_logits_proj.to(torch.float32))
+        rel_logits_base = bf16_einsum_f32("thd,dr->thr", rel_q, layer.rel_logits_proj)
         rel_logits = torch.cat(
             [rel_logits_base, torch.zeros((T, n_head, 1), dtype=torch.float32, device=self.device)],
             dim=-1,
@@ -521,8 +519,8 @@ class Inkling2Model(nn.Module):
 
         if layer.is_swa:
             write_slots = positions % cap
-            k_cache[write_slots] = k.to(torch.bfloat16)
-            v_cache[write_slots] = v.to(torch.bfloat16)
+            k_cache[write_slots] = k.to(torch.float32)
+            v_cache[write_slots] = v.to(torch.float32)
 
             slot_ids = torch.arange(cap, dtype=torch.long, device=self.device)
             dist = (positions.unsqueeze(1) - slot_ids.unsqueeze(0)) % cap
@@ -530,8 +528,8 @@ class Inkling2Model(nn.Module):
             valid = (key_pos >= 0) & (dist < cap)
             rel_idx = torch.clamp(dist, 0, rel_ext)
         else:
-            k_cache[positions] = k.to(torch.bfloat16)
-            v_cache[positions] = v.to(torch.bfloat16)
+            k_cache[positions] = k.to(torch.float32)
+            v_cache[positions] = v.to(torch.float32)
 
             key_pos = torch.arange(cap, dtype=torch.long, device=self.device).unsqueeze(0)
             dist = positions.unsqueeze(1) - key_pos
@@ -543,8 +541,8 @@ class Inkling2Model(nn.Module):
         eff_cap = cap
 
         # GQA scores: [T, n_kv, n_rep, eff_cap]
-        q_g = q_scaled.reshape(T, n_kv, n_rep, hd).to(torch.bfloat16)
-        scores = torch.einsum("tgrd,sgd->tgrs", q_g, k_use).to(torch.float32).reshape(T, n_head, eff_cap)
+        q_g = q_scaled.reshape(T, n_kv, n_rep, hd)
+        scores = bf16_einsum_f32("tgrd,sgd->tgrs", q_g, k_use).reshape(T, n_head, eff_cap)
 
         # Add relative position bias
         rel_bias = torch.gather(
@@ -557,14 +555,14 @@ class Inkling2Model(nn.Module):
         scores_sink = torch.cat([scores, sinks.unsqueeze(-1)], dim=-1)
         probs = torch.softmax(scores_sink, dim=-1)[..., :-1]  # [T, n_head, eff_cap]
 
-        attn_out = torch.einsum(
+        attn_out = bf16_einsum_f32(
             "tgrs,sgd->tgrd",
-            probs.reshape(T, n_kv, n_rep, eff_cap).to(torch.bfloat16),
+            probs.reshape(T, n_kv, n_rep, eff_cap),
             v_use,
-        ).to(torch.float32).reshape(T, n_head * hd)
+        ).reshape(T, n_head * hd)
 
         attn_out = attn_out * torch.sigmoid(gate_a)
-        o_proj = torch.matmul(attn_out.to(torch.bfloat16), layer.wo.t()).to(torch.float32)
+        o_proj = bf16_matmul_f32(attn_out, layer.wo.t())
         a_sconv, new_ah = _shortconv4_seq(o_proj, layer.attn_sconv, cache.attn_hist[visit])
         cache.attn_hist[visit] = new_ah
         return a_sconv
@@ -657,7 +655,7 @@ class Inkling2Model(nn.Module):
             mlp_in = _rms_norm(mlp_in, layer.mlp_norm, cfg.rms_norm_eps)
 
             # Router top-8 sigmoid + load-balance bias
-            r_logits = torch.matmul(mlp_in.to(torch.bfloat16), layer.router_w.t()).to(torch.float32)
+            r_logits = bf16_matmul_f32(mlp_in, layer.router_w.t())
             probs = torch.sigmoid(r_logits)
             scores = probs + layer.router_b.to(torch.float32).unsqueeze(0)
             _, top_idx = torch.topk(scores, cfg.num_experts_per_tok, dim=-1)
@@ -722,8 +720,13 @@ class Inkling2Model(nn.Module):
             h_out = h_out[:, 0, :]
         cache.seq_len += T
         h_sel = h_out[-1:] if return_last_only else h_out
-        hn = _rms_norm(h_sel, self.final_norm_w, cfg.rms_norm_eps).to(torch.bfloat16)
-        z = torch.matmul(hn, self.unembed_w[: cfg.unpadded_vocab_size].t()).to(torch.float32)
+        hn = _rms_norm(h_sel, self.final_norm_w, cfg.rms_norm_eps)
+        z_parts = []
+        v_unpad = cfg.unpadded_vocab_size
+        for r0 in range(0, v_unpad, 32768):
+            r1 = min(v_unpad, r0 + 32768)
+            z_parts.append(bf16_matmul_f32(hn, self.unembed_w[r0:r1].t()))
+        z = torch.cat(z_parts, dim=-1)
         return cfg.logit_softcap * torch.tanh(z / cfg.logit_softcap)
 
     @classmethod

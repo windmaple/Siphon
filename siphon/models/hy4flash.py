@@ -26,6 +26,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from siphon.quant import (
+    bf16_einsum_f32,
+    bf16_matmul_f32,
     eval_int4_g64_moe_chunk,
     int8_linear,
     pair_int4_g64_layout,
@@ -261,7 +263,7 @@ class Hy4Cache:
         kv_list = []
         for il in range(cfg.n_layers):
             cap = cfg.window if cfg.is_swa[il] else max_ctx
-            kv_list.append(torch.zeros((cap, cfg.kv_lora + cfg.qk_rope), dtype=torch.bfloat16, device=dev))
+            kv_list.append(torch.zeros((cap, cfg.kv_lora + cfg.qk_rope), dtype=torch.float32, device=dev))
         return cls(max_ctx=max_ctx, mla_kv=kv_list, engram_ctx=(-1, -1), seq_len=0)
 
 
@@ -306,10 +308,10 @@ class Hy4FlashModel(nn.Module):
         cfg = self.cfg
         T = x.shape[0]
         fl = _rms_norm(x.reshape(T, cfg.hc * cfg.hidden_size), None, cfg.rms_eps)
-        mix = torch.matmul(fl, fn.t())  # [T, 2*HC]
+        mix = bf16_matmul_f32(fl, fn.t())  # [T, 2*HC]
         pre = torch.sigmoid(mix[:, : cfg.hc] * sc[0] + base[: cfg.hc].unsqueeze(0)) + cfg.hc_eps
         post = cfg.hc_mag * torch.sigmoid(mix[:, cfg.hc :] * sc[1] + base[cfg.hc :].unsqueeze(0)) + cfg.hc_eps
-        cur = torch.einsum("tc,tch->th", pre, x)
+        cur = (pre.unsqueeze(-1) * x).sum(dim=1)
         return cur, post
 
     def _apply_engram(
@@ -357,7 +359,7 @@ class Hy4FlashModel(nn.Module):
         kva = m["kv_a_proj"](cur)
         c_kv = _rms_norm(kva[:, : cfg.kv_lora], layer.get_buffer("kv_a_ln"), cfg.rms_eps)
         k_rope = _apply_interleaved_rope(kva[:, cfg.kv_lora :], positions, theta)
-        kv_row = torch.cat([c_kv, k_rope], dim=-1).to(torch.bfloat16)
+        kv_row = torch.cat([c_kv, k_rope], dim=-1).to(torch.float32)
 
         kv_cache = cache.mla_kv[il]
         cap = kv_cache.shape[0]
@@ -376,19 +378,19 @@ class Hy4FlashModel(nn.Module):
         wk_b = layer.get_buffer("wk_b")  # [NH, qk_nope, kv_lora] bf16
         wv_b = layer.get_buffer("wv_b")  # [NH, v_head, kv_lora] bf16
 
-        q_abs = torch.einsum("thn,hnl->thl", q_nope.to(torch.bfloat16), wk_b)
+        q_abs = bf16_einsum_f32("thn,hnl->thl", q_nope, wk_b)
         scale = 1.0 / math.sqrt(float(cfg.qk_head))
         scores = (
-            torch.einsum("thl,sl->ths", q_abs, c_all).to(torch.float32)
-            + torch.einsum("thr,sr->ths", q_rope.to(torch.bfloat16), kr_all).to(torch.float32)
+            bf16_einsum_f32("thl,sl->ths", q_abs, c_all)
+            + bf16_einsum_f32("thr,sr->ths", q_rope, kr_all)
         ) * scale
         scores = torch.where(mask.unsqueeze(1), scores, torch.full_like(scores, -1e30))
 
         # Sink softmax using learnable_sink_param [NH]
         sinks = layer.get_buffer("sinks").reshape(1, NH, 1).expand(T, NH, 1)
-        probs = torch.softmax(torch.cat([scores, sinks], dim=-1), dim=-1)[..., :-1].to(torch.bfloat16)
-        ctx_lat = torch.einsum("ths,sl->thl", probs, c_all)
-        attn_out = torch.einsum("thl,hvl->thv", ctx_lat, wv_b).to(torch.float32).reshape(T, NH * cfg.v_head)
+        probs = torch.softmax(torch.cat([scores, sinks], dim=-1), dim=-1)[..., :-1]
+        ctx_lat = bf16_einsum_f32("ths,sl->thl", probs, c_all)
+        attn_out = bf16_einsum_f32("thl,hvl->thv", ctx_lat, wv_b).reshape(T, NH * cfg.v_head)
 
         gate = m["linear_gate"](cur)
         attn_out = attn_out * torch.sigmoid(gate[:, : NH * cfg.v_head])
@@ -431,7 +433,7 @@ class Hy4FlashModel(nn.Module):
                 d = layer.mods["dense_down"](F.silu(g) * u)
                 sub_m = _rms_norm(d, layer.get_buffer("post_fc2_norm"), cfg.rms_eps)
             else:
-                r_logits = torch.matmul(cur_mn, layer.get_buffer("gate_w").t())
+                r_logits = bf16_matmul_f32(cur_mn, layer.get_buffer("gate_w").t())
                 pr = torch.sigmoid(r_logits)
                 sel = pr + layer.get_buffer("gate_bias").unsqueeze(0)
                 _, top_idx = torch.topk(sel, cfg.top_k, dim=-1)
@@ -477,9 +479,9 @@ class Hy4FlashModel(nn.Module):
         x_sel = x[-1:] if return_last_only else x
         T_sel = x_sel.shape[0]
         fl = _rms_norm(x_sel.reshape(T_sel, cfg.hc * cfg.hidden_size), None, cfg.rms_eps)
-        mix = torch.matmul(fl, self.hc_head_fn.t())
+        mix = bf16_matmul_f32(fl, self.hc_head_fn.t())
         pre = torch.sigmoid(mix * self.hc_head_scale[0] + self.hc_head_base.unsqueeze(0)) + cfg.hc_eps
-        hh = torch.einsum("tc,tch->th", pre, x_sel)
+        hh = (pre.unsqueeze(-1) * x_sel).sum(dim=1)
         hf = _rms_norm(hh, self.final_norm, cfg.rms_eps)
         return self.lm_head(hf)
 

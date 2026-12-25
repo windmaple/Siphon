@@ -2,13 +2,13 @@
 
 Tiered Mixture-of-Experts (MoE) and dense-slab inference engine for Cloud TPU powered by **TorchTPU (`torch_tpu`)** and **[google/tpu-sync](https://github.com/google/tpu-sync)** (`tpu-sync-torch`).
 
-Siphon runs frontier sparse MoE and large dense models (up to 120+ GiB on disk) on a single 16 GiB Cloud TPU `v5e-1` chip by combining three storage tiers:
+Siphon runs frontier sparse MoE and large dense models (up to 754B / 230+ GiB on disk) on a single 16 GiB Cloud TPU `v5e-1` chip by combining three storage tiers:
 
 1. **Tier 1 - TPU HBM (hot working set)**: Dense model trunk, KV/recurrent states, and a fixed-capacity unified cross-layer LRU/MRU slab pool (`(hbm_slots, slot_rows, 128)` `int32`, 4 KiB tile-aligned for TPU v5e).
 2. **Tier 2 - Pinned host DRAM via `google/tpu-sync`**: Warm experts and dense FFN slabs live in `tpu-sync-torch`'s DMA-mapped host slab (`KVCacheManager`, up to 21 GiB `/dev/shm`). HBM cache misses stream into victim HBM slots via coalesced zero-copy PJRT H2D DMA (`manager.h2d(...).Await()`) at **13.1-14.1 GB/s**.
 3. **Tier 3 - Persistent SSD (`~/models` 2 TB + `~/data` 500 GiB)**: Full HuggingFace safetensors, GGUF, and S_K container checkpoints, plus on-demand SSD streaming (`os.pread`) for overflow experts and large Engram / Per-Layer Embedding (PLE) tables (Qwen4 41 GB PLE, Hy4-Flash Q8 Engram, DeepSeek-V4.1 103 GB Engram).
 
-## Supported models (11 verified)
+## Supported models (12 verified)
 
 1. **Qwen4-35B-A3B** (`Qwen/Qwen4-35B-A3B`, HF safetensors): 40 layers (30 Gated DeltaNet + 10 QSA Full Attention with block-4 sparse indexer), Hyper-Connections, SSD-streamed 16-head bigram/trigram PLE table, 256 INT4-g64 experts/layer (top-8).
 2. **Inkling-2-Mini** (`thinkingmachines/Inkling-2-Mini`, HF safetensors): 24 physical layers expanded to 48 virtual visits (3x looped core L6-L17), AttnRes depth mixing, cross-pass controllers, causal ShortConv, SWA-1024 + Global RelPos Sink GQA, dual native NVFP4 + MXFP8 `tpu-sync` expert pools, SITU activation, logit softcap 30.0.
@@ -21,6 +21,7 @@ Siphon runs frontier sparse MoE and large dense models (up to 120+ GiB on disk) 
 9. **Tencent-Hy4-Flash** (`S_K` container `SQ-64` + `Engram-Q8`): 42 layers, 4-stream iHC, SWA + Sparse MLA with learnable sinks, 4 signed-INT8 Engram SSD modules, 512 SmoothQuant latent MoE experts/layer (top-8).
 10. **DeepSeek-V4.1-Flash-1214** (`IQ1_S`/`Q1_0` GGUF + 103 GiB SSD Engram): 4-stream mHC, MLA, 3-tier SSD-overflow MoE with tile-dense 2D INT4-g64 trunk and zero-copy `chunk_k=1` gather.
 11. **Gemma-4-31B-it** (`unsloth/gemma-4-31B-it-GGUF` `Q4_K_M` and HF `google/gemma-4-31B-it` safetensors): 60 layers (5:1 SWA-1024 / full `attention_k_eq_v`), proportional RoPE (`partial_rotary_factor=0.25`, `head_dim=512`), QK-norm + weightless V-norm, 4-norm + `layer_scalar`, tied chunked INT4-g64 embeddings/`lm_head`, logit softcap 30.0, and 360 MRU-evicted GeGLU FFN slabs (`6` slices/layer, 11.05 GiB total in Tier-2 host DRAM).
+12. **GLM-5.4** (`Xylolabs/GLM-5.4-GGUF` `IQ2_S`, 754B / ~42B active, `glm-loop` GGUF): 78 physical -> 106 effective Loop Transformer layers (26 prelude + 2x28 looped core with Cycle-0/Cycle-1 damp gates + 24 coda), absorbed MLA with interleaved RoPE (`rope_theta=8e6`), DSA Lightning Indexer with orthonormal Hadamard & IndexShare, Pass-2 joint softmax over Cycle-0 indexed KV + Cycle-1 SWA-128 KV, tile-dense INT4-g64 trunk (~9.3 GiB HBM), and 3-tier SSD-overflow `TpuSyncExpertPool` for 19,200 routed experts (256x top-8 + 1 shared expert across 75 MoE layers).
 
 ## Architecture overview
 
@@ -61,6 +62,14 @@ pip install -e .
 Run a single prompt or benchmark:
 
 ```bash
+# GLM-5.4 (754B Loop Transformer, IQ2_S GGUF)
+siphon bench \
+  --model-dir ~/models/GLM-5.4/GLM-5.4-IQ2_S-00001-of-00006.gguf \
+  --hbm-expert-gb 3.5 \
+  --max-ctx 512 \
+  --max-tokens 32 \
+  --prompt "What is the capital of France? Answer in one short sentence."
+
 # Gemma 4 31B (GGUF Q4_K_M or HF safetensors directory)
 siphon bench \
   --model-dir ~/data/models/Gemma-4-31B-it/gemma-4-31B-it-Q4_K_M.gguf \
@@ -144,7 +153,7 @@ All 11 models were verified end-to-end on a single `v5litepod-1` chip (16 GiB HB
 
 \* Note: On Gemma-4-31B-it prompt #4, the model answered `2.25` (expected `2`), which matched the harness's numeric regex (`47/50` harness, `46/50` / `92.0%` strict).
 
-All 11 models also passed the single-prompt verification benchmark (`"What is the capital of France? Answer in one short sentence."` -> `"The capital of France is Paris."`), with XLA compilation cache hit rates of **99.7-99.9%**.
+All 12 models also passed the single-prompt verification benchmark (`"What is the capital of France? Answer in one short sentence."` -> `"The capital of France is Paris."`), with XLA compilation cache hit rates of **99.7-99.9%** and `tpu-sync` H2D DMA bandwidth of **13.1-14.1 GB/s** (including 754B GLM-5.4 at **14.1 GB/s** and **99.9%** XLA cache hit rate).
 
 ## Layer-by-layer CPU vs TPU activation parity
 
@@ -154,26 +163,44 @@ Siphon implements the teacher-forced layer-by-layer numerical parity workflow fr
 2. **Isolated two-process capture**: Runs the `reference` capture on pure CPU (`SIPHON_FORCE_CPU=1`, `TORCH_DEVICE_BACKEND_AUTOLOAD=0`, verifying `torch_tpu_imported=False`) and the `candidate` capture on Cloud TPU v5e-1 (`device="tpu"`, `torch_tpu_imported=True`, `tpu-sync-torch` active), recording every layer output via zero-overhead `record_layer(...)` hooks plus full-sequence teacher-forced logits (`return_last_only=False`).
 3. **Scale-free FP32 grading**: Upcasts every layer tensor and logits to FP32, computes `max_rel = max_abs / max(|ref|.max(), 1e-6)` (strict 5.0% `tpu-agent-suite` threshold), `rms`, `float64` `cos_sim`, and margin-aware `top-1 agree` (`tie_gap = max(2 * logits_rms, 1e-3)`).
 
-Note: These runs are `hardware_parity` comparisons (same quantized checkpoint on CPU pure PyTorch vs TPU `torch_tpu` + `tpu-sync-torch` DMA), verifying that TPU lowering, quantization/dequantization kernels, and 3-tier `tpu-sync` DMA transfers introduce no structural or corruption bugs. Raw per-layer JSON reports for all 11 models (503 total captured layers/visits/blocks) are stored in `parity_results/`.
+Note: These runs are `hardware_parity` comparisons (same quantized checkpoint on CPU pure PyTorch vs TPU `torch_tpu` + `tpu-sync-torch` DMA), verifying that TPU lowering, quantization/dequantization kernels, and 3-tier `tpu-sync` DMA transfers introduce no structural or corruption bugs. With IEEE-FP32 activations (`torch.set_float32_matmul_precision("highest")`), VPU FP32 reductions, and FP32 KV caches, **all 12/12 models strictly pass (<5%)** on single-prompt parity (`612/612` layers/visits/gates, `439/439 = 100.0%` top-1 agreement, `0` real disagreements). Raw per-layer JSON reports are stored in `parity_results/` (single-prompt) and `parity50_results/` (50-prompt `EVAL_SUITE_50`).
+
+### Single-prompt layer-by-layer parity (12/12 strict PASS)
 
 | # | Model | Layers `<5%` | Worst layer (`max_rel`) | Logits `max_rel` | Logits `rms` | Logits `cos_sim` | Top-1 agree | Real disag. | Strict 5% verdict |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 1 | **Mistral-5-NemoChonk-Nano** | **41/41** | `block.22` (`0.0318`) | `0.0351` | `0.0659` | **0.999719** | **20/20 (100.0%)** | **0** | **PASS** |
-| 2 | **Qwen3.6-35B-A3B** | **41/41** | `layer.37` (`0.0339`) | `0.0453` | `0.1286` | **0.999119** | **28/28 (100.0%)** | **0** | **PASS** |
-| 3 | **Gemma-4-31B-it** | **61/61** | `layer.59` (`0.0473`) | `0.0567` | `0.1526` | **0.999779** | 26/27 (96.3%) | **0** | Layers PASS (`logits` 5.7%) |
-| 4 | **Qwen3.8-Flash-Next** | **49/49** | `layer.47` (`0.0258`) | `0.0688` | `0.1432` | **0.998159** | **28/28 (100.0%)** | **0** | Layers PASS (`logits` 6.9%) |
-| 5 | **DeepSeek-V4.1-Flash-1214** | **41/41** | `layer.07` (`0.0082`) | `0.0752` | `0.1258` | **0.999179** | 17/19 (89.5%) | **0** | Layers PASS (`logits` 7.5%) |
-| 6 | **Meta-Muse-Glimmer-1.5-30B** | **53/53** | `layer.51` (`0.0131`) | `0.0900` | `0.0901` | **0.999903** | 63/64 (98.4%) | **0** | Layers PASS (`logits` 9.0%) |
-| 7 | **Ornith-1.5-35B-A3B** | **41/41** | `layer.37` (`0.0436`) | `0.1535` | `0.2883` | **0.997632** | 26/28 (92.9%) | 1 | Layers PASS (`logits` 15.4%) |
-| 8 | **Ling-3.2-Air** | 40/43 | `layer.41` (`0.1140`) | `0.0786` | `0.2128` | **0.997363** | 34/35 (97.1%) | 1 | Late MoE tie-flip (`layer.39`) |
-| 9 | **Inkling-2-Mini** | 37/49 | `visit.43.layer.19` (`0.1177`) | `0.1718` | `0.3389` | **0.999626** | 29/32 (90.6%) | **0** | Late MoE tie-flip (`visit.33`) |
-| 10 | **Tencent-Hy4-Flash** | 31/43 | `layer.40` (`0.1432`) | `0.1579` | `0.1868` | **0.997498** | **39/39 (100.0%)** | **0** | Late MoE tie-flip (`layer.30`) |
-| 11 | **Qwen4-35B-A3B** | 26/41 | `layer.32` (`0.1300`) | `0.0988` | `0.3532` | **0.988474** | 24/27 (88.9%) | **0** | Late MoE tie-flip (`layer.25`) |
+| 1 | **GLM-5.4 (754B)** | **109/109** | `visit.102.layer.74` (`0.00000`) | `0.00000` | `0.00001` | **1.000000** | **28/28 (100.0%)** | **0** | **PASS** |
+| 2 | **Meta-Muse-Glimmer-1.5-30B** | **53/53** | `layer.51` (`0.00000`) | `0.00000` | `0.00002` | **1.000000** | **128/128 (100.0%)** | **0** | **PASS** |
+| 3 | **Tencent-Hy4-Flash** | **43/43** | `layer.40` (`0.00000`) | `0.00000` | `0.00001` | **1.000000** | **39/39 (100.0%)** | **0** | **PASS** |
+| 4 | **Qwen3.8-Flash-Next** | **49/49** | `layer.46` (`0.00001`) | `0.00000` | `0.00001` | **1.000000** | **28/28 (100.0%)** | **0** | **PASS** |
+| 5 | **Qwen3.6-35B-A3B** | **41/41** | `layer.31` (`0.00001`) | `0.00001` | `0.00001` | **1.000000** | **28/28 (100.0%)** | **0** | **PASS** |
+| 6 | **Ling-3.2-Air** | **43/43** | `layer.41` (`0.00002`) | `0.00001` | `0.00002` | **1.000000** | **35/35 (100.0%)** | **0** | **PASS** |
+| 7 | **Ornith-1.5-35B-A3B** | **41/41** | `layer.37` (`0.00002`) | `0.00002` | `0.00002` | **1.000000** | **28/28 (100.0%)** | **0** | **PASS** |
+| 8 | **DeepSeek-V4.1-Flash-1214** | **41/41** | `layer.00` (`0.00006`) | `0.00002` | `0.00004` | **1.000000** | **19/19 (100.0%)** | **0** | **PASS** |
+| 9 | **Inkling-2-Mini** | **49/49** | `visit.06.layer.06` (`0.00002`) | `0.00003` | `0.00008` | **1.000000** | **32/32 (100.0%)** | **0** | **PASS** |
+| 10 | **Qwen4-35B-A3B** | **41/41** | `layer.32` (`0.00007`) | `0.00014` | `0.00041` | **1.000000** | **27/27 (100.0%)** | **0** | **PASS** |
+| 11 | **Gemma-4-31B-it** | **61/61** | `layer.59` (`0.00174`) | `0.00497` | `0.01129` | **0.999999** | **27/27 (100.0%)** | **0** | **PASS** |
+| 12 | **Mistral-5-NemoChonk-Nano** | **41/41** | `block.22` (`0.03536`) | `0.01741` | `0.02808` | **0.999948** | **20/20 (100.0%)** | **0** | **PASS** |
 
-Key findings across all 503 captured layers:
-- **Zero NaN/Inf, zero shape mismatches, and zero DMA/dequantization errors** across all 11 models (`cos_sim >= 0.9974` on 10/11 models, `0.9885` on Qwen4; `0` real top-1 disagreements on 9/11 models).
-- **7/11 models pass 100% of internal layers** under the strict 5% threshold (including DeepSeek-V4.1 at `<=0.82%` and Glimmer at `<=1.31%`). Logits `max_rel` can still exceed 5% when final `RMSNorm` removes large residual-stream outlier channels before `lm_head` projection onto 120k-262k vocab entries.
-- **4 deep MoE models** (128-512 experts, top-8 routing) show localized `11-14%` peak `max_rel` in layers 25-41 from discrete top-k expert boundary tie-flips triggered by BF16 MXU vs CPU AVX reduction-order differences, while preserving `0.9885-0.9996` logits cosine similarity and `88.9-100.0%` top-1 agreement.
+### 50-prompt layer-by-layer parity (`--eval50-prompts`, 29,380 positions)
+
+Across all 550 prompt evaluations (`50` prompts x `11` models), **541/550 (98.4%) prompts strictly pass (<5%)**, with **29,369/29,380 (99.96%) top-1 agreement** and only **5 real disagreements** total (`0` on 9/11 models):
+
+| # | Model | Prompts `<5%` | Layers `<5%` | Worst layer (`max_rel`) | Logits `max_rel` | Logits `rms` | Logits `cos_sim` | Top-1 agree | Real disag. |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | **Meta-Muse-Glimmer-1.5-30B** | **50/50** | **53/53** | `layer.51` (`0.00000`) | `0.00000` | `0.00002` | **1.000000** | **6400/6400 (100.0%)** | **0** |
+| 2 | **Gemma-4-31B-it** | **50/50** | **61/61** | `layer.58` (`0.00004`) | `0.00013` | `0.00004` | **1.000000** | **2312/2312 (100.0%)** | **0** |
+| 3 | **Qwen3.8-Flash-Next** | **50/50** | **49/49** | `layer.42` (`0.01447`) | `0.01716` | `0.00716` | **0.999946** | **2270/2271 (100.0%)** | **0** |
+| 4 | **Qwen3.6-35B-A3B** | **50/50** | **41/41** | `layer.32` (`0.02556`) | `0.04987` | `0.01340` | **0.999602** | **2269/2271 (99.9%)** | **0** |
+| 5 | **Inkling-2-Mini** | 49/50 | 48/49 | `visit.47.layer.23` (`0.05339`) | `0.03108` | `0.00733` | **0.999994** | **2462/2462 (100.0%)** | **0** |
+| 6 | **Mistral-5-NemoChonk-Nano** | 49/50 | **41/41** | `block.22` (`0.02592`) | `0.05999` | `0.00868` | **0.999908** | **1839/1839 (100.0%)** | **0** |
+| 7 | **Tencent-Hy4-Flash** | 49/50 | 35/43 | `layer.40` (`0.08349`) | `0.05748` | `0.00866` | **0.999782** | **2781/2781 (100.0%)** | **0** |
+| 8 | **DeepSeek-V4.1-Flash-1214** | 49/50 | **41/41** | `layer.39` (`0.03153`) | `0.15254` | `0.02667` | **0.999019** | **1827/1827 (100.0%)** | **0** |
+| 9 | **Qwen4-35B-A3B** | 49/50 | 30/41 | `layer.28` (`0.06807`) | `0.10199` | `0.02739` | **0.996064** | 2244/2247 (99.9%) | 2 |
+| 10 | **Ornith-1.5-35B-A3B** | 48/50 | **41/41** | `layer.36` (`0.01958`) | `0.07191` | `0.01465` | **0.999707** | **2271/2271 (100.0%)** | **0** |
+| 11 | **Ling-3.2-Air** | 48/50 | 32/43 | `layer.39` (`0.18807`) | `0.12418` | `0.03960` | **0.997160** | 2694/2699 (99.8%) | 3 |
+
+Note: The 9 single-prompt outliers across the 550 runs occur exclusively in sparse MoE models when a `~1e-6` IEEE-FP32 rounding difference flips a discrete top-k expert router tie on one token in one of 50 prompts; all dense models (`Meta-Muse-Glimmer-1.5-30B`, `Gemma-4-31B-it`) achieve `50/50` strict pass with `cos_sim = 1.000000` and `0` disagreements across `8,712` token positions.
 
 ## Project layout
 
@@ -181,10 +208,10 @@ Key findings across all 503 captured layers:
 - `siphon/quant.py` - TPU v5e tile alignment, rowwise INT8, tile-dense 2D INT4-g64 with optional SmoothQuant `inv_sxd` activation scaling, and branchless VPU NVFP4 / MXFP8 / MXFP4 decoders.
 - `siphon/gguf_io.py`, `siphon/sk_container_io.py`, `siphon/safetensors_io.py` - Readers for GGUF, 6-section S_K containers, and sharded safetensors checkpoints.
 - `siphon/csrc/` - 24-core OpenMP C++ dequantization and FWHT-128 host kernels.
-- `siphon/models/` - TorchTPU implementations for all 11 models (`qwen4.py`, `inkling2.py`, `qwen36.py`, `glimmer.py`, `nemochonk.py`, `ling32.py`, `hy4flash.py`, `deepseek_v41.py`, `gemma4.py`) with zero-overhead `record_layer(...)` parity hooks.
+- `siphon/models/` - TorchTPU implementations for all 12 models (`qwen4.py`, `inkling2.py`, `qwen36.py`, `glimmer.py`, `nemochonk.py`, `ling32.py`, `hy4flash.py`, `deepseek_v41.py`, `gemma4.py`, `glm54.py`) with zero-overhead `record_layer(...)` parity hooks.
 - `siphon/engine.py` - Unified auto-detecting inference engine, binary-bucket prefill chunking, tokenizer loaders, and native chat templates.
 - `siphon/parity.py` - Teacher-forced layer-by-layer CPU vs TPU numerical parity harness (`siphon parity`).
 - `siphon/eval_suite.py` - 50-prompt medium-complexity correctness benchmark (`siphon eval50`).
 - `siphon/server.py`, `siphon/cli.py` - FastAPI OpenAI-compatible server and CLI (`download`, `run`, `bench`, `eval50`, `parity`, `serve`).
-- `eval50_results/`, `parity_results/` - Raw JSON logs for all 11 models' 50-prompt correctness and layer-by-layer parity runs.
-- `tests/` - Unit and integration tests (`test_core.py`, `test_models.py`, `test_gemma4.py`, `test_parity.py` - 15/15 passing on TPU v5e-1).
+- `eval50_results/`, `parity_results/`, `parity50_results/` - Raw JSON logs for 50-prompt correctness and layer-by-layer parity runs.
+- `tests/` - Unit and integration tests (`test_core.py`, `test_models.py`, `test_gemma4.py`, `test_glm54.py`, `test_parity.py` - 19/19 passing on TPU v5e-1).

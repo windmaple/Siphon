@@ -16,6 +16,7 @@ from siphon.gguf_io import GgufModelReader, build_tokenizer_from_gguf
 from siphon.models.deepseek_v41 import DeepSeekV41Model
 from siphon.models.gemma4 import Gemma4Model
 from siphon.models.glimmer import GlimmerModel
+from siphon.models.glm54 import GlmLoopModel
 from siphon.models.hy4flash import Hy4FlashModel
 from siphon.models.inkling2 import Inkling2Model
 from siphon.models.ling32 import Ling32Model
@@ -201,6 +202,30 @@ def format_chat_prompt(
             parts.append(f"<|turn>{role}\n{content}<turn|>\n")
         parts.append("<|turn>model\n<|channel>thought\n<channel|>")
         return "".join(parts)
+    if model_type in ("glm_loop", "glm-loop", "glm_dsa", "glm-dsa"):
+        if reasoning_effort <= 0.35:
+            eff_label = "Low"
+        elif reasoning_effort <= 0.75:
+            eff_label = "High"
+        else:
+            eff_label = "Max"
+        parts = [f"[gMASK]<sop><|system|>Reasoning Effort: {eff_label}"]
+        for msg in messages:
+            role = msg.get("role", "user")
+            content = msg.get("content", "")
+            if role == "system":
+                parts.append(f"<|system|>{content}")
+            elif role == "user":
+                parts.append(f"<|user|>{content}")
+            elif role == "assistant":
+                parts.append(f"<|assistant|><think></think>{content}")
+            elif role == "tool":
+                parts.append(f"<|observation|>{content}")
+        if reasoning_effort <= 0.0:
+            parts.append("<|assistant|><think></think>")
+        else:
+            parts.append("<|assistant|><think>")
+        return "".join(parts)
     return "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages) + "\nassistant:"
 
 
@@ -255,8 +280,8 @@ class SiphonEngine:
         # Detect model format: GGUF file/dir, S_K container file, params.json (NemoChonk), or HF config.json
         is_gguf = (self.model_dir.is_file() and self.model_dir.suffix == ".gguf") or (
             self.model_dir.is_dir()
-            and not (self.model_dir / "config.json").exists()
             and not (self.model_dir / "params.json").exists()
+            and not bool(list(self.model_dir.glob("*.safetensors")))
             and bool(list(self.model_dir.glob("*.gguf")))
         )
         if is_gguf:
@@ -343,6 +368,21 @@ class SiphonEngine:
                 )
                 self.eos_ids = {self.model.cfg.eos_token_id, 1, 106}
                 for tok in ("<eos>", "<turn|>"):
+                    tid = self.tokenizer.token_to_id(tok)
+                    if tid is not None:
+                        self.eos_ids.add(int(tid))
+            elif arch in ("glm-loop", "glm_loop", "glm-dsa", "glm_dsa"):
+                self.model_type = "glm_loop"
+                self.model = GlmLoopModel.from_gguf(
+                    self.model_dir,
+                    hbm_expert_gb=hbm_expert_gb,
+                    cache_dir=cache_dir,
+                    use_tpu_sync=use_tpu_sync,
+                    enable_shm=enable_shm,
+                    device=self.device,
+                )
+                self.eos_ids = {self.model.cfg.eos_token_id, 154820, 154827, 154829}
+                for tok in ("<|endoftext|>", "<|user|>", "<|observation|>"):
                     tid = self.tokenizer.token_to_id(tok)
                     if tid is not None:
                         self.eos_ids.add(int(tid))

@@ -26,6 +26,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
@@ -128,8 +129,8 @@ def _load_tokenizer_and_type_lightweight(model_dir: Path) -> Tuple[Any, str]:
 
     is_gguf = (model_dir.is_file() and model_dir.suffix == ".gguf") or (
         model_dir.is_dir()
-        and not (model_dir / "config.json").exists()
         and not (model_dir / "params.json").exists()
+        and not bool(list(model_dir.glob("*.safetensors")))
         and bool(list(model_dir.glob("*.gguf")))
     )
     if is_gguf:
@@ -147,6 +148,8 @@ def _load_tokenizer_and_type_lightweight(model_dir: Path) -> Tuple[Any, str]:
             arch = "deepseek_v41"
         elif arch in ("gemma4", "gemma4_text"):
             arch = "gemma4"
+        elif arch in ("glm-loop", "glm_loop", "glm-dsa", "glm_dsa"):
+            arch = "glm_loop"
         return tok, arch
 
     if model_dir.is_file() and SkContainerReader.is_container(model_dir):
@@ -299,24 +302,44 @@ def capture_engine(
             raise ValueError("candidate capture requires torch_tpu to be imported")
 
     t0 = time.perf_counter()
+    prompts_list = probe_manifest["prompts"]
+    per_prompt_storage = len(prompts_list) > 1
+    prefix = Path(out_prefix)
+    prefix.parent.mkdir(parents=True, exist_ok=True)
+    prompts_dir = Path(f"{prefix}_prompts")
+    if per_prompt_storage:
+        prompts_dir.mkdir(parents=True, exist_ok=True)
+
     saved_tensors: Dict[str, torch.Tensor] = {}
     prompt_summaries: List[Dict[str, Any]] = []
     expected_layers: Optional[List[str]] = None
+    n_prompts = len(prompts_list)
+    pad_buckets = (32, 48, 64, 80, 96, 128, 192, 256)
 
     with torch.no_grad():
-        for p_info in probe_manifest["prompts"]:
+        for idx_p, p_info in enumerate(prompts_list):
             pid = p_info["id"]
             ids_t = probe_tensors[f"{pid}/input_ids"]
             ids_np = ids_t.to(torch.int64).cpu().numpy()
-            max_ctx = max(int(engine.max_ctx), int(ids_np.shape[0]) + 16)
+            orig_t = int(ids_np.shape[0])
+            run_ids = ids_np.tolist()
+            # Causal right-padding to static buckets prevents per-prompt XLA recompilation
+            # on multi-prompt runs; outputs are sliced back to [:orig_t] identically on CPU & TPU.
+            if per_prompt_storage:
+                pad_len = next((b for b in pad_buckets if b >= orig_t), orig_t)
+                if pad_len > orig_t:
+                    run_ids = run_ids + [0] * (pad_len - orig_t)
+            max_ctx = max(int(engine.max_ctx), len(run_ids) + 16)
             cache = engine.model.create_cache(max_ctx=max_ctx)
 
             with LayerCaptureContext(dev) as cap:
-                logits = engine.model.forward(ids_np.tolist(), cache, return_last_only=False)
+                logits = engine.model.forward(run_ids, cache, return_last_only=False)
                 layers_cpu = cap.materialize()
             logits_cpu = logits.detach().to("cpu").contiguous()
             if logits_cpu.ndim == 3 and logits_cpu.shape[0] == 1:
                 logits_cpu = logits_cpu[0]
+            if logits_cpu.shape[0] > orig_t:
+                logits_cpu = logits_cpu[:orig_t].contiguous()
 
             layer_names = list(layers_cpu.keys())
             if expected_layers is None:
@@ -327,26 +350,38 @@ def capture_engine(
                     f"{len(layer_names)} vs {len(expected_layers)}"
                 )
 
-            saved_tensors[f"{pid}/logits"] = logits_cpu
+            p_tensors: Dict[str, torch.Tensor] = {f"{pid}/logits": logits_cpu}
             for lname, ltensor in layers_cpu.items():
-                saved_tensors[f"{pid}/module/{lname}"] = ltensor
+                if ltensor.shape[0] > orig_t:
+                    ltensor = ltensor[:orig_t].contiguous()
+                p_tensors[f"{pid}/module/{lname}"] = ltensor
+
+            if per_prompt_storage:
+                st_save_file(p_tensors, str(prompts_dir / f"{pid}.safetensors"))
+                del p_tensors, logits_cpu, layers_cpu, logits, cache
+                if (idx_p + 1) % 10 == 0 or (idx_p + 1) == n_prompts:
+                    print(
+                        f"[parity]   {role} ({dev.type}): captured {idx_p + 1}/{n_prompts} prompts "
+                        f"({time.perf_counter() - t0:.1f}s elapsed)",
+                        flush=True,
+                    )
+            else:
+                saved_tensors.update(p_tensors)
 
             prompt_summaries.append(
                 {
                     "id": pid,
-                    "num_tokens": int(ids_np.shape[0]),
-                    "logits_shape": list(logits_cpu.shape),
-                    "logits_dtype": str(logits_cpu.dtype),
+                    "num_tokens": orig_t,
+                    "logits_shape": list(saved_tensors[f"{pid}/logits"].shape) if not per_prompt_storage else [orig_t],
                     "layers_captured": len(layer_names),
                 }
             )
 
     wall_s = time.perf_counter() - t0
-    prefix = Path(out_prefix)
-    prefix.parent.mkdir(parents=True, exist_ok=True)
     st_out = Path(f"{prefix}.safetensors")
     json_out = Path(f"{prefix}.json")
-    st_save_file(saved_tensors, str(st_out))
+    if not per_prompt_storage:
+        st_save_file(saved_tensors, str(st_out))
 
     backend_name = (
         engine.model.expert_pool.backend_name
@@ -372,6 +407,7 @@ def capture_engine(
         "device": dev.type,
         "backend": backend_name,
         "probe_sha256": probe_manifest["probe_sha256"],
+        "storage": "per_prompt" if per_prompt_storage else "single_file",
         "layers": expected_layers or [],
         "independent_reference": bool(independent_reference),
         "comparison_mode": "independent_reference" if independent_reference else "hardware_parity",
@@ -670,14 +706,18 @@ def compare_captures(
     if comp_errors:
         raise ValueError("Captures are not comparable:\n  - " + "\n  - ".join(comp_errors))
 
-    ref_tensors = st_load_file(f"{ref_prefix}.safetensors")
-    cand_tensors = st_load_file(f"{cand_prefix}.safetensors")
+    ref_per_prompt = ref_manifest.get("storage") == "per_prompt"
+    cand_per_prompt = cand_manifest.get("storage") == "per_prompt"
+    ref_single = None if ref_per_prompt else st_load_file(f"{ref_prefix}.safetensors")
+    cand_single = None if cand_per_prompt else st_load_file(f"{cand_prefix}.safetensors")
 
     pids = [p["id"] for p in ref_manifest["prompts"]]
     layer_names: List[str] = list(ref_manifest["layers"])
 
-    # Compare logits across prompts
+    # Stream one prompt at a time so 50-prompt comparisons use <200 MB RAM
     logits_per_prompt: List[Dict[str, Any]] = []
+    layer_per_prompt: Dict[str, List[Dict[str, Any]]] = {lname: [] for lname in layer_names}
+    prompt_verdicts: List[Dict[str, Any]] = []
     top1_total_pos = 0
     top1_total_agree = 0
     top1_total_rounding = 0
@@ -687,9 +727,21 @@ def compare_captures(
     max_tie_gap = 0.0
 
     for pid in pids:
+        ref_t = (
+            st_load_file(str(Path(f"{ref_prefix}_prompts") / f"{pid}.safetensors"))
+            if ref_per_prompt
+            else ref_single
+        )
+        cand_t = (
+            st_load_file(str(Path(f"{cand_prefix}_prompts") / f"{pid}.safetensors"))
+            if cand_per_prompt
+            else cand_single
+        )
+        assert ref_t is not None and cand_t is not None
+
         key = f"{pid}/logits"
-        d = tensor_diff(ref_tensors[key], cand_tensors[key])
-        t1 = top1_agreement(ref_tensors[key], cand_tensors[key], d["rms"])
+        d = tensor_diff(ref_t[key], cand_t[key])
+        t1 = top1_agreement(ref_t[key], cand_t[key], d["rms"])
         logits_per_prompt.append({"prompt_id": pid, "diff": d, "top1": t1})
         top1_total_pos += t1["positions"]
         top1_total_agree += t1["agree"]
@@ -700,6 +752,40 @@ def compare_captures(
             top1_real_details.append({"prompt_id": pid, **item})
         for item in t1["rounding_flip_details"]:
             top1_rounding_details.append({"prompt_id": pid, **item})
+
+        p_worst_layer = ""
+        p_worst_rel = -1.0
+        p_layers_pass = True
+        for lname in layer_names:
+            ld = tensor_diff(ref_t[f"{pid}/module/{lname}"], cand_t[f"{pid}/module/{lname}"])
+            layer_per_prompt[lname].append(ld)
+            if ld["max_rel"] > p_worst_rel:
+                p_worst_rel = ld["max_rel"]
+                p_worst_layer = lname
+            if tolerance_breaches(ld, rel_tol=rel_tol, abs_tol=abs_tol):
+                p_layers_pass = False
+
+        p_lg_pass = (not tolerance_breaches(d, rel_tol=rel_tol, abs_tol=abs_tol)) and (
+            t1["real_disagreements"] == 0
+        )
+        prompt_verdicts.append(
+            {
+                "id": pid,
+                "positions": t1["positions"],
+                "logits_max_rel": round(d["max_rel"], 6),
+                "logits_rms": round(d["rms"], 6),
+                "logits_cos_sim": round(d["cos_sim"], 6),
+                "worst_layer": p_worst_layer,
+                "worst_layer_max_rel": round(p_worst_rel, 6),
+                "top1_agree": t1["agree"],
+                "real_disagreements": t1["real_disagreements"],
+                "pass": bool(p_layers_pass and p_lg_pass),
+            }
+        )
+        if ref_per_prompt:
+            del ref_t
+        if cand_per_prompt:
+            del cand_t
 
     logits_agg = _aggregate_diff_entries([p["diff"] for p in logits_per_prompt])
     logits_breaches = tolerance_breaches(logits_agg, rel_tol=rel_tol, abs_tol=abs_tol)
@@ -717,17 +803,13 @@ def compare_captures(
         "rounding_flip_details": top1_rounding_details,
     }
 
-    # Compare every captured layer in exact forward execution order
+    # Aggregate every captured layer in exact forward execution order
     layer_reports: List[Dict[str, Any]] = []
     first_failing_layer: Optional[str] = None
     worst_layer_entry: Optional[Dict[str, Any]] = None
 
     for lname in layer_names:
-        per_p = [
-            tensor_diff(ref_tensors[f"{pid}/module/{lname}"], cand_tensors[f"{pid}/module/{lname}"])
-            for pid in pids
-        ]
-        agg = _aggregate_diff_entries(per_p)
+        agg = _aggregate_diff_entries(layer_per_prompt[lname])
         breaches = tolerance_breaches(agg, rel_tol=rel_tol, abs_tol=abs_tol)
         passed = len(breaches) == 0
         if not passed and first_failing_layer is None:
@@ -769,6 +851,8 @@ def compare_captures(
             "evidence": cand_manifest["evidence"],
         },
         "verdict": "PASS" if overall_pass else "FAIL",
+        "num_prompts": len(prompt_verdicts),
+        "prompts_passed": sum(1 for p in prompt_verdicts if p["pass"]),
         "num_layers": len(layer_reports),
         "layers_passed": sum(1 for r in layer_reports if r["pass"]),
         "first_failing_layer": first_failing_layer,
@@ -789,6 +873,7 @@ def compare_captures(
             "breaches": logits_breaches,
             "top1": top1_agg,
         },
+        "prompts": prompt_verdicts,
         "layers": layer_reports,
     }
 
@@ -863,7 +948,8 @@ def format_report(report: Dict[str, Any], *, max_rows: Optional[int] = None) -> 
         lines.append(f"  first failing layer: {report['first_failing_layer']}")
     lines.append(
         f"  VERDICT: {report['verdict']} "
-        f"({report['layers_passed']}/{report['num_layers']} layers passed)"
+        f"({report['layers_passed']}/{report['num_layers']} layers passed, "
+        f"{report.get('prompts_passed', 1)}/{report.get('num_prompts', 1)} prompts passed)"
     )
     lines.append("=" * 88)
     return "\n".join(lines)
@@ -985,6 +1071,9 @@ def run_full_parity(
         for p in (Path(f"{ref_prefix}.safetensors"), Path(f"{cand_prefix}.safetensors")):
             if p.exists():
                 p.unlink()
+        for d in (Path(f"{ref_prefix}_prompts"), Path(f"{cand_prefix}_prompts")):
+            if d.exists():
+                shutil.rmtree(d, ignore_errors=True)
 
     print(format_report(report), flush=True)
     return report

@@ -31,6 +31,7 @@ import torch.nn.functional as F
 from siphon.quant import (
     E4M3_TABLE_NP,
     UE8M0_TABLE_NP,
+    bf16_einsum_f32,
     dequant_mxfp4_torch,
     int8_linear,
     pack_pair_mxfp4,
@@ -333,7 +334,7 @@ def _wide_read_rmsnorm(
 ) -> torch.Tensor:
     # streams: [T, R, H], read_logit: [R]
     w = torch.sigmoid(read_logit.to(torch.float32))  # [R]
-    mixed = torch.einsum("r,trh->th", w, streams)    # [T, H]
+    mixed = (w.view(1, -1, 1) * streams).sum(dim=1)    # [T, H]
     return _rms_norm(mixed, norm_w, eps)
 
 
@@ -425,8 +426,8 @@ class NemoChonkCache:
                 torch.zeros((cfg.gdp_n_v_heads, cfg.gdp_v_head_dim, cfg.gdp_qk_head_dim), dtype=torch.float32, device=dev)
                 for _ in range(cfg.num_gdp_layers)
             ],
-            dsa_k=[torch.zeros((max_ctx, cfg.head_dim), dtype=torch.bfloat16, device=dev) for _ in range(cfg.num_dsa_layers)],
-            dsa_v=[torch.zeros((max_ctx, cfg.head_dim), dtype=torch.bfloat16, device=dev) for _ in range(cfg.num_dsa_layers)],
+            dsa_k=[torch.zeros((max_ctx, cfg.head_dim), dtype=torch.float32, device=dev) for _ in range(cfg.num_dsa_layers)],
+            dsa_v=[torch.zeros((max_ctx, cfg.head_dim), dtype=torch.float32, device=dev) for _ in range(cfg.num_dsa_layers)],
             seq_len=0,
         )
 
@@ -529,10 +530,10 @@ class NemoChonkModel(nn.Module):
                 kt = k_h[t, :, hh, :]       # [H, dk]
                 vt = v_h[t, :, hh, :]       # [H, dv]
                 bt = beta[t, :, hh]         # [H]
-                kv = torch.einsum("hvd,hd->hv", S, kt)
+                kv = (S * kt.unsqueeze(1)).sum(dim=-1)
                 delta = (vt - kv) * bt.unsqueeze(-1)
-                S = S + torch.einsum("hv,hd->hvd", delta, kt)
-            ot = torch.einsum("hvd,hd->hv", S, q_h[t])
+                S = S + delta.unsqueeze(-1) * kt.unsqueeze(1)
+            ot = (S * q_h[t].unsqueeze(1)).sum(dim=-1)
             outs.append(ot)
         cache.gdp_ssm[gi] = S
         o = torch.stack(outs, dim=0)  # [T, H, dv]
@@ -558,17 +559,17 @@ class NemoChonkModel(nn.Module):
 
         positions = pos_start + torch.arange(T, dtype=torch.long, device=self.device)
         k_cache, v_cache = cache.dsa_k[di], cache.dsa_v[di]
-        k_cache[positions] = k.to(torch.bfloat16)
-        v_cache[positions] = v.to(torch.bfloat16)
+        k_cache[positions] = k.to(torch.float32)
+        v_cache[positions] = v.to(torch.float32)
 
         cap = k_cache.shape[0]
         slot_ids = torch.arange(cap, dtype=torch.long, device=self.device)
         causal = slot_ids.unsqueeze(0) <= positions.unsqueeze(1)
 
-        scores = torch.einsum("thd,sd->ths", q.to(torch.bfloat16), k_cache).to(torch.float32) / math.sqrt(hd)
+        scores = bf16_einsum_f32("thd,sd->ths", q, k_cache) / math.sqrt(hd)
         scores = torch.where(causal.unsqueeze(1), scores, torch.full_like(scores, -1e30))
         probs = torch.softmax(scores, dim=-1)
-        attn_out = torch.einsum("ths,sd->thd", probs.to(torch.bfloat16), v_cache).to(torch.float32)
+        attn_out = bf16_einsum_f32("ths,sd->thd", probs, v_cache)
         return m["wo"](attn_out.reshape(T, n_head * hd))
 
     def _eval_mxfp4_moe(
@@ -579,7 +580,7 @@ class NemoChonkModel(nn.Module):
         K = self.cfg.num_experts_per_tok
         I = self.cfg.expert_hidden_dim
         lay = self.expert_layout
-        x_b = latent.to(torch.bfloat16)
+        x_b = latent.to(torch.float32)
         top_w_f = top_w.to(torch.float32)
         c_scale = self.cfg.clamp_scale
 
@@ -601,14 +602,14 @@ class NemoChonkModel(nn.Module):
                 split_half_nibbles=False,
             )  # [K, L, I]
             if T == 1:
-                h1 = torch.einsum("kil,l->ki", w1, x_b[0]).to(torch.float32)
-                act = _clamped_relu2(h1, c_scale).to(torch.bfloat16)
-                y = torch.einsum("kli,ki->kl", w2, act).to(torch.float32)
-                return torch.einsum("k,kl->l", w_kt[:, 0], y).unsqueeze(0)
-            h1 = torch.einsum("kil,tl->kti", w1, x_b).to(torch.float32)
-            act = _clamped_relu2(h1, c_scale).to(torch.bfloat16)
-            y = torch.einsum("kli,kti->ktl", w2, act).to(torch.float32)
-            return torch.einsum("kt,ktl->tl", w_kt, y)
+                h1 = bf16_einsum_f32("kil,l->ki", w1, x_b[0])
+                act = _clamped_relu2(h1, c_scale)
+                y = bf16_einsum_f32("kli,ki->kl", w2, act)
+                return (w_kt[:, 0].unsqueeze(-1) * y).sum(dim=0).unsqueeze(0)
+            h1 = bf16_einsum_f32("kil,tl->kti", w1, x_b)
+            act = _clamped_relu2(h1, c_scale)
+            y = bf16_einsum_f32("kli,kti->ktl", w2, act)
+            return (w_kt.unsqueeze(-1) * y).sum(dim=0)
 
         if T == 1:
             return _run_chunk(slot_mat[0], top_w_f[0].unsqueeze(1))
