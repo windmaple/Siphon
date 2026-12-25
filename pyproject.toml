@@ -24,3 +24,6 @@ siphon = "siphon.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["siphon*"]
+
+[tool.setuptools.package-data]
+siphon = ["csrc/*.cpp", "csrc/*.hpp"]
