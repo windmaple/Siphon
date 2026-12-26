@@ -549,7 +549,13 @@ class SiphonEngine:
         from siphon.kernels import is_fast_mode
 
         supports_vlen = is_fast_mode() and ("valid_len" in inspect.signature(self.model.forward).parameters)
-        swa_cap = int(getattr(getattr(self.model, "cfg", None), "sliding_window", 0) or 0)
+        m_cfg = getattr(self.model, "cfg", None)
+        swa_cap = int(
+            getattr(m_cfg, "sliding_window", 0)
+            or getattr(m_cfg, "sliding_window_size", 0)
+            or getattr(m_cfg, "window", 0)
+            or 0
+        )
 
         t_pf0 = time.perf_counter()
         logits = None

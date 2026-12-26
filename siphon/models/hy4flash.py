@@ -253,7 +253,9 @@ class Hy4Layer(nn.Module):
 @dataclass
 class Hy4Cache:
     max_ctx: int
-    mla_kv: List[torch.Tensor]  # [cap, kv_lora + qk_rope] bf16
+    mla_kv: List[torch.Tensor]  # [cap, kv_lora + qk_rope]
+    slot_ids_swa: torch.Tensor
+    slot_ids_full: torch.Tensor
     engram_ctx: Tuple[int, int] = (-1, -1)
     seq_len: int = 0
 
@@ -264,7 +266,14 @@ class Hy4Cache:
         for il in range(cfg.n_layers):
             cap = cfg.window if cfg.is_swa[il] else max_ctx
             kv_list.append(torch.zeros((cap, cfg.kv_lora + cfg.qk_rope), dtype=torch.float32, device=dev))
-        return cls(max_ctx=max_ctx, mla_kv=kv_list, engram_ctx=(-1, -1), seq_len=0)
+        return cls(
+            max_ctx=max_ctx,
+            mla_kv=kv_list,
+            slot_ids_swa=torch.arange(cfg.window, dtype=torch.long, device=dev),
+            slot_ids_full=torch.arange(max_ctx, dtype=torch.long, device=dev),
+            engram_ctx=(-1, -1),
+            seq_len=0,
+        )
 
 
 class Hy4FlashModel(nn.Module):
@@ -315,11 +324,14 @@ class Hy4FlashModel(nn.Module):
         return cur, post
 
     def _apply_engram(
-        self, layer: Hy4Layer, x: torch.Tensor, token_ids: Sequence[int], ctx: Tuple[int, int]
+        self, layer: Hy4Layer, x: torch.Tensor, token_ids: Sequence[int], ctx: Tuple[int, int], vlen: int
     ) -> torch.Tensor:
         T = x.shape[0]
         H = self.cfg.hidden_size
-        rows_np, valid_np = self.engram_table.gather_module(layer.engram_mod, token_ids, ctx)
+        rows_np, valid_np = self.engram_table.gather_module(layer.engram_mod, token_ids[:vlen], ctx)
+        if vlen < T:
+            rows_np = np.concatenate([rows_np, np.zeros((T - vlen, 16, 96), dtype=np.float32)], axis=0)
+            valid_np = np.concatenate([valid_np, np.zeros((T - vlen, 16), dtype=np.float32)], axis=0)
         rows = torch.from_numpy(rows_np).to(self.device)    # [T, 16, 96]
         valid = torch.from_numpy(valid_np).to(self.device)  # [T, 16]
 
@@ -363,7 +375,7 @@ class Hy4FlashModel(nn.Module):
 
         kv_cache = cache.mla_kv[il]
         cap = kv_cache.shape[0]
-        slot_ids = torch.arange(cap, dtype=torch.long, device=self.device)
+        slot_ids = cache.slot_ids_swa if layer.is_swa else cache.slot_ids_full
         if layer.is_swa:
             kv_cache[positions % cap] = kv_row
             dist = (positions.unsqueeze(1) - slot_ids.unsqueeze(0)) % cap
@@ -399,13 +411,29 @@ class Hy4FlashModel(nn.Module):
 
     @torch.inference_mode()
     def forward(
-        self, token_ids: np.ndarray | Sequence[int], cache: Hy4Cache, return_last_only: bool = True
+        self,
+        token_ids: np.ndarray | Sequence[int],
+        cache: Hy4Cache,
+        return_last_only: bool = True,
+        valid_len: Optional[int] = None,
     ) -> torch.Tensor:
         ids_list = [int(t) for t in token_ids]
         ids = torch.tensor(ids_list, dtype=torch.long, device=self.device)
         T = len(ids_list)
+        vlen = T if valid_len is None else int(valid_len)
         pos_start = cache.seq_len
         cfg = self.cfg
+
+        from siphon.kernels import (
+            hy4_attn_post_fast,
+            hy4_attn_pre_fast,
+            hy4_moe_post_fast,
+            hy4_router_shared_fast,
+            is_fast_mode,
+        )
+
+        use_fast = is_fast_mode() and self.device.type == "tpu"
+        positions = pos_start + torch.arange(T, dtype=torch.long, device=self.device)
 
         emb = self.embed_q[ids].to(torch.float32) * self.embed_scale[ids].unsqueeze(-1)
         x = emb.unsqueeze(1).expand(T, cfg.hc, cfg.hidden_size).clone()
@@ -413,41 +441,60 @@ class Hy4FlashModel(nn.Module):
 
         for il, layer in enumerate(self.layers):
             if layer.engram_mod >= 0:
-                x = self._apply_engram(layer, x, ids_list, cache.engram_ctx)
+                x = self._apply_engram(layer, x, ids_list, cache.engram_ctx, vlen)
 
-            cur_a, post_a = self._hc_pre(
-                x, layer.get_buffer("hc_a_fn"), layer.get_buffer("hc_a_sc"), layer.get_buffer("hc_a_base")
-            )
-            cur_an = _rms_norm(cur_a, layer.get_buffer("in_ln"), cfg.rms_eps)
-            sub_a = self._run_attn(layer, il, cur_an, cache, pos_start)
-            x = x + sub_a.unsqueeze(1) * post_a.unsqueeze(-1)
-
-            cur_m, post_m = self._hc_pre(
-                x, layer.get_buffer("hc_m_fn"), layer.get_buffer("hc_m_sc"), layer.get_buffer("hc_m_base")
-            )
-            cur_mn = _rms_norm(cur_m, layer.get_buffer("post_ln"), cfg.rms_eps)
+            if use_fast:
+                post_a, q_abs, q_rope, kv_row, gate = hy4_attn_pre_fast(x, layer, positions, cfg)
+                kv_cache = cache.mla_kv[il]
+                cap = kv_cache.shape[0]
+                if layer.is_swa:
+                    kv_cache[positions % cap] = kv_row.to(torch.float32)
+                    slot_ids = cache.slot_ids_swa
+                else:
+                    kv_cache[positions] = kv_row.to(torch.float32)
+                    slot_ids = cache.slot_ids_full
+                x = hy4_attn_post_fast(x, post_a, q_abs, q_rope, gate, kv_cache, positions, slot_ids, layer, cfg)
+            else:
+                cur_a, post_a = self._hc_pre(
+                    x, layer.get_buffer("hc_a_fn"), layer.get_buffer("hc_a_sc"), layer.get_buffer("hc_a_base")
+                )
+                cur_an = _rms_norm(cur_a, layer.get_buffer("in_ln"), cfg.rms_eps)
+                sub_a = self._run_attn(layer, il, cur_an, cache, pos_start)
+                x = x + sub_a.unsqueeze(1) * post_a.unsqueeze(-1)
 
             if not layer.is_moe:
+                cur_m, post_m = self._hc_pre(
+                    x, layer.get_buffer("hc_m_fn"), layer.get_buffer("hc_m_sc"), layer.get_buffer("hc_m_base")
+                )
+                cur_mn = _rms_norm(cur_m, layer.get_buffer("post_ln"), cfg.rms_eps)
                 g = layer.mods["dense_gate"](cur_mn)
                 u = layer.mods["dense_up"](cur_mn)
                 d = layer.mods["dense_down"](F.silu(g) * u)
                 sub_m = _rms_norm(d, layer.get_buffer("post_fc2_norm"), cfg.rms_eps)
+                x = x + sub_m.unsqueeze(1) * post_m.unsqueeze(-1)
             else:
-                r_logits = bf16_matmul_f32(cur_mn, layer.get_buffer("gate_w").t())
-                pr = torch.sigmoid(r_logits)
-                sel = pr + layer.get_buffer("gate_bias").unsqueeze(0)
-                _, top_idx = torch.topk(sel, cfg.top_k, dim=-1)
-                top_p = torch.gather(pr, -1, top_idx)
-                top_w = top_p * (cfg.routed_scale / (torch.sum(top_p, dim=-1, keepdim=True) + 1e-20))
+                if use_fast:
+                    post_m, top_idx, top_w, z, sh_out = hy4_router_shared_fast(x, layer, cfg)
+                else:
+                    cur_m, post_m = self._hc_pre(
+                        x, layer.get_buffer("hc_m_fn"), layer.get_buffer("hc_m_sc"), layer.get_buffer("hc_m_base")
+                    )
+                    cur_mn = _rms_norm(cur_m, layer.get_buffer("post_ln"), cfg.rms_eps)
+                    r_logits = bf16_matmul_f32(cur_mn, layer.get_buffer("gate_w").t())
+                    pr = torch.sigmoid(r_logits)
+                    sel = pr + layer.get_buffer("gate_bias").unsqueeze(0)
+                    _, top_idx = torch.topk(sel, cfg.top_k, dim=-1)
+                    top_p = torch.gather(pr, -1, top_idx)
+                    top_w = top_p * (cfg.routed_scale / (torch.sum(top_p, dim=-1, keepdim=True) + 1e-20))
+                    z = layer.mods["routed_down"](cur_mn)  # [T, 1536]
 
-                z = layer.mods["routed_down"](cur_mn)  # [T, 1536]
                 moe_idx = il - 1
                 layer_base = moe_idx * cfg.n_experts
-                top_idx_np = top_idx.cpu().numpy()
+                top_idx_np = top_idx[:vlen].cpu().numpy()
                 z_parts = []
-                step_t = max(1, min(T, max(1, self.expert_pool.hbm_slots // cfg.top_k)))
-                for t0 in range(0, T, step_t):
-                    t1 = min(T, t0 + step_t)
+                step_t = max(1, min(vlen, max(1, self.expert_pool.hbm_slots // cfg.top_k)))
+                for t0 in range(0, vlen, step_t):
+                    t1 = min(vlen, t0 + step_t)
                     flat_gids = [layer_base + int(e) for e in top_idx_np[t0:t1].reshape(-1)]
                     flat_slots = self.expert_pool.ensure_resident_batch(flat_gids)
                     slot_mat = [flat_slots[r * cfg.top_k : (r + 1) * cfg.top_k] for r in range(t1 - t0)]
@@ -463,20 +510,26 @@ class Hy4FlashModel(nn.Module):
                         )
                     )
                 z_out = z_parts[0] if len(z_parts) == 1 else torch.cat(z_parts, dim=0)
-                routed = layer.mods["routed_up"](z_out)
-                sh_g = layer.mods["sh_gate"](cur_mn)
-                sh_u = layer.mods["sh_up"](cur_mn)
-                sh_out = layer.mods["sh_down"](F.silu(sh_g) * sh_u)
-                sub_m = _rms_norm(routed + sh_out, layer.get_buffer("combine_norm"), cfg.rms_eps)
+                if vlen < T:
+                    pad_z = torch.zeros((T - vlen, cfg.latent_dim), dtype=z_out.dtype, device=self.device)
+                    z_out = torch.cat([z_out, pad_z], dim=0)
 
-            x = x + sub_m.unsqueeze(1) * post_m.unsqueeze(-1)
+                if use_fast:
+                    x = hy4_moe_post_fast(x, post_m, z_out, sh_out, layer, cfg)
+                else:
+                    routed = layer.mods["routed_up"](z_out)
+                    sh_g = layer.mods["sh_gate"](cur_mn)
+                    sh_u = layer.mods["sh_up"](cur_mn)
+                    sh_out = layer.mods["sh_down"](F.silu(sh_g) * sh_u)
+                    sub_m = _rms_norm(routed + sh_out, layer.get_buffer("combine_norm"), cfg.rms_eps)
+                    x = x + sub_m.unsqueeze(1) * post_m.unsqueeze(-1)
             record_layer(f"layer.{il:02d}", x)
 
-        hist = [cache.engram_ctx[0], cache.engram_ctx[1]] + ids_list
+        hist = [cache.engram_ctx[0], cache.engram_ctx[1]] + ids_list[:vlen]
         cache.engram_ctx = (hist[-2], hist[-1])
-        cache.seq_len += T
+        cache.seq_len += vlen
 
-        x_sel = x[-1:] if return_last_only else x
+        x_sel = x[vlen - 1 : vlen] if return_last_only else x[:vlen]
         T_sel = x_sel.shape[0]
         fl = _rms_norm(x_sel.reshape(T_sel, cfg.hc * cfg.hidden_size), None, cfg.rms_eps)
         mix = bf16_matmul_f32(fl, self.hc_head_fn.t())

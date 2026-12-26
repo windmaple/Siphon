@@ -409,6 +409,7 @@ class NemoChonkCache:
     gdp_ssm: List[torch.Tensor]
     dsa_k: List[torch.Tensor]
     dsa_v: List[torch.Tensor]
+    slot_ids: torch.Tensor
     seq_len: int = 0
 
     @classmethod
@@ -428,6 +429,7 @@ class NemoChonkCache:
             ],
             dsa_k=[torch.zeros((max_ctx, cfg.head_dim), dtype=torch.float32, device=dev) for _ in range(cfg.num_dsa_layers)],
             dsa_v=[torch.zeros((max_ctx, cfg.head_dim), dtype=torch.float32, device=dev) for _ in range(cfg.num_dsa_layers)],
+            slot_ids=torch.arange(max_ctx, dtype=torch.long, device=dev),
             seq_len=0,
         )
 
@@ -575,7 +577,7 @@ class NemoChonkModel(nn.Module):
     def _eval_mxfp4_moe(
         self, latent: torch.Tensor, slot_mat: List[List[int]], top_w: torch.Tensor
     ) -> torch.Tensor:
-        """Fixed-chunk K-batched MXFP4 Latent MoE evaluation (static XLA shapes)."""
+        """Compiled pure-int32 OCP MXFP4 Latent MoE evaluation (Tokamax ragged_dot + decode)."""
         T, L = latent.shape
         K = self.cfg.num_experts_per_tok
         I = self.cfg.expert_hidden_dim
@@ -583,6 +585,19 @@ class NemoChonkModel(nn.Module):
         x_b = latent.to(torch.float32)
         top_w_f = top_w.to(torch.float32)
         c_scale = self.cfg.clamp_scale
+
+        from siphon.kernels import eval_mxfp4_experts_decode_fast, eval_mxfp4_moe_ragged, is_fast_mode
+
+        if is_fast_mode() and self.device.type == "tpu":
+            if T == 1:
+                return eval_mxfp4_experts_decode_fast(
+                    self.expert_pool.hbm_pool, slot_mat[0], x_b[0], top_w_f[0], lay, c_scale
+                ).unsqueeze(0)
+            ragged_out = eval_mxfp4_moe_ragged(
+                self.expert_pool.hbm_pool, x_b, slot_mat, top_w_f, lay, c_scale
+            )
+            if ragged_out is not None:
+                return ragged_out
 
         def _run_chunk(sids: List[int], w_kt: torch.Tensor) -> torch.Tensor:
             idx_t = torch.tensor(sids, dtype=torch.long, device=self.device)
@@ -637,12 +652,30 @@ class NemoChonkModel(nn.Module):
 
     @torch.inference_mode()
     def forward(
-        self, token_ids: np.ndarray | Sequence[int], cache: NemoChonkCache, return_last_only: bool = True
+        self,
+        token_ids: np.ndarray | Sequence[int],
+        cache: NemoChonkCache,
+        return_last_only: bool = True,
+        valid_len: Optional[int] = None,
     ) -> torch.Tensor:
         ids = torch.tensor([int(t) for t in token_ids], dtype=torch.long, device=self.device)
         T = int(ids.shape[0])
+        vlen = T if valid_len is None else int(valid_len)
         pos_start = cache.seq_len
         cfg = self.cfg
+
+        from siphon.kernels import (
+            is_fast_mode,
+            nemochonk_dense_ffn_fast,
+            nemochonk_dsa_post_fast,
+            nemochonk_dsa_pre_fast,
+            nemochonk_gdp_block_fast,
+            nemochonk_moe_combine_fast,
+            nemochonk_shortcut_router_fast,
+        )
+
+        use_fast = is_fast_mode() and self.device.type == "tpu"
+        positions = pos_start + torch.arange(T, dtype=torch.long, device=self.device)
 
         emb = self.embed_q[ids].to(torch.float32) * self.embed_scale[ids].unsqueeze(-1)
         streams = emb.unsqueeze(1).expand(T, cfg.num_residuals, cfg.dim).clone()
@@ -652,48 +685,69 @@ class NemoChonkModel(nn.Module):
             spec = blk.spec
             # Shortcut MoE reads BEFORE mixer writes!
             if spec.ffn == "moe":
-                x_sc = _wide_read_rmsnorm(
-                    streams,
-                    blk.get_buffer("shortcut_read_logit"),
-                    blk.get_buffer("shortcut_pre_norm"),
-                    cfg.norm_eps,
-                )
-                r_logits = blk.ffn_mods["gate"](x_sc)
-                probs = torch.sigmoid(r_logits)
-                if cfg.router_bias_in_score_space:
-                    scores = probs + blk.get_buffer("router_biases").unsqueeze(0)
+                if use_fast:
+                    top_idx, top_w, latent = nemochonk_shortcut_router_fast(streams, blk, cfg)
                 else:
-                    scores = r_logits + blk.get_buffer("router_biases").unsqueeze(0)
-                _, top_idx = torch.topk(scores, cfg.num_experts_per_tok, dim=-1)
-                top_p = torch.gather(probs, -1, top_idx)
-                top_w = top_p * (cfg.routed_scale / (torch.sum(top_p, dim=-1, keepdim=True) + 1e-20))
-                latent = blk.ffn_mods["down_proj"](x_sc)
+                    x_sc = _wide_read_rmsnorm(
+                        streams,
+                        blk.get_buffer("shortcut_read_logit"),
+                        blk.get_buffer("shortcut_pre_norm"),
+                        cfg.norm_eps,
+                    )
+                    r_logits = blk.ffn_mods["gate"](x_sc)
+                    probs = torch.sigmoid(r_logits)
+                    if cfg.router_bias_in_score_space:
+                        scores = probs + blk.get_buffer("router_biases").unsqueeze(0)
+                    else:
+                        scores = r_logits + blk.get_buffer("router_biases").unsqueeze(0)
+                    _, top_idx = torch.topk(scores, cfg.num_experts_per_tok, dim=-1)
+                    top_p = torch.gather(probs, -1, top_idx)
+                    top_w = top_p * (cfg.routed_scale / (torch.sum(top_p, dim=-1, keepdim=True) + 1e-20))
+                    latent = blk.ffn_mods["down_proj"](x_sc)
 
             # Mixer (GDP or DSA)
-            x_attn = _wide_read_rmsnorm(streams, blk.attn_conn.read_logit, blk.attn_norm, cfg.norm_eps)
-            if spec.mixer == "gdp":
-                m_out = self._run_gdp(blk, x_attn, cache)
+            if use_fast:
+                if spec.mixer == "gdp":
+                    gi = spec.gdp_idx
+                    streams, cache.gdp_q_conv[gi], cache.gdp_k_conv[gi], cache.gdp_v_conv[gi], cache.gdp_ssm[gi] = (
+                        nemochonk_gdp_block_fast(
+                            streams, blk,
+                            cache.gdp_q_conv[gi], cache.gdp_k_conv[gi], cache.gdp_v_conv[gi],
+                            cache.gdp_ssm[gi], cfg, valid_len=vlen,
+                        )
+                    )
+                else:
+                    di = spec.dsa_idx
+                    q, k, v = nemochonk_dsa_pre_fast(streams, blk, cfg)
+                    cache.dsa_k[di][positions] = k.to(torch.float32)
+                    cache.dsa_v[di][positions] = v.to(torch.float32)
+                    streams = nemochonk_dsa_post_fast(
+                        streams, q, cache.dsa_k[di], cache.dsa_v[di], positions, cache.slot_ids, blk, cfg
+                    )
             else:
-                m_out = self._run_dsa(blk, x_attn, cache, pos_start)
-            streams = _wide_write(streams, m_out, blk.attn_conn.write_logit, blk.attn_conn.ret_logit, cfg.wide_max_forget)
+                x_attn = _wide_read_rmsnorm(streams, blk.attn_conn.read_logit, blk.attn_norm, cfg.norm_eps)
+                if spec.mixer == "gdp":
+                    m_out = self._run_gdp(blk, x_attn, cache)
+                else:
+                    m_out = self._run_dsa(blk, x_attn, cache, pos_start)
+                streams = _wide_write(streams, m_out, blk.attn_conn.write_logit, blk.attn_conn.ret_logit, cfg.wide_max_forget)
 
             # FFN
             if spec.ffn == "dense":
-                x_ffn = _wide_read_rmsnorm(streams, blk.ffn_conn.read_logit, blk.ffn_norm, cfg.norm_eps)
-                h_d = _clamped_relu2(blk.ffn_mods["w1"](x_ffn), cfg.clamp_scale)
-                f_out = blk.ffn_mods["w2"](h_d)
-                streams = _wide_write(streams, f_out, blk.ffn_conn.write_logit, blk.ffn_conn.ret_logit, cfg.wide_max_forget)
+                if use_fast:
+                    streams = nemochonk_dense_ffn_fast(streams, blk, cfg)
+                else:
+                    x_ffn = _wide_read_rmsnorm(streams, blk.ffn_conn.read_logit, blk.ffn_norm, cfg.norm_eps)
+                    h_d = _clamped_relu2(blk.ffn_mods["w1"](x_ffn), cfg.clamp_scale)
+                    f_out = blk.ffn_mods["w2"](h_d)
+                    streams = _wide_write(streams, f_out, blk.ffn_conn.write_logit, blk.ffn_conn.ret_logit, cfg.wide_max_forget)
             elif spec.ffn == "moe":
-                x_ffn = _wide_read_rmsnorm(streams, blk.ffn_conn.read_logit, blk.ffn_norm, cfg.norm_eps)
-                sh_h = _clamped_relu2(blk.ffn_mods["shared_w1"](x_ffn), cfg.clamp_scale)
-                sh_out = blk.ffn_mods["shared_w2"](sh_h)
-
-                top_idx_np = top_idx.cpu().numpy()
+                top_idx_np = top_idx[:vlen].cpu().numpy()
                 layer_base = spec.moe_idx * cfg.num_experts
                 routed_parts = []
-                step_t = max(1, min(T, max(1, self.expert_pool.hbm_slots // cfg.num_experts_per_tok)))
-                for t0 in range(0, T, step_t):
-                    t1 = min(T, t0 + step_t)
+                step_t = max(1, min(vlen, max(1, self.expert_pool.hbm_slots // cfg.num_experts_per_tok)))
+                for t0 in range(0, vlen, step_t):
+                    t1 = min(vlen, t0 + step_t)
                     flat_gids = [layer_base + int(e) for e in top_idx_np[t0:t1].reshape(-1)]
                     flat_slots = self.expert_pool.ensure_resident_batch(flat_gids)
                     slot_mat = [
@@ -702,14 +756,24 @@ class NemoChonkModel(nn.Module):
                     ]
                     routed_parts.append(self._eval_mxfp4_moe(latent[t0:t1], slot_mat, top_w[t0:t1]))
                 routed_lat = routed_parts[0] if len(routed_parts) == 1 else torch.cat(routed_parts, dim=0)
-                routed_out = blk.ffn_mods["up_proj"](_rms_norm(routed_lat, blk.get_buffer("latent_norm"), cfg.norm_eps))
-                streams = _wide_write(
-                    streams, routed_out + sh_out, blk.ffn_conn.write_logit, blk.ffn_conn.ret_logit, cfg.wide_max_forget
-                )
+                if vlen < T:
+                    pad_z = torch.zeros((T - vlen, cfg.expert_latent_dim), dtype=routed_lat.dtype, device=self.device)
+                    routed_lat = torch.cat([routed_lat, pad_z], dim=0)
+
+                if use_fast:
+                    streams = nemochonk_moe_combine_fast(streams, routed_lat, blk, cfg)
+                else:
+                    x_ffn = _wide_read_rmsnorm(streams, blk.ffn_conn.read_logit, blk.ffn_norm, cfg.norm_eps)
+                    sh_h = _clamped_relu2(blk.ffn_mods["shared_w1"](x_ffn), cfg.clamp_scale)
+                    sh_out = blk.ffn_mods["shared_w2"](sh_h)
+                    routed_out = blk.ffn_mods["up_proj"](_rms_norm(routed_lat, blk.get_buffer("latent_norm"), cfg.norm_eps))
+                    streams = _wide_write(
+                        streams, routed_out + sh_out, blk.ffn_conn.write_logit, blk.ffn_conn.ret_logit, cfg.wide_max_forget
+                    )
             record_layer(f"block.{spec.block_idx:02d}", streams)
 
-        cache.seq_len += T
-        s_sel = streams[-1:] if return_last_only else streams
+        cache.seq_len += vlen
+        s_sel = streams[vlen - 1 : vlen] if return_last_only else streams[:vlen]
         h_final = _wide_read_rmsnorm(s_sel, self.readout_logit, self.final_norm, cfg.norm_eps)
         return self.lm_head(h_final)
 
@@ -852,6 +916,7 @@ class NemoChonkModel(nn.Module):
             enable_shm=enable_shm,
             model_uid="nemochonk_nano_mxfp4",
             on_demand_loader=_load_nemochonk_expert,
+            ssd_loader_workers=8,
             device=dev,
         )
 

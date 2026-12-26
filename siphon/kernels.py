@@ -1452,3 +1452,2087 @@ def kda_recurrence_fast(
         outs.append(oc)
         pos += step
     return (outs[0] if len(outs) == 1 else torch.cat(outs, dim=0)), cur
+
+
+# ---------------------------------------------------------------------------
+# 12. Pure-int32 Zero-Split NVFP4 / MXFP8 / MXFP4 MoE Kernels
+#     (Inkling-2-Mini NVFP4 + MXFP8, Mistral-5-NemoChonk-Nano MXFP4)
+# ---------------------------------------------------------------------------
+
+def _e2m1_i32_to_bf16(n: torch.Tensor) -> torch.Tensor:
+    """Branchless pure-int32 FP4 E2M1 nibble (0..15) -> bfloat16 (zero bitwidth casts)."""
+    sign_bits = (n & 8) << 28
+    mag = n & 7
+    norm_bits = (((mag >> 1) + 126) << 23) | ((mag & 1) << 22)
+    mag_bits = torch.where(mag < 2, mag * 0x3F000000, norm_bits)
+    return (sign_bits | mag_bits).view(torch.float32).to(torch.bfloat16)
+
+
+def _e4m3_i32_to_bf16(b: torch.Tensor) -> torch.Tensor:
+    """Branchless pure-int32 FP8 E4M3FN byte (0..255) -> bfloat16 (zero bitwidth casts)."""
+    sign_bit = (b & 0x80) << 24
+    exp = (b >> 3) & 0x0F
+    mant = b & 0x07
+    norm = (sign_bit | ((exp + 120) << 23) | (mant << 20)).view(torch.float32)
+    sub = mant.to(torch.float32) * (1.0 / 512.0)
+    sub = torch.where((b & 0x80) != 0, -sub, sub)
+    val = torch.where(exp == 0, sub, norm)
+    val = torch.where((b & 0x7F) == 0x7F, torch.zeros_like(val), val)
+    return val.to(torch.bfloat16)
+
+
+def _ue8m0_i32_to_bf16(e: torch.Tensor) -> torch.Tensor:
+    """Branchless pure-int32 UE8M0 byte (0..255) -> bfloat16 power-of-two scale."""
+    valid = (e > 0) & (e < 255)
+    return torch.where(valid, e << 23, torch.zeros_like(e)).view(torch.float32).to(torch.bfloat16)
+
+
+def _perm_byte4(x: torch.Tensor) -> torch.Tensor:
+    """Permute last dim of `x` to 4-way byte-plane order matching `_unpack_mxfp8_perm_i32`."""
+    return torch.cat([x[..., j::4] for j in range(4)], dim=-1)
+
+
+def _unpack_nvfp4_perm_i32(
+    packed_i32: torch.Tensor,
+    scales_i32: torch.Tensor,
+    outer_f32: torch.Tensor,
+    rows: int,
+    cols: int,
+) -> torch.Tensor:
+    """Unpack NVFP4 (E2M1 + group-16 E4M3FN + outer) -> `[K, rows, cols]` bf16 in `_perm_nibble8` order."""
+    k = packed_i32.shape[0]
+    p = packed_i32.reshape(k, rows, cols // 8)
+    s_bytes = [_e4m3_i32_to_bf16((scales_i32 >> (8 * j)) & 0xFF) for j in range(4)]
+    sc = torch.stack(s_bytes, dim=-1).reshape(k, rows, cols // 16)
+    s_rep = (sc * outer_f32.to(torch.bfloat16).reshape(k, 1, 1)).repeat_interleave(2, dim=-1)
+    return torch.cat([_e2m1_i32_to_bf16((p >> (4 * b)) & 0xF) * s_rep for b in range(8)], dim=-1)
+
+
+def _unpack_mxfp8_perm_i32(
+    weights_i32: torch.Tensor,
+    scales_i32: torch.Tensor,
+    rows: int,
+    cols: int,
+) -> torch.Tensor:
+    """Unpack MXFP8 (E4M3FN + group-32 UE8M0) -> `[K, rows, cols]` bf16 in `_perm_byte4` order."""
+    k = weights_i32.shape[0]
+    w = weights_i32.reshape(k, rows, cols // 4)
+    s_bytes = [_ue8m0_i32_to_bf16((scales_i32 >> (8 * j)) & 0xFF) for j in range(4)]
+    sc = torch.stack(s_bytes, dim=-1).reshape(k, rows, cols // 32)
+    s_rep = sc.repeat_interleave(8, dim=-1)
+    return torch.cat([_e4m3_i32_to_bf16((w >> (8 * j)) & 0xFF) * s_rep for j in range(4)], dim=-1)
+
+
+def _unpack_mxfp4_perm_i32(
+    packed_i32: torch.Tensor,
+    scales_i32: torch.Tensor,
+    rows: int,
+    cols: int,
+) -> torch.Tensor:
+    """Unpack OCP MXFP4 (E2M1 + group-32 UE8M0) -> `[K, rows, cols]` bf16 in `_perm_nibble8` order."""
+    k = packed_i32.shape[0]
+    p = packed_i32.reshape(k, rows, cols // 8)
+    s_bytes = [_ue8m0_i32_to_bf16((scales_i32 >> (8 * j)) & 0xFF) for j in range(4)]
+    sc = torch.stack(s_bytes, dim=-1).reshape(k, rows, cols // 32)
+    s_rep = sc.repeat_interleave(4, dim=-1)
+    return torch.cat([_e2m1_i32_to_bf16((p >> (4 * b)) & 0xF) * s_rep for b in range(8)], dim=-1)
+
+
+def _situ_f32(g: torch.Tensor, u: torch.Tensor, beta: float, lb: float) -> torch.Tensor:
+    return (beta * torch.tanh(g / beta) * torch.sigmoid(g)) * (lb * torch.tanh(u / lb))
+
+
+def _clamped_relu2_f32(x: torch.Tensor, clamp_scale: float) -> torch.Tensor:
+    c = clamp_scale * torch.tanh(F.relu(x) / clamp_scale)
+    return c * c
+
+
+def _make_nvfp4_decode_fn(layout: dict, situ_beta: float, situ_lb: float) -> Callable:
+    D = int(layout["hidden_size"])
+    I = int(layout["inter_size"])
+    w13_p_off, w13_p_bytes = int(layout["w13_p_off"]), int(layout["w13_p_bytes"])
+    w13_s_off, w13_s_bytes = int(layout["w13_s_off"]), int(layout["w13_s_bytes"])
+    w2_p_off, w2_p_bytes = int(layout["w2_p_off"]), int(layout["w2_p_bytes"])
+    w2_s_off, w2_s_bytes = int(layout["w2_s_off"]), int(layout["w2_s_bytes"])
+
+    def _fn(
+        hbm_pool: torch.Tensor,
+        slot_ids: torch.Tensor,
+        x_b: torch.Tensor,
+        top_w_f: torch.Tensor,
+    ) -> torch.Tensor:
+        blobs = hbm_pool.index_select(0, slot_ids)
+        hdr = blobs[:, 0, 0:2].view(torch.float32)  # [K, 2]
+        w13 = _unpack_nvfp4_perm_i32(
+            _extract_blob_i32_static(blobs, w13_p_off, w13_p_bytes),
+            _extract_blob_i32_static(blobs, w13_s_off, w13_s_bytes),
+            hdr[:, 0],
+            2 * I,
+            D,
+        )
+        x_perm = _perm_nibble8(x_b.to(torch.bfloat16))
+        gu = torch.einsum("kid,d->ki", w13, x_perm).to(torch.float32)
+        act = _situ_f32(gu[:, 0::2], gu[:, 1::2], situ_beta, situ_lb)
+        w2 = _unpack_nvfp4_perm_i32(
+            _extract_blob_i32_static(blobs, w2_p_off, w2_p_bytes),
+            _extract_blob_i32_static(blobs, w2_s_off, w2_s_bytes),
+            hdr[:, 1],
+            D,
+            I,
+        )
+        a_perm = _perm_nibble8(act.to(torch.bfloat16))
+        dn = torch.einsum("kdi,ki->kd", w2, a_perm).to(torch.float32)
+        return (top_w_f.to(torch.float32).unsqueeze(-1) * dn).sum(dim=0)
+
+    return _fn
+
+
+def eval_nvfp4_experts_decode_fast(
+    hbm_pool: torch.Tensor,
+    slot_ids: Sequence[int] | torch.Tensor,
+    x_b: torch.Tensor,
+    top_w_f: torch.Tensor,
+    layout: dict,
+    situ_beta: float = 4.0,
+    situ_lb: float = 25.0,
+) -> torch.Tensor:
+    """Compiled pure-int32 batched-K NVFP4 MoE decode (Inkling-2-Mini L0..19)."""
+    if not isinstance(slot_ids, torch.Tensor):
+        slot_ids = torch.tensor(list(slot_ids), dtype=torch.long, device=hbm_pool.device)
+    D, I = int(layout["hidden_size"]), int(layout["inter_size"])
+    key = f"nvfp4_dec_{D}_{I}_{situ_beta:.3g}_{situ_lb:.3g}"
+    fn = _get_compiled(key, _make_nvfp4_decode_fn(layout, situ_beta, situ_lb), hbm_pool.device)
+    return fn(hbm_pool, slot_ids, x_b, top_w_f)
+
+
+def _make_nvfp4_ragged_block_fn(layout: dict, situ_beta: float, situ_lb: float, rdot: Callable) -> Callable:
+    D = int(layout["hidden_size"])
+    I = int(layout["inter_size"])
+    w13_p_off, w13_p_bytes = int(layout["w13_p_off"]), int(layout["w13_p_bytes"])
+    w13_s_off, w13_s_bytes = int(layout["w13_s_off"]), int(layout["w13_s_bytes"])
+    w2_p_off, w2_p_bytes = int(layout["w2_p_off"]), int(layout["w2_p_bytes"])
+    w2_s_off, w2_s_bytes = int(layout["w2_s_off"]), int(layout["w2_s_bytes"])
+
+    def _fn(
+        hbm_pool: torch.Tensor,
+        slot_ids: torch.Tensor,
+        x_sorted: torch.Tensor,
+        group_sizes: torch.Tensor,
+    ) -> torch.Tensor:
+        blobs = hbm_pool.index_select(0, slot_ids)
+        hdr = blobs[:, 0, 0:2].view(torch.float32)
+        x_perm = _perm_nibble8(x_sorted)
+        w13 = _unpack_nvfp4_perm_i32(
+            _extract_blob_i32_static(blobs, w13_p_off, w13_p_bytes),
+            _extract_blob_i32_static(blobs, w13_s_off, w13_s_bytes),
+            hdr[:, 0],
+            2 * I,
+            D,
+        ).transpose(1, 2).contiguous()
+        gu = rdot(x_perm, w13, group_sizes).to(torch.float32)
+        act = _situ_f32(gu[:, 0::2], gu[:, 1::2], situ_beta, situ_lb)
+        act_perm = _perm_nibble8(act.to(torch.bfloat16))
+        w2 = _unpack_nvfp4_perm_i32(
+            _extract_blob_i32_static(blobs, w2_p_off, w2_p_bytes),
+            _extract_blob_i32_static(blobs, w2_s_off, w2_s_bytes),
+            hdr[:, 1],
+            D,
+            I,
+        ).transpose(1, 2).contiguous()
+        return rdot(act_perm, w2, group_sizes).to(torch.float32)
+
+    return _fn
+
+
+def eval_nvfp4_moe_ragged(
+    hbm_pool: torch.Tensor,
+    x_moe: torch.Tensor,
+    slot_mat: List[List[int]],
+    top_w: torch.Tensor,
+    layout: dict,
+    situ_beta: float = 4.0,
+    situ_lb: float = 25.0,
+) -> Optional[torch.Tensor]:
+    """Grouped Tokamax `ragged_dot` NVFP4 MoE prefill on TPU v5e."""
+    dev = x_moe.device
+    if dev.type != "tpu":
+        return None
+    rdot = get_ragged_dot_fn()
+    if rdot is None:
+        return None
+    T, D = x_moe.shape
+    I = int(layout["inter_size"])
+    x_bf16 = x_moe.to(torch.bfloat16)
+
+    by_slot: Dict[int, List[Tuple[int, int]]] = {}
+    for t in range(T):
+        for k, sid in enumerate(slot_mat[t]):
+            by_slot.setdefault(int(sid), []).append((t, k))
+    unique_items = list(by_slot.items())
+    if not unique_items:
+        return torch.zeros((T, D), dtype=torch.float32, device=dev)
+    top_w_np = top_w.to(torch.float32).cpu().numpy()
+
+    w13_bytes = 2 * I * D * 2
+    max_g = max(1, (96 * 1024 * 1024) // max(1, w13_bytes))
+    g_blk = 1
+    for cand in (16, 8, 4, 2, 1):
+        if cand <= max_g:
+            g_blk = cand
+            break
+
+    key = f"nvfp4_rdot_{D}_{I}_{situ_beta:.3g}_{situ_lb:.3g}_{g_blk}"
+    block_fn = _get_compiled(key, _make_nvfp4_ragged_block_fn(layout, situ_beta, situ_lb, rdot), dev)
+    out = torch.zeros((T, D), dtype=torch.float32, device=dev)
+    for c0 in range(0, len(unique_items), g_blk):
+        chunk = unique_items[c0 : c0 + g_blk]
+        sids = [sid for sid, _ in chunk]
+        tok_list: List[int] = []
+        w_list: List[float] = []
+        gs_list: List[int] = []
+        for _, pairs in chunk:
+            gs_list.append(len(pairs))
+            for t_i, k_i in pairs:
+                tok_list.append(t_i)
+                w_list.append(float(top_w_np[t_i, k_i]))
+        while len(sids) < g_blk:
+            sids.append(sids[0])
+            gs_list.append(0)
+        m_real = len(tok_list)
+        m_pad = _bucket_m(m_real)
+        if m_pad > m_real:
+            pad_n = m_pad - m_real
+            tok_list.extend([0] * pad_n)
+            w_list.extend([0.0] * pad_n)
+            gs_list[-1] += pad_n
+        slot_t = torch.tensor(sids, dtype=torch.long, device=dev)
+        tok_t = torch.tensor(tok_list, dtype=torch.long, device=dev)
+        w_t = torch.tensor(w_list, dtype=torch.float32, device=dev)
+        gs_t = torch.tensor(gs_list, dtype=torch.int32, device=dev)
+        ye = block_fn(hbm_pool, slot_t, x_bf16.index_select(0, tok_t), gs_t)
+        out.index_add_(0, tok_t, ye * w_t.unsqueeze(-1))
+        del slot_t, tok_t, w_t, gs_t, ye
+    if len(unique_items) > g_blk * 2:
+        torch.accelerator.synchronize()
+    return out
+
+
+def _make_mxfp8_decode_fn(layout: dict, situ_beta: float, situ_lb: float) -> Callable:
+    D = int(layout["hidden_size"])
+    I = int(layout["inter_size"])
+    w13_w_off, w13_w_bytes = int(layout["w13_w_off"]), int(layout["w13_w_bytes"])
+    w13_s_off, w13_s_bytes = int(layout["w13_s_off"]), int(layout["w13_s_bytes"])
+    w2_w_off, w2_w_bytes = int(layout["w2_w_off"]), int(layout["w2_w_bytes"])
+    w2_s_off, w2_s_bytes = int(layout["w2_s_off"]), int(layout["w2_s_bytes"])
+
+    def _fn(
+        hbm_pool: torch.Tensor,
+        slot_ids: torch.Tensor,
+        x_b: torch.Tensor,
+        top_w_f: torch.Tensor,
+    ) -> torch.Tensor:
+        blobs = hbm_pool.index_select(0, slot_ids)
+        w13 = _unpack_mxfp8_perm_i32(
+            _extract_blob_i32_static(blobs, w13_w_off, w13_w_bytes),
+            _extract_blob_i32_static(blobs, w13_s_off, w13_s_bytes),
+            2 * I,
+            D,
+        )
+        x_perm = _perm_byte4(x_b.to(torch.bfloat16))
+        gu = torch.einsum("kid,d->ki", w13, x_perm).to(torch.float32)
+        act = _situ_f32(gu[:, 0::2], gu[:, 1::2], situ_beta, situ_lb)
+        w2 = _unpack_mxfp8_perm_i32(
+            _extract_blob_i32_static(blobs, w2_w_off, w2_w_bytes),
+            _extract_blob_i32_static(blobs, w2_s_off, w2_s_bytes),
+            D,
+            I,
+        )
+        a_perm = _perm_byte4(act.to(torch.bfloat16))
+        dn = torch.einsum("kdi,ki->kd", w2, a_perm).to(torch.float32)
+        return (top_w_f.to(torch.float32).unsqueeze(-1) * dn).sum(dim=0)
+
+    return _fn
+
+
+def eval_mxfp8_experts_decode_fast(
+    hbm_pool: torch.Tensor,
+    slot_ids: Sequence[int] | torch.Tensor,
+    x_b: torch.Tensor,
+    top_w_f: torch.Tensor,
+    layout: dict,
+    situ_beta: float = 4.0,
+    situ_lb: float = 25.0,
+) -> torch.Tensor:
+    """Compiled pure-int32 batched-K MXFP8 MoE decode (Inkling-2-Mini L20..23)."""
+    if not isinstance(slot_ids, torch.Tensor):
+        slot_ids = torch.tensor(list(slot_ids), dtype=torch.long, device=hbm_pool.device)
+    D, I = int(layout["hidden_size"]), int(layout["inter_size"])
+    key = f"mxfp8_dec_{D}_{I}_{situ_beta:.3g}_{situ_lb:.3g}"
+    fn = _get_compiled(key, _make_mxfp8_decode_fn(layout, situ_beta, situ_lb), hbm_pool.device)
+    return fn(hbm_pool, slot_ids, x_b, top_w_f)
+
+
+def _make_mxfp8_ragged_block_fn(layout: dict, situ_beta: float, situ_lb: float, rdot: Callable) -> Callable:
+    D = int(layout["hidden_size"])
+    I = int(layout["inter_size"])
+    w13_w_off, w13_w_bytes = int(layout["w13_w_off"]), int(layout["w13_w_bytes"])
+    w13_s_off, w13_s_bytes = int(layout["w13_s_off"]), int(layout["w13_s_bytes"])
+    w2_w_off, w2_w_bytes = int(layout["w2_w_off"]), int(layout["w2_w_bytes"])
+    w2_s_off, w2_s_bytes = int(layout["w2_s_off"]), int(layout["w2_s_bytes"])
+
+    def _fn(
+        hbm_pool: torch.Tensor,
+        slot_ids: torch.Tensor,
+        x_sorted: torch.Tensor,
+        group_sizes: torch.Tensor,
+    ) -> torch.Tensor:
+        blobs = hbm_pool.index_select(0, slot_ids)
+        x_perm = _perm_byte4(x_sorted)
+        w13 = _unpack_mxfp8_perm_i32(
+            _extract_blob_i32_static(blobs, w13_w_off, w13_w_bytes),
+            _extract_blob_i32_static(blobs, w13_s_off, w13_s_bytes),
+            2 * I,
+            D,
+        ).transpose(1, 2).contiguous()
+        gu = rdot(x_perm, w13, group_sizes).to(torch.float32)
+        act = _situ_f32(gu[:, 0::2], gu[:, 1::2], situ_beta, situ_lb)
+        act_perm = _perm_byte4(act.to(torch.bfloat16))
+        w2 = _unpack_mxfp8_perm_i32(
+            _extract_blob_i32_static(blobs, w2_w_off, w2_w_bytes),
+            _extract_blob_i32_static(blobs, w2_s_off, w2_s_bytes),
+            D,
+            I,
+        ).transpose(1, 2).contiguous()
+        return rdot(act_perm, w2, group_sizes).to(torch.float32)
+
+    return _fn
+
+
+def eval_mxfp8_moe_ragged(
+    hbm_pool: torch.Tensor,
+    x_moe: torch.Tensor,
+    slot_mat: List[List[int]],
+    top_w: torch.Tensor,
+    layout: dict,
+    situ_beta: float = 4.0,
+    situ_lb: float = 25.0,
+) -> Optional[torch.Tensor]:
+    """Grouped Tokamax `ragged_dot` MXFP8 MoE prefill on TPU v5e."""
+    dev = x_moe.device
+    if dev.type != "tpu":
+        return None
+    rdot = get_ragged_dot_fn()
+    if rdot is None:
+        return None
+    T, D = x_moe.shape
+    I = int(layout["inter_size"])
+    x_bf16 = x_moe.to(torch.bfloat16)
+
+    by_slot: Dict[int, List[Tuple[int, int]]] = {}
+    for t in range(T):
+        for k, sid in enumerate(slot_mat[t]):
+            by_slot.setdefault(int(sid), []).append((t, k))
+    unique_items = list(by_slot.items())
+    if not unique_items:
+        return torch.zeros((T, D), dtype=torch.float32, device=dev)
+    top_w_np = top_w.to(torch.float32).cpu().numpy()
+
+    w13_bytes = 2 * I * D * 2
+    max_g = max(1, (96 * 1024 * 1024) // max(1, w13_bytes))
+    g_blk = 1
+    for cand in (16, 8, 4, 2, 1):
+        if cand <= max_g:
+            g_blk = cand
+            break
+
+    key = f"mxfp8_rdot_{D}_{I}_{situ_beta:.3g}_{situ_lb:.3g}_{g_blk}"
+    block_fn = _get_compiled(key, _make_mxfp8_ragged_block_fn(layout, situ_beta, situ_lb, rdot), dev)
+    out = torch.zeros((T, D), dtype=torch.float32, device=dev)
+    for c0 in range(0, len(unique_items), g_blk):
+        chunk = unique_items[c0 : c0 + g_blk]
+        sids = [sid for sid, _ in chunk]
+        tok_list: List[int] = []
+        w_list: List[float] = []
+        gs_list: List[int] = []
+        for _, pairs in chunk:
+            gs_list.append(len(pairs))
+            for t_i, k_i in pairs:
+                tok_list.append(t_i)
+                w_list.append(float(top_w_np[t_i, k_i]))
+        while len(sids) < g_blk:
+            sids.append(sids[0])
+            gs_list.append(0)
+        m_real = len(tok_list)
+        m_pad = _bucket_m(m_real)
+        if m_pad > m_real:
+            pad_n = m_pad - m_real
+            tok_list.extend([0] * pad_n)
+            w_list.extend([0.0] * pad_n)
+            gs_list[-1] += pad_n
+        slot_t = torch.tensor(sids, dtype=torch.long, device=dev)
+        tok_t = torch.tensor(tok_list, dtype=torch.long, device=dev)
+        w_t = torch.tensor(w_list, dtype=torch.float32, device=dev)
+        gs_t = torch.tensor(gs_list, dtype=torch.int32, device=dev)
+        ye = block_fn(hbm_pool, slot_t, x_bf16.index_select(0, tok_t), gs_t)
+        out.index_add_(0, tok_t, ye * w_t.unsqueeze(-1))
+        del slot_t, tok_t, w_t, gs_t, ye
+    if len(unique_items) > g_blk * 2:
+        torch.accelerator.synchronize()
+    return out
+
+
+def _make_mxfp4_decode_fn(layout: dict, clamp_scale: float) -> Callable:
+    I = int(layout["m1_rows"])
+    L = int(layout["m1_cols"])
+    w1_p_off, w1_p_bytes = int(layout["w1_p_off"]), int(layout["w1_p_bytes"])
+    w1_s_off, w1_s_bytes = int(layout["w1_s_off"]), int(layout["w1_s_bytes"])
+    w2_p_off, w2_p_bytes = int(layout["w2_p_off"]), int(layout["w2_p_bytes"])
+    w2_s_off, w2_s_bytes = int(layout["w2_s_off"]), int(layout["w2_s_bytes"])
+
+    def _fn(
+        hbm_pool: torch.Tensor,
+        slot_ids: torch.Tensor,
+        x_b: torch.Tensor,
+        top_w_f: torch.Tensor,
+    ) -> torch.Tensor:
+        blobs = hbm_pool.index_select(0, slot_ids)
+        w1 = _unpack_mxfp4_perm_i32(
+            _extract_blob_i32_static(blobs, w1_p_off, w1_p_bytes),
+            _extract_blob_i32_static(blobs, w1_s_off, w1_s_bytes),
+            I,
+            L,
+        )
+        x_perm = _perm_nibble8(x_b.to(torch.bfloat16))
+        h1 = torch.einsum("kil,l->ki", w1, x_perm).to(torch.float32)
+        act = _clamped_relu2_f32(h1, clamp_scale)
+        w2 = _unpack_mxfp4_perm_i32(
+            _extract_blob_i32_static(blobs, w2_p_off, w2_p_bytes),
+            _extract_blob_i32_static(blobs, w2_s_off, w2_s_bytes),
+            L,
+            I,
+        )
+        a_perm = _perm_nibble8(act.to(torch.bfloat16))
+        y = torch.einsum("kli,ki->kl", w2, a_perm).to(torch.float32)
+        return (top_w_f.to(torch.float32).unsqueeze(-1) * y).sum(dim=0)
+
+    return _fn
+
+
+def eval_mxfp4_experts_decode_fast(
+    hbm_pool: torch.Tensor,
+    slot_ids: Sequence[int] | torch.Tensor,
+    x_b: torch.Tensor,
+    top_w_f: torch.Tensor,
+    layout: dict,
+    clamp_scale: float = 16.0,
+) -> torch.Tensor:
+    """Compiled pure-int32 batched-K OCP MXFP4 MoE decode (Mistral 5 NemoChonk Nano)."""
+    if not isinstance(slot_ids, torch.Tensor):
+        slot_ids = torch.tensor(list(slot_ids), dtype=torch.long, device=hbm_pool.device)
+    I, L = int(layout["m1_rows"]), int(layout["m1_cols"])
+    key = f"mxfp4_dec_{I}_{L}_{clamp_scale:.3g}"
+    fn = _get_compiled(key, _make_mxfp4_decode_fn(layout, clamp_scale), hbm_pool.device)
+    return fn(hbm_pool, slot_ids, x_b, top_w_f)
+
+
+def _make_mxfp4_ragged_block_fn(layout: dict, clamp_scale: float, rdot: Callable) -> Callable:
+    I = int(layout["m1_rows"])
+    L = int(layout["m1_cols"])
+    w1_p_off, w1_p_bytes = int(layout["w1_p_off"]), int(layout["w1_p_bytes"])
+    w1_s_off, w1_s_bytes = int(layout["w1_s_off"]), int(layout["w1_s_bytes"])
+    w2_p_off, w2_p_bytes = int(layout["w2_p_off"]), int(layout["w2_p_bytes"])
+    w2_s_off, w2_s_bytes = int(layout["w2_s_off"]), int(layout["w2_s_bytes"])
+
+    def _fn(
+        hbm_pool: torch.Tensor,
+        slot_ids: torch.Tensor,
+        x_sorted: torch.Tensor,
+        group_sizes: torch.Tensor,
+    ) -> torch.Tensor:
+        blobs = hbm_pool.index_select(0, slot_ids)
+        x_perm = _perm_nibble8(x_sorted)
+        w1 = _unpack_mxfp4_perm_i32(
+            _extract_blob_i32_static(blobs, w1_p_off, w1_p_bytes),
+            _extract_blob_i32_static(blobs, w1_s_off, w1_s_bytes),
+            I,
+            L,
+        ).transpose(1, 2).contiguous()
+        h1 = rdot(x_perm, w1, group_sizes).to(torch.float32)
+        act = _clamped_relu2_f32(h1, clamp_scale)
+        act_perm = _perm_nibble8(act.to(torch.bfloat16))
+        w2 = _unpack_mxfp4_perm_i32(
+            _extract_blob_i32_static(blobs, w2_p_off, w2_p_bytes),
+            _extract_blob_i32_static(blobs, w2_s_off, w2_s_bytes),
+            L,
+            I,
+        ).transpose(1, 2).contiguous()
+        return rdot(act_perm, w2, group_sizes).to(torch.float32)
+
+    return _fn
+
+
+def eval_mxfp4_moe_ragged(
+    hbm_pool: torch.Tensor,
+    x_moe: torch.Tensor,
+    slot_mat: List[List[int]],
+    top_w: torch.Tensor,
+    layout: dict,
+    clamp_scale: float = 16.0,
+) -> Optional[torch.Tensor]:
+    """Grouped Tokamax `ragged_dot` OCP MXFP4 MoE prefill on TPU v5e."""
+    dev = x_moe.device
+    if dev.type != "tpu":
+        return None
+    rdot = get_ragged_dot_fn()
+    if rdot is None:
+        return None
+    T, L = x_moe.shape
+    I = int(layout["m1_rows"])
+    x_bf16 = x_moe.to(torch.bfloat16)
+
+    by_slot: Dict[int, List[Tuple[int, int]]] = {}
+    for t in range(T):
+        for k, sid in enumerate(slot_mat[t]):
+            by_slot.setdefault(int(sid), []).append((t, k))
+    unique_items = list(by_slot.items())
+    if not unique_items:
+        return torch.zeros((T, L), dtype=torch.float32, device=dev)
+    top_w_np = top_w.to(torch.float32).cpu().numpy()
+
+    w1_bytes = I * L * 2
+    max_g = max(1, (32 * 1024 * 1024) // max(1, w1_bytes))
+    g_blk = 1
+    for cand in (16, 8, 4, 2, 1):
+        if cand <= max_g:
+            g_blk = cand
+            break
+
+    key = f"mxfp4_rdot_{I}_{L}_{clamp_scale:.3g}_{g_blk}"
+    block_fn = _get_compiled(key, _make_mxfp4_ragged_block_fn(layout, clamp_scale, rdot), dev)
+    out = torch.zeros((T, L), dtype=torch.float32, device=dev)
+    for c0 in range(0, len(unique_items), g_blk):
+        chunk = unique_items[c0 : c0 + g_blk]
+        sids = [sid for sid, _ in chunk]
+        tok_list: List[int] = []
+        w_list: List[float] = []
+        gs_list: List[int] = []
+        for _, pairs in chunk:
+            gs_list.append(len(pairs))
+            for t_i, k_i in pairs:
+                tok_list.append(t_i)
+                w_list.append(float(top_w_np[t_i, k_i]))
+        while len(sids) < g_blk:
+            sids.append(sids[0])
+            gs_list.append(0)
+        m_real = len(tok_list)
+        m_pad = _bucket_m(m_real)
+        if m_pad > m_real:
+            pad_n = m_pad - m_real
+            tok_list.extend([0] * pad_n)
+            w_list.extend([0.0] * pad_n)
+            gs_list[-1] += pad_n
+        slot_t = torch.tensor(sids, dtype=torch.long, device=dev)
+        tok_t = torch.tensor(tok_list, dtype=torch.long, device=dev)
+        w_t = torch.tensor(w_list, dtype=torch.float32, device=dev)
+        gs_t = torch.tensor(gs_list, dtype=torch.int32, device=dev)
+        ye = block_fn(hbm_pool, slot_t, x_bf16.index_select(0, tok_t), gs_t)
+        out.index_add_(0, tok_t, ye * w_t.unsqueeze(-1))
+        del slot_t, tok_t, w_t, gs_t, ye
+        if len(unique_items) > g_blk * 4 and (((c0 // g_blk) + 1) % 8 == 0):
+            torch.accelerator.synchronize()
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 13. Whole-block compiled Inkling-2-Mini kernels
+# ---------------------------------------------------------------------------
+
+def _make_inkling2_attn_pre_fn(
+    n_head: int, n_kv: int, hd: int, d_rel: int, is_swa: bool,
+    l2_thr: float, rel_l2_thr: float, eps: float, log_n_floor: int, log_alpha: float,
+) -> Callable:
+    inv_sqrt_hd = 1.0 / math.sqrt(hd)
+    inv_sqrt5 = 1.0 / math.sqrt(5.0)
+
+    def _mm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        return torch.matmul(x.to(torch.bfloat16), w.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32)
+
+    def _l2(x: torch.Tensor, sc: Optional[torch.Tensor], thr: float) -> torch.Tensor:
+        v = x.to(torch.float32) * sc.to(torch.float32) if sc is not None else x.to(torch.float32)
+        nrm = torch.sqrt(torch.sum(v * v, dim=-1, keepdim=True)) + 1e-6
+        return v * torch.clamp(thr / nrm, max=1.0)
+
+    def _sconv(x: torch.Tensor, sw: torch.Tensor, hist: torch.Tensor, dyn: Optional[torch.Tensor]) -> Tuple[torch.Tensor, torch.Tensor]:
+        T, C = x.shape
+        ext = torch.cat([hist.to(torch.float32), x.to(torch.float32)], dim=0)
+        l3, l2, l1, l0 = ext[0:T], ext[1 : T + 1], ext[2 : T + 2], ext[3 : T + 3]
+        acc = l3 * sw[:, 0] + l2 * sw[:, 1] + l1 * sw[:, 2] + l0 * sw[:, 3]
+        if dyn is not None:
+            dt = dyn.to(torch.float32).reshape(T, n_kv, 4)
+            acc = acc + (
+                l0.reshape(T, n_kv, hd) * dt[:, :, 0:1]
+                + l1.reshape(T, n_kv, hd) * dt[:, :, 1:2]
+                + l2.reshape(T, n_kv, hd) * dt[:, :, 2:3]
+                + l3.reshape(T, n_kv, hd) * dt[:, :, 3:4]
+            ).reshape(T, C)
+            return (l0 + acc) * (1.0 / 3.0), ext
+        return (l0 + acc) * inv_sqrt5, ext
+
+    if is_swa:
+        def _fn_swa(
+            in0: torch.Tensor, in1: torch.Tensor, in2: torch.Tensor,
+            wq: torch.Tensor, wk: torch.Tensor, wv: torch.Tensor, wr: torch.Tensor,
+            sink_proj: torch.Tensor, gate_attn: torch.Tensor,
+            k_sw: torch.Tensor, v_sw: torch.Tensor,
+            k_hist: torch.Tensor, v_hist: torch.Tensor,
+            q_sc: torch.Tensor, r_sc: torch.Tensor, rel_proj: torch.Tensor,
+        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            T = in0.shape[0]
+            q_raw = _mm(in0, wq).reshape(T, n_head, hd)
+            k_raw = _mm(in1, wk)
+            v_raw = _mm(in2, wv)
+            rel_q_raw = _mm(in0, wr).reshape(T, n_head, d_rel)
+            sinks = _mm(in0, sink_proj)
+            gate_a = _mm(in0, gate_attn)
+
+            k_sc, kh_ext = _sconv(k_raw, k_sw, k_hist, None)
+            v_sc, vh_ext = _sconv(v_raw, v_sw, v_hist, None)
+
+            q = _l2(q_raw, q_sc, l2_thr) * inv_sqrt_hd
+            k = _l2(k_sc.reshape(T, n_kv, hd), None, l2_thr)
+            vf = v_sc.reshape(T, n_kv, hd)
+            v = vf * torch.rsqrt(torch.mean(vf * vf, dim=-1, keepdim=True) + eps)
+            rel_q = _l2(rel_q_raw, r_sc, rel_l2_thr)
+            rel_base = torch.einsum("thd,dr->thr", rel_q.to(torch.bfloat16), rel_proj.to(torch.bfloat16)).to(torch.float32)
+            rel_logits = torch.cat([rel_base, torch.zeros((T, n_head, 1), dtype=torch.float32, device=in0.device)], dim=-1)
+            return q, k, v, rel_logits, sinks, gate_a, kh_ext, vh_ext
+
+        return _fn_swa
+
+    def _fn_global(
+        in0: torch.Tensor, in1: torch.Tensor, in2: torch.Tensor,
+        wq: torch.Tensor, wk: torch.Tensor, wv: torch.Tensor, wr: torch.Tensor,
+        sink_proj: torch.Tensor, gate_attn: torch.Tensor,
+        k_sw: torch.Tensor, v_sw: torch.Tensor,
+        k_dyn_w: torch.Tensor, v_dyn_w: torch.Tensor,
+        k_hist: torch.Tensor, v_hist: torch.Tensor,
+        q_sc: torch.Tensor, r_sc: torch.Tensor, rel_proj: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        T = in0.shape[0]
+        q_raw = _mm(in0, wq).reshape(T, n_head, hd)
+        k_raw = _mm(in1, wk)
+        v_raw = _mm(in2, wv)
+        rel_q_raw = _mm(in0, wr).reshape(T, n_head, d_rel)
+        sinks = _mm(in0, sink_proj)
+        gate_a = _mm(in0, gate_attn)
+        k_dyn = _mm(in1, k_dyn_w)
+        v_dyn = _mm(in2, v_dyn_w)
+
+        k_sc, kh_ext = _sconv(k_raw, k_sw, k_hist, k_dyn)
+        v_sc, vh_ext = _sconv(v_raw, v_sw, v_hist, v_dyn)
+
+        q = _l2(q_raw, q_sc, l2_thr)
+        k = _l2(k_sc.reshape(T, n_kv, hd), None, l2_thr)
+        vf = v_sc.reshape(T, n_kv, hd)
+        v = vf * torch.rsqrt(torch.mean(vf * vf, dim=-1, keepdim=True) + eps)
+        rel_q = _l2(rel_q_raw, r_sc, rel_l2_thr)
+
+        r = torch.clamp((positions.to(torch.float32) + 1.0) / float(log_n_floor), min=1.0)
+        tau = 1.0 + log_alpha * torch.log(r)
+        q = q * tau[:, None, None] * inv_sqrt_hd
+        rel_q = rel_q * tau[:, None, None]
+        rel_base = torch.einsum("thd,dr->thr", rel_q.to(torch.bfloat16), rel_proj.to(torch.bfloat16)).to(torch.float32)
+        rel_logits = torch.cat([rel_base, torch.zeros((T, n_head, 1), dtype=torch.float32, device=in0.device)], dim=-1)
+        return q, k, v, rel_logits, sinks, gate_a, kh_ext, vh_ext
+
+    return _fn_global
+
+
+def inkling2_attn_pre_fast(
+    layer: Any, in0: torch.Tensor, in1: torch.Tensor, in2: torch.Tensor,
+    k_hist: torch.Tensor, v_hist: torch.Tensor, positions: torch.Tensor, cfg: Any,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    n_head, n_kv, hd, d_rel = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.d_rel
+    q_sc = layer.q_l2_scale.reshape(1, -1, hd) if layer.q_l2_scale.numel() == n_head * hd else layer.q_l2_scale.reshape(1, 1, hd)
+    r_sc = layer.rel_l2_scale.reshape(1, -1, d_rel) if layer.rel_l2_scale.numel() == n_head * d_rel else layer.rel_l2_scale.reshape(1, 1, d_rel)
+    key = f"ink2_apre_{n_head}_{n_kv}_{hd}_{d_rel}_{int(layer.is_swa)}"
+    fn = _get_compiled(
+        key,
+        _make_inkling2_attn_pre_fn(
+            n_head, n_kv, hd, d_rel, layer.is_swa,
+            cfg.l2_clip_threshold, cfg.rel_l2_clip_threshold, cfg.rms_norm_eps,
+            cfg.log_pos_n_floor, cfg.log_pos_alpha,
+        ),
+        in0.device,
+    )
+    if layer.is_swa:
+        return fn(
+            in0, in1, in2,
+            layer.wq, layer.wk, layer.wv, layer.wr, layer.attn_sink_proj, layer.gate_attn,
+            layer.k_sconv_static, layer.v_sconv_static, k_hist, v_hist,
+            q_sc, r_sc, layer.rel_logits_proj,
+        )
+    return fn(
+        in0, in1, in2,
+        layer.wq, layer.wk, layer.wv, layer.wr, layer.attn_sink_proj, layer.gate_attn,
+        layer.k_sconv_static, layer.v_sconv_static, layer.k_sconv_proj, layer.v_sconv_proj,
+        k_hist, v_hist, q_sc, r_sc, layer.rel_logits_proj, positions,
+    )
+
+
+def _make_inkling2_attn_post_fn(n_head: int, n_kv: int, hd: int, rel_ext: int, is_swa: bool) -> Callable:
+    n_rep = n_head // n_kv
+    inv_sqrt5 = 1.0 / math.sqrt(5.0)
+
+    def _fn(
+        q_scaled: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        rel_logits: torch.Tensor,
+        sinks: torch.Tensor,
+        gate_a: torch.Tensor,
+        positions: torch.Tensor,
+        slot_ids: torch.Tensor,
+        wo: torch.Tensor,
+        attn_sconv: torch.Tensor,
+        attn_hist: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        T = q_scaled.shape[0]
+        cap = k_cache.shape[0]
+        if is_swa:
+            dist = (positions.unsqueeze(1) - slot_ids.unsqueeze(0)) % cap
+            key_pos = positions.unsqueeze(1) - dist
+            valid = (key_pos >= 0) & (dist < cap)
+        else:
+            dist = positions.unsqueeze(1) - slot_ids.unsqueeze(0)
+            valid = dist >= 0
+        rel_idx = torch.clamp(dist, 0, rel_ext)
+
+        q_g = q_scaled.reshape(T, n_kv, n_rep, hd).to(torch.bfloat16)
+        scores = torch.einsum("tgrd,sgd->tgrs", q_g, k_cache.to(torch.bfloat16)).to(torch.float32).reshape(T, n_head, cap)
+        rel_bias = torch.gather(rel_logits, 2, rel_idx.unsqueeze(1).expand(T, n_head, cap))
+        scores = torch.where(valid.unsqueeze(1), scores + rel_bias, torch.full_like(scores, -1e30))
+        probs = torch.softmax(torch.cat([scores, sinks.unsqueeze(-1)], dim=-1), dim=-1)[..., :-1]
+        attn_out = torch.einsum(
+            "tgrs,sgd->tgrd", probs.reshape(T, n_kv, n_rep, cap).to(torch.bfloat16), v_cache.to(torch.bfloat16)
+        ).to(torch.float32).reshape(T, n_head * hd)
+
+        gated = (attn_out * torch.sigmoid(gate_a)).to(torch.bfloat16)
+        o_proj = torch.matmul(gated, wo.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32)
+
+        ext = torch.cat([attn_hist.to(torch.float32), o_proj], dim=0)
+        acc = (
+            ext[0:T] * attn_sconv[:, 0]
+            + ext[1 : T + 1] * attn_sconv[:, 1]
+            + ext[2 : T + 2] * attn_sconv[:, 2]
+            + ext[3 : T + 3] * attn_sconv[:, 3]
+        )
+        return (ext[3 : T + 3] + acc) * inv_sqrt5, ext
+
+    return _fn
+
+
+def inkling2_attn_post_fast(
+    q_scaled: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor,
+    rel_logits: torch.Tensor, sinks: torch.Tensor, gate_a: torch.Tensor,
+    positions: torch.Tensor, slot_ids: torch.Tensor, layer: Any,
+    attn_hist: torch.Tensor, cfg: Any,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    key = f"ink2_apost_{cfg.num_attention_heads}_{cfg.num_key_value_heads}_{cfg.head_dim}_{int(layer.is_swa)}_{k_cache.shape[0]}"
+    fn = _get_compiled(
+        key,
+        _make_inkling2_attn_post_fn(cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent, layer.is_swa),
+        q_scaled.device,
+    )
+    return fn(q_scaled, k_cache, v_cache, rel_logits, sinks, gate_a, positions, slot_ids, layer.wo, layer.attn_sconv, attn_hist)
+
+
+def _make_inkling2_router_fn(top_k: int, routed_scale: float, eps: float) -> Callable:
+    def _fn(
+        mlp_in: torch.Tensor, mlp_norm: torch.Tensor, router_w: torch.Tensor, router_b: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        xf = mlp_in.to(torch.float32)
+        h = xf * torch.rsqrt(torch.mean(xf * xf, dim=-1, keepdim=True) + eps) * mlp_norm.to(torch.float32)
+        r_logits = torch.matmul(h.to(torch.bfloat16), router_w.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32)
+        probs = torch.sigmoid(r_logits)
+        scores = probs + router_b.to(torch.float32).unsqueeze(0)
+        _, top_idx = torch.topk(scores, top_k, dim=-1)
+        top_p = torch.gather(probs, -1, top_idx)
+        top_w = top_p * (routed_scale / (torch.sum(top_p, dim=-1, keepdim=True) + 1e-20))
+        return h, top_idx, top_w
+
+    return _fn
+
+
+def inkling2_router_fast(
+    mlp_in: torch.Tensor, layer: Any, *, top_k: int, routed_scale: float, eps: float
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    key = f"ink2_rtr_{top_k}_{routed_scale:.3g}_{eps:.2g}"
+    fn = _get_compiled(key, _make_inkling2_router_fn(top_k, routed_scale, eps), mlp_in.device)
+    return fn(mlp_in, layer.mlp_norm, layer.router_w, layer.router_b)
+
+
+def _make_inkling2_mlp_post_fn() -> Callable:
+    inv_sqrt5 = 1.0 / math.sqrt(5.0)
+
+    def _fn(
+        residual: torch.Tensor, moe_out: torch.Tensor, mlp_sconv: torch.Tensor, mlp_hist: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        T = moe_out.shape[0]
+        ext = torch.cat([mlp_hist.to(torch.float32), moe_out.to(torch.float32)], dim=0)
+        acc = (
+            ext[0:T] * mlp_sconv[:, 0]
+            + ext[1 : T + 1] * mlp_sconv[:, 1]
+            + ext[2 : T + 2] * mlp_sconv[:, 2]
+            + ext[3 : T + 3] * mlp_sconv[:, 3]
+        )
+        return residual.to(torch.float32) + (ext[3 : T + 3] + acc) * inv_sqrt5, ext
+
+    return _fn
+
+
+def inkling2_mlp_post_fast(
+    residual: torch.Tensor, moe_out: torch.Tensor, mlp_sconv: torch.Tensor, mlp_hist: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    fn = _get_compiled("ink2_mpost", _make_inkling2_mlp_post_fn(), residual.device)
+    return fn(residual, moe_out, mlp_sconv, mlp_hist)
+
+
+def _make_inkling2_loop_ctrl_fn(eps: float) -> Callable:
+    def _fn(
+        cur: torch.Tensor, msg: torch.Tensor,
+        w_down: torch.Tensor, w_gain: torch.Tensor, w_forget: torch.Tensor,
+    ) -> torch.Tensor:
+        cf, mf = cur.to(torch.float32), msg.to(torch.float32)
+        cn = cf * torch.rsqrt(torch.mean(cf * cf, dim=-1, keepdim=True) + eps)
+        mn = mf * torch.rsqrt(torch.mean(mf * mf, dim=-1, keepdim=True) + eps)
+        cat_b = torch.cat([cn, mn], dim=-1).to(torch.bfloat16)
+        gate = torch.matmul(cat_b, w_down.to(torch.bfloat16).transpose(-1, -2))
+        g = torch.tanh(torch.matmul(gate, w_gain.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32))
+        f = torch.tanh(torch.matmul(gate, w_forget.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32))
+        return (1.0 - f) * cf + g * mf
+
+    return _fn
+
+
+def inkling2_loop_ctrl_fast(
+    cur: torch.Tensor, msg: torch.Tensor, ctrl: Any, eps: float
+) -> torch.Tensor:
+    key = f"ink2_lctrl_{eps:.2g}"
+    fn = _get_compiled(key, _make_inkling2_loop_ctrl_fn(eps), cur.device)
+    return fn(cur, msg, ctrl.down_weight, ctrl.gain_weight, ctrl.forget_weight)
+
+
+def _make_inkling2_attn_res_mix_fn(eps: float, squeeze_q: bool) -> Callable:
+    def _fn(all_states: torch.Tensor, q2: torch.Tensor) -> torch.Tensor:
+        sf = all_states.to(torch.float32)  # [S, T, D]
+        normed = sf * torch.rsqrt(torch.mean(sf * sf, dim=-1, keepdim=True) + eps)
+        D = sf.shape[-1]
+        normed_t = normed.permute(1, 0, 2)  # [T, S, D]
+        scores = (normed_t.unsqueeze(1) * q2.to(torch.float32).unsqueeze(0).unsqueeze(2)).sum(dim=-1) / math.sqrt(D)
+        weights = torch.softmax(scores, dim=-1)
+        out = (weights.unsqueeze(-1) * normed_t.unsqueeze(1)).sum(dim=2)
+        return out[:, 0, :] if squeeze_q else out
+
+    return _fn
+
+
+def inkling2_attn_res_mix_fast(
+    blocks: Sequence[torch.Tensor], cur: torch.Tensor, queries: torch.Tensor, eps: float
+) -> torch.Tensor:
+    squeeze_q = queries.ndim == 1
+    q2 = queries.unsqueeze(0) if squeeze_q else queries
+    all_states = torch.stack([*blocks, cur], dim=0)
+    key = f"ink2_armix_{all_states.shape[0]}_{q2.shape[0]}_{int(squeeze_q)}"
+    fn = _get_compiled(key, _make_inkling2_attn_res_mix_fn(eps, squeeze_q), cur.device)
+    return fn(all_states, q2)
+
+
+def _make_rmsnorm_fast_fn(eps: float) -> Callable:
+    def _fn(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        xf = x.to(torch.float32)
+        return xf * torch.rsqrt(torch.mean(xf * xf, dim=-1, keepdim=True) + eps) * w.to(torch.float32)
+
+    return _fn
+
+
+def rmsnorm_fast(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
+    fn = _get_compiled(f"rmsn_{eps:.2g}", _make_rmsnorm_fast_fn(eps), x.device)
+    return fn(x, w)
+
+
+def _make_bf16_linear_chunk_fn() -> Callable:
+    def _fn(x: torch.Tensor, w_bf16: torch.Tensor) -> torch.Tensor:
+        return torch.matmul(x.to(torch.bfloat16), w_bf16.transpose(-1, -2)).to(torch.float32)
+    return _fn
+
+
+def bf16_linear_chunked_fast(x: torch.Tensor, w_bf16: torch.Tensor, out_limit: Optional[int] = None) -> torch.Tensor:
+    """Compiled chunked BF16 linear layer (used for Inkling-2-Mini 200k unembed)."""
+    out_dim = int(w_bf16.shape[0]) if out_limit is None else min(int(w_bf16.shape[0]), out_limit)
+    in_dim = int(w_bf16.shape[1])
+    parts = []
+    for r0 in range(0, out_dim, 32768):
+        r1 = min(out_dim, r0 + 32768)
+        fn = _get_compiled(f"bf16_lin_{r1 - r0}_{in_dim}", _make_bf16_linear_chunk_fn(), x.device)
+        parts.append(fn(x, w_bf16[r0:r1].contiguous()))
+    return parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1)
+
+
+# ---------------------------------------------------------------------------
+# 14. Compiled Mistral-5 NemoChonk-Nano Kernels (GDP + DSA + Wide MoE)
+# ---------------------------------------------------------------------------
+
+def _gdp_decode_step_impl(
+    q_h: torch.Tensor,    # [1, H, dk]
+    k_h: torch.Tensor,    # [1, H, n_hh, dk]
+    v_h: torch.Tensor,    # [1, H, n_hh, dv]
+    decay: torch.Tensor,  # [1, H]
+    beta: torch.Tensor,   # [1, H, n_hh]
+    S: torch.Tensor,      # [H, dv, dk]
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    n_hh = k_h.shape[2]
+    cur = S * decay[0][:, None, None]
+    for hh in range(n_hh):
+        kt = k_h[0, :, hh, :]
+        vt = v_h[0, :, hh, :]
+        bt = beta[0, :, hh]
+        kv = (cur * kt.unsqueeze(1)).sum(dim=-1)
+        delta = (vt - kv) * bt.unsqueeze(-1)
+        cur = cur + delta.unsqueeze(-1) * kt.unsqueeze(1)
+    ot = (cur * q_h[0].unsqueeze(1)).sum(dim=-1)
+    return ot.unsqueeze(0), cur
+
+
+def _make_gdp_scan_fn(chunk_t: int, n_hh: int) -> Callable:
+    def _fn(
+        q_h: torch.Tensor,
+        k_h: torch.Tensor,
+        v_h: torch.Tensor,
+        decay: torch.Tensor,
+        beta: torch.Tensor,
+        S: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        outs = []
+        cur = S
+        for t in range(chunk_t):
+            cur = cur * decay[t][:, None, None]
+            for hh in range(n_hh):
+                kt = k_h[t, :, hh, :]
+                vt = v_h[t, :, hh, :]
+                bt = beta[t, :, hh]
+                kv = (cur * kt.unsqueeze(1)).sum(dim=-1)
+                delta = (vt - kv) * bt.unsqueeze(-1)
+                cur = cur + delta.unsqueeze(-1) * kt.unsqueeze(1)
+            outs.append((cur * q_h[t].unsqueeze(1)).sum(dim=-1))
+        return torch.stack(outs, dim=0), cur
+
+    return _fn
+
+
+def gdp_recurrence_fast(
+    q_h: torch.Tensor,
+    k_h: torch.Tensor,
+    v_h: torch.Tensor,
+    decay: torch.Tensor,
+    beta: torch.Tensor,
+    S: torch.Tensor,
+    *,
+    valid_len: Optional[int] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Compiled Gated Delta Product recurrence (T=1 single-step or unrolled chunk scan)."""
+    T = int(q_h.shape[0])
+    n_hh = int(k_h.shape[2])
+    dev = q_h.device
+    if valid_len is not None and valid_len < T:
+        vm = torch.arange(T, device=dev) < valid_len
+        decay = torch.where(vm.unsqueeze(-1), decay, torch.ones_like(decay))
+        beta = torch.where(vm[:, None, None], beta, torch.zeros_like(beta))
+    if T == 1:
+        fn = _get_compiled(f"gdp_dec_{n_hh}", _gdp_decode_step_impl, dev)
+        return fn(q_h, k_h, v_h, decay, beta, S)
+    outs = []
+    cur = S
+    pos = 0
+    while pos < T:
+        rem = T - pos
+        step = 16 if rem >= 16 else (8 if rem >= 8 else (4 if rem >= 4 else (2 if rem >= 2 else 1)))
+        fn = _get_compiled(f"gdp_scan_{step}_{n_hh}", _make_gdp_scan_fn(step, n_hh), dev)
+        oc, cur = fn(
+            q_h[pos : pos + step], k_h[pos : pos + step], v_h[pos : pos + step],
+            decay[pos : pos + step], beta[pos : pos + step], cur,
+        )
+        outs.append(oc)
+        pos += step
+    return (outs[0] if len(outs) == 1 else torch.cat(outs, dim=0)), cur
+
+
+def _make_nemochonk_gdp_pre_fn(
+    H: int, dk: int, dv: int, n_hh: int, has_lb: bool, lb_val: float, eps: float
+) -> Callable:
+    inv_sqrt_dk = 1.0 / math.sqrt(dk)
+
+    def _int8_mm(x_b: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor) -> torch.Tensor:
+        return torch.matmul(x_b, w_q.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32) * w_s.to(torch.float32)
+
+    def _conv4(x: torch.Tensor, w: torch.Tensor, hist: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        T = x.shape[0]
+        ext = torch.cat([hist, x.to(torch.float32)], dim=0)
+        y = (
+            ext[0:T] * w[:, 0].unsqueeze(0)
+            + ext[1 : T + 1] * w[:, 1].unsqueeze(0)
+            + ext[2 : T + 2] * w[:, 2].unsqueeze(0)
+            + ext[3 : T + 3] * w[:, 3].unsqueeze(0)
+        )
+        return F.silu(y), ext
+
+    def _fn(
+        streams: torch.Tensor, read_logit: torch.Tensor, attn_norm: torch.Tensor,
+        wq_q: torch.Tensor, wq_s: torch.Tensor,
+        wk_q: torch.Tensor, wk_s: torch.Tensor,
+        wv_q: torch.Tensor, wv_s: torch.Tensor,
+        wz_q: torch.Tensor, wz_s: torch.Tensor,
+        wd_q: torch.Tensor, wd_s: torch.Tensor,
+        wb_q: torch.Tensor, wb_s: torch.Tensor,
+        qc_w: torch.Tensor, kc_w: torch.Tensor, vc_w: torch.Tensor,
+        q_hist: torch.Tensor, k_hist: torch.Tensor, v_hist: torch.Tensor,
+        A_log: torch.Tensor, dt_bias: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        T = streams.shape[0]
+        w_r = torch.sigmoid(read_logit.to(torch.float32))
+        mixed = (w_r.view(1, -1, 1) * streams).sum(dim=1)
+        x = mixed * torch.rsqrt(torch.mean(mixed * mixed, dim=-1, keepdim=True) + eps) * attn_norm.to(torch.float32)
+        xb = x.to(torch.bfloat16)
+
+        q_c, q_ext = _conv4(_int8_mm(xb, wq_q, wq_s), qc_w, q_hist)
+        k_c, k_ext = _conv4(_int8_mm(xb, wk_q, wk_s), kc_w, k_hist)
+        v_c, v_ext = _conv4(_int8_mm(xb, wv_q, wv_s), vc_w, v_hist)
+        z = _int8_mm(xb, wz_q, wz_s)
+        dec_raw = _int8_mm(xb, wd_q, wd_s)
+        beta_raw = _int8_mm(xb, wb_q, wb_s)
+
+        q_h = q_c.reshape(T, H, dk)
+        q_h = q_h * torch.rsqrt(torch.sum(q_h * q_h, dim=-1, keepdim=True) + 1e-6) * inv_sqrt_dk
+        k_h = k_c.reshape(T, H, n_hh, dk)
+        k_h = k_h * torch.rsqrt(torch.sum(k_h * k_h, dim=-1, keepdim=True) + 1e-6)
+        v_h = v_c.reshape(T, H, n_hh, dv)
+        beta = torch.sigmoid(beta_raw.reshape(T, H, n_hh))
+
+        neg_exp_a = -torch.exp(A_log.to(torch.float32))
+        d_in = dec_raw + dt_bias.to(torch.float32).unsqueeze(0)
+        sp = torch.where(d_in > 20.0, d_in, torch.log1p(torch.exp(torch.clamp(d_in, max=20.0))))
+        log_dec = neg_exp_a.unsqueeze(0) * sp
+        if has_lb:
+            log_dec = torch.clamp(log_dec, min=lb_val)
+        decay = torch.exp(log_dec)
+        return q_h, k_h, v_h, decay, beta, z, q_ext, k_ext, v_ext
+
+    return _fn
+
+
+def _make_nemochonk_gdp_post_fn(H: int, dv: int, eps: float, max_forget: float) -> Callable:
+    def _fn(
+        streams: torch.Tensor, o: torch.Tensor, z: torch.Tensor, o_norm: torch.Tensor,
+        wo_q: torch.Tensor, wo_s: torch.Tensor, write_logit: torch.Tensor, ret_logit: torch.Tensor,
+    ) -> torch.Tensor:
+        T = o.shape[0]
+        g = o * F.silu(z.reshape(T, H, dv))
+        o_n = (g * torch.rsqrt(torch.mean(g * g, dim=-1, keepdim=True) + eps) * o_norm.reshape(1, H, dv)).reshape(T, H * dv)
+        upd = torch.matmul(o_n.to(torch.bfloat16), wo_q.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32) * wo_s.to(torch.float32)
+        wf = 2.0 * torch.sigmoid(write_logit.to(torch.float32))
+        rf = (1.0 - max_forget) + max_forget * torch.sigmoid(ret_logit.to(torch.float32))
+        return streams * rf[None, :, None] + upd.unsqueeze(1) * wf[None, :, None]
+
+    return _fn
+
+
+def nemochonk_gdp_block_fast(
+    streams: torch.Tensor, blk: Any, q_hist: torch.Tensor, k_hist: torch.Tensor, v_hist: torch.Tensor,
+    ssm_st: torch.Tensor, cfg: Any, *, valid_len: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compiled NemoChonk GDP block (wide read + 6 INT8 proj + 3x conv4 + GDP scan + o_norm + wide write)."""
+    m = blk.mixer
+    H, dk, dv, n_hh = cfg.gdp_n_v_heads, cfg.gdp_qk_head_dim, cfg.gdp_v_head_dim, cfg.gdp_num_householder
+    pre_key = f"nc_gdp_pre_{H}_{dk}_{dv}_{n_hh}_{int(cfg.has_gdp_decay_lower_bound)}_{cfg.norm_eps:.2g}"
+    pre_fn = _get_compiled(
+        pre_key,
+        _make_nemochonk_gdp_pre_fn(H, dk, dv, n_hh, cfg.has_gdp_decay_lower_bound, cfg.gdp_decay_lower_bound, cfg.norm_eps),
+        streams.device,
+    )
+    q_h, k_h, v_h, decay, beta, z, q_ext, k_ext, v_ext = pre_fn(
+        streams, blk.attn_conn.read_logit, blk.attn_norm,
+        m["wq"].q, m["wq"].scale, m["wk"].q, m["wk"].scale, m["wv"].q, m["wv"].scale,
+        m["wo_gate"].q, m["wo_gate"].scale, m["w_decay"].q, m["w_decay"].scale, m["w_beta"].q, m["w_beta"].scale,
+        blk.get_buffer("q_conv1d"), blk.get_buffer("k_conv1d"), blk.get_buffer("v_conv1d"),
+        q_hist, k_hist, v_hist, blk.get_buffer("A_log"), blk.get_buffer("dt_bias"),
+    )
+    o, ssm_new = gdp_recurrence_fast(q_h, k_h, v_h, decay, beta, ssm_st, valid_len=valid_len)
+    post_key = f"nc_gdp_post_{H}_{dv}_{cfg.norm_eps:.2g}_{cfg.wide_max_forget:.3g}"
+    post_fn = _get_compiled(post_key, _make_nemochonk_gdp_post_fn(H, dv, cfg.norm_eps, cfg.wide_max_forget), streams.device)
+    streams_new = post_fn(
+        streams, o, z, blk.get_buffer("o_norm"), m["wo"].q, m["wo"].scale,
+        blk.attn_conn.write_logit, blk.attn_conn.ret_logit,
+    )
+    return (
+        streams_new,
+        q_ext[valid_len : valid_len + 3],
+        k_ext[valid_len : valid_len + 3],
+        v_ext[valid_len : valid_len + 3],
+        ssm_new,
+    )
+
+
+def _make_nemochonk_dsa_pre_fn(n_head: int, hd: int, eps: float) -> Callable:
+    def _int8_mm(x_b: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor) -> torch.Tensor:
+        return torch.matmul(x_b, w_q.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32) * w_s.to(torch.float32)
+
+    def _fn(
+        streams: torch.Tensor, read_logit: torch.Tensor, attn_norm: torch.Tensor,
+        wq_q: torch.Tensor, wq_s: torch.Tensor,
+        wk_q: torch.Tensor, wk_s: torch.Tensor,
+        wv_q: torch.Tensor, wv_s: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        T = streams.shape[0]
+        w_r = torch.sigmoid(read_logit.to(torch.float32))
+        mixed = (w_r.view(1, -1, 1) * streams).sum(dim=1)
+        xb = (mixed * torch.rsqrt(torch.mean(mixed * mixed, dim=-1, keepdim=True) + eps) * attn_norm.to(torch.float32)).to(torch.bfloat16)
+        return _int8_mm(xb, wq_q, wq_s).reshape(T, n_head, hd), _int8_mm(xb, wk_q, wk_s), _int8_mm(xb, wv_q, wv_s)
+
+    return _fn
+
+
+def _make_nemochonk_dsa_post_fn(n_head: int, hd: int, max_forget: float) -> Callable:
+    inv_sqrt_hd = 1.0 / math.sqrt(hd)
+
+    def _fn(
+        streams: torch.Tensor, q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor,
+        positions: torch.Tensor, slot_ids: torch.Tensor,
+        wo_q: torch.Tensor, wo_s: torch.Tensor, write_logit: torch.Tensor, ret_logit: torch.Tensor,
+    ) -> torch.Tensor:
+        T = q.shape[0]
+        scores = torch.einsum("thd,sd->ths", q.to(torch.bfloat16), k_cache.to(torch.bfloat16)).to(torch.float32) * inv_sqrt_hd
+        causal = slot_ids.unsqueeze(0) <= positions.unsqueeze(1)
+        scores = torch.where(causal.unsqueeze(1), scores, torch.full_like(scores, -1e30))
+        probs = torch.softmax(scores, dim=-1)
+        attn_out = torch.einsum("ths,sd->thd", probs.to(torch.bfloat16), v_cache.to(torch.bfloat16)).reshape(T, n_head * hd)
+        upd = torch.matmul(attn_out, wo_q.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32) * wo_s.to(torch.float32)
+        wf = 2.0 * torch.sigmoid(write_logit.to(torch.float32))
+        rf = (1.0 - max_forget) + max_forget * torch.sigmoid(ret_logit.to(torch.float32))
+        return streams * rf[None, :, None] + upd.unsqueeze(1) * wf[None, :, None]
+
+    return _fn
+
+
+def nemochonk_dsa_pre_fast(streams: torch.Tensor, blk: Any, cfg: Any) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    m = blk.mixer
+    fn = _get_compiled(
+        f"nc_dsa_pre_{cfg.n_heads}_{cfg.head_dim}_{cfg.norm_eps:.2g}",
+        _make_nemochonk_dsa_pre_fn(cfg.n_heads, cfg.head_dim, cfg.norm_eps),
+        streams.device,
+    )
+    return fn(
+        streams, blk.attn_conn.read_logit, blk.attn_norm,
+        m["wq"].q, m["wq"].scale, m["wk"].q, m["wk"].scale, m["wv"].q, m["wv"].scale,
+    )
+
+
+def nemochonk_dsa_post_fast(
+    streams: torch.Tensor, q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor,
+    positions: torch.Tensor, slot_ids: torch.Tensor, blk: Any, cfg: Any,
+) -> torch.Tensor:
+    m = blk.mixer
+    fn = _get_compiled(
+        f"nc_dsa_post_{cfg.n_heads}_{cfg.head_dim}_{cfg.wide_max_forget:.3g}_{k_cache.shape[0]}",
+        _make_nemochonk_dsa_post_fn(cfg.n_heads, cfg.head_dim, cfg.wide_max_forget),
+        streams.device,
+    )
+    return fn(
+        streams, q, k_cache, v_cache, positions, slot_ids,
+        m["wo"].q, m["wo"].scale, blk.attn_conn.write_logit, blk.attn_conn.ret_logit,
+    )
+
+
+def _make_nemochonk_shortcut_router_fn(
+    top_k: int, routed_scale: float, bias_in_score: bool, eps: float
+) -> Callable:
+    def _int8_mm(x_b: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor) -> torch.Tensor:
+        return torch.matmul(x_b, w_q.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32) * w_s.to(torch.float32)
+
+    def _fn(
+        streams: torch.Tensor, read_logit: torch.Tensor, pre_norm: torch.Tensor,
+        gate_q: torch.Tensor, gate_s: torch.Tensor, router_b: torch.Tensor,
+        dn_q: torch.Tensor, dn_s: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        w_r = torch.sigmoid(read_logit.to(torch.float32))
+        mixed = (w_r.view(1, -1, 1) * streams).sum(dim=1)
+        xb = (mixed * torch.rsqrt(torch.mean(mixed * mixed, dim=-1, keepdim=True) + eps) * pre_norm.to(torch.float32)).to(torch.bfloat16)
+        r_logits = _int8_mm(xb, gate_q, gate_s)
+        probs = torch.sigmoid(r_logits)
+        scores = (probs + router_b.unsqueeze(0)) if bias_in_score else (r_logits + router_b.unsqueeze(0))
+        _, top_idx = torch.topk(scores, top_k, dim=-1)
+        top_p = torch.gather(probs, -1, top_idx)
+        top_w = top_p * (routed_scale / (torch.sum(top_p, dim=-1, keepdim=True) + 1e-20))
+        latent = _int8_mm(xb, dn_q, dn_s)
+        return top_idx, top_w, latent
+
+    return _fn
+
+
+def nemochonk_shortcut_router_fast(streams: torch.Tensor, blk: Any, cfg: Any) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    key = f"nc_scr_{cfg.num_experts_per_tok}_{cfg.routed_scale:.3g}_{int(cfg.router_bias_in_score_space)}_{cfg.norm_eps:.2g}"
+    fn = _get_compiled(
+        key,
+        _make_nemochonk_shortcut_router_fn(cfg.num_experts_per_tok, cfg.routed_scale, cfg.router_bias_in_score_space, cfg.norm_eps),
+        streams.device,
+    )
+    return fn(
+        streams, blk.get_buffer("shortcut_read_logit"), blk.get_buffer("shortcut_pre_norm"),
+        blk.ffn_mods["gate"].q, blk.ffn_mods["gate"].scale, blk.get_buffer("router_biases"),
+        blk.ffn_mods["down_proj"].q, blk.ffn_mods["down_proj"].scale,
+    )
+
+
+def _make_nemochonk_moe_combine_fn(clamp_scale: float, eps: float, max_forget: float) -> Callable:
+    def _int8_mm(x_b: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor) -> torch.Tensor:
+        return torch.matmul(x_b, w_q.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32) * w_s.to(torch.float32)
+
+    def _fn(
+        streams: torch.Tensor, routed_lat: torch.Tensor,
+        read_logit: torch.Tensor, ffn_norm: torch.Tensor,
+        sh_w1_q: torch.Tensor, sh_w1_s: torch.Tensor,
+        sh_w2_q: torch.Tensor, sh_w2_s: torch.Tensor,
+        lat_norm: torch.Tensor, up_q: torch.Tensor, up_s: torch.Tensor,
+        write_logit: torch.Tensor, ret_logit: torch.Tensor,
+    ) -> torch.Tensor:
+        w_r = torch.sigmoid(read_logit.to(torch.float32))
+        mixed = (w_r.view(1, -1, 1) * streams).sum(dim=1)
+        xb = (mixed * torch.rsqrt(torch.mean(mixed * mixed, dim=-1, keepdim=True) + eps) * ffn_norm.to(torch.float32)).to(torch.bfloat16)
+        sh_h = _clamped_relu2_f32(_int8_mm(xb, sh_w1_q, sh_w1_s), clamp_scale)
+        sh_out = _int8_mm(sh_h.to(torch.bfloat16), sh_w2_q, sh_w2_s)
+        rf_n = (routed_lat * torch.rsqrt(torch.mean(routed_lat * routed_lat, dim=-1, keepdim=True) + eps) * lat_norm.to(torch.float32)).to(torch.bfloat16)
+        routed_out = _int8_mm(rf_n, up_q, up_s)
+        wf = 2.0 * torch.sigmoid(write_logit.to(torch.float32))
+        rf = (1.0 - max_forget) + max_forget * torch.sigmoid(ret_logit.to(torch.float32))
+        return streams * rf[None, :, None] + (routed_out + sh_out).unsqueeze(1) * wf[None, :, None]
+
+    return _fn
+
+
+def nemochonk_moe_combine_fast(streams: torch.Tensor, routed_lat: torch.Tensor, blk: Any, cfg: Any) -> torch.Tensor:
+    key = f"nc_mcomb_{cfg.clamp_scale:.3g}_{cfg.norm_eps:.2g}_{cfg.wide_max_forget:.3g}"
+    fn = _get_compiled(key, _make_nemochonk_moe_combine_fn(cfg.clamp_scale, cfg.norm_eps, cfg.wide_max_forget), streams.device)
+    return fn(
+        streams, routed_lat, blk.ffn_conn.read_logit, blk.ffn_norm,
+        blk.ffn_mods["shared_w1"].q, blk.ffn_mods["shared_w1"].scale,
+        blk.ffn_mods["shared_w2"].q, blk.ffn_mods["shared_w2"].scale,
+        blk.get_buffer("latent_norm"), blk.ffn_mods["up_proj"].q, blk.ffn_mods["up_proj"].scale,
+        blk.ffn_conn.write_logit, blk.ffn_conn.ret_logit,
+    )
+
+
+def _make_nemochonk_dense_ffn_fn(clamp_scale: float, eps: float, max_forget: float) -> Callable:
+    def _int8_mm(x_b: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor) -> torch.Tensor:
+        return torch.matmul(x_b, w_q.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32) * w_s.to(torch.float32)
+
+    def _fn(
+        streams: torch.Tensor, read_logit: torch.Tensor, ffn_norm: torch.Tensor,
+        w1_q: torch.Tensor, w1_s: torch.Tensor, w2_q: torch.Tensor, w2_s: torch.Tensor,
+        write_logit: torch.Tensor, ret_logit: torch.Tensor,
+    ) -> torch.Tensor:
+        w_r = torch.sigmoid(read_logit.to(torch.float32))
+        mixed = (w_r.view(1, -1, 1) * streams).sum(dim=1)
+        xb = (mixed * torch.rsqrt(torch.mean(mixed * mixed, dim=-1, keepdim=True) + eps) * ffn_norm.to(torch.float32)).to(torch.bfloat16)
+        h_d = _clamped_relu2_f32(_int8_mm(xb, w1_q, w1_s), clamp_scale)
+        f_out = _int8_mm(h_d.to(torch.bfloat16), w2_q, w2_s)
+        wf = 2.0 * torch.sigmoid(write_logit.to(torch.float32))
+        rf = (1.0 - max_forget) + max_forget * torch.sigmoid(ret_logit.to(torch.float32))
+        return streams * rf[None, :, None] + f_out.unsqueeze(1) * wf[None, :, None]
+
+    return _fn
+
+
+def nemochonk_dense_ffn_fast(streams: torch.Tensor, blk: Any, cfg: Any) -> torch.Tensor:
+    key = f"nc_dffn_{cfg.clamp_scale:.3g}_{cfg.norm_eps:.2g}_{cfg.wide_max_forget:.3g}"
+    fn = _get_compiled(key, _make_nemochonk_dense_ffn_fn(cfg.clamp_scale, cfg.norm_eps, cfg.wide_max_forget), streams.device)
+    return fn(
+        streams, blk.ffn_conn.read_logit, blk.ffn_norm,
+        blk.ffn_mods["w1"].q, blk.ffn_mods["w1"].scale, blk.ffn_mods["w2"].q, blk.ffn_mods["w2"].scale,
+        blk.ffn_conn.write_logit, blk.ffn_conn.ret_logit,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 15. Whole-block compiled Qwen4 / Qwen3.8 Kernels (HC + GDN + Router/Shared)
+# ---------------------------------------------------------------------------
+
+def _make_qwen4_gdn_block_fn(
+    hc: int, D: int, hk: int, hv: int, S: int, modulo_heads: bool, eps: float, is_decode: bool
+) -> Callable:
+    qk_dim = hk * S
+    v_dim = hv * S
+    gdn_rep = hv // hk
+    inv_sqrt_s = 1.0 / math.sqrt(S)
+    inv_hc = 1.0 / float(hc)
+
+    def _int8_mm(x_b: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor) -> torch.Tensor:
+        return torch.matmul(x_b, w_q.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32) * w_s.to(torch.float32)
+
+    def _fn(
+        h: torch.Tensor,
+        hc_norm: torch.Tensor,
+        hcd_q: torch.Tensor, hcd_s: torch.Tensor,
+        hcu_q: torch.Tensor, hcu_s: torch.Tensor,
+        hci_q: torch.Tensor, hci_s: torch.Tensor,
+        qkv_q: torch.Tensor, qkv_s: torch.Tensor,
+        z_q: torch.Tensor, z_s: torch.Tensor,
+        w_a: torch.Tensor, w_b: torch.Tensor,
+        conv1d: torch.Tensor, A_log: torch.Tensor, dt_bias: torch.Tensor, gdn_norm: torch.Tensor,
+        out_q: torch.Tensor, out_s: torch.Tensor,
+        conv_hist: torch.Tensor,
+        gdn_st: torch.Tensor,   # [hv, S_k, S_v]
+        vmask: torch.Tensor,    # [T, 1] bool
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        T = h.shape[0]
+        hn = h * torch.rsqrt(torch.mean(h * h, dim=-1, keepdim=True) + eps) * (1.0 + hc_norm.reshape(1, hc, D).to(torch.float32))
+        hn_flat_b = hn.reshape(T, hc * D).to(torch.bfloat16)
+        t_hc = F.silu(_int8_mm(hn_flat_b, hcd_q, hcd_s) * inv_hc)
+        u_hc = _int8_mm(t_hc.to(torch.bfloat16), hcu_q, hcu_s).reshape(T, hc, D)
+        x = torch.sum(torch.sigmoid(u_hc) * hn, dim=1) * inv_hc
+        raw = _int8_mm(hn_flat_b, hci_q, hci_s)
+
+        xb = x.to(torch.bfloat16)
+        qkv = _int8_mm(xb, qkv_q, qkv_s)
+        z = _int8_mm(xb, z_q, z_s)
+        a = torch.matmul(xb, w_a.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32)
+        b = torch.matmul(xb, w_b.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32)
+
+        ext = torch.cat([conv_hist, qkv], dim=0)
+        conv_out = (
+            ext[0:T] * conv1d[:, 0].unsqueeze(0)
+            + ext[1 : T + 1] * conv1d[:, 1].unsqueeze(0)
+            + ext[2 : T + 2] * conv1d[:, 2].unsqueeze(0)
+            + ext[3 : T + 3] * conv1d[:, 3].unsqueeze(0)
+        )
+        conv_act = F.silu(conv_out)
+        q = conv_act[:, :qk_dim].reshape(T, hk, S)
+        k = conv_act[:, qk_dim : 2 * qk_dim].reshape(T, hk, S)
+        v = conv_act[:, 2 * qk_dim :].reshape(T, hv, S)
+        q = q * torch.rsqrt(torch.sum(q * q, dim=-1, keepdim=True) + eps)
+        k = k * torch.rsqrt(torch.sum(k * k, dim=-1, keepdim=True) + eps)
+        if modulo_heads:
+            q_exp, k_exp = q.repeat(1, gdn_rep, 1), k.repeat(1, gdn_rep, 1)
+        else:
+            q_exp, k_exp = q.repeat_interleave(gdn_rep, dim=1), k.repeat_interleave(gdn_rep, dim=1)
+
+        ssm_a = -torch.exp(A_log.to(torch.float32))
+        v_a = a + dt_bias.to(torch.float32).unsqueeze(0)
+        sp = torch.where(v_a > 20.0, v_a, torch.log1p(torch.exp(torch.clamp(v_a, max=20.0))))
+        log_g = sp * ssm_a.unsqueeze(0)
+        beta = torch.sigmoid(b)
+
+        st_t = gdn_st.transpose(1, 2)  # [hv, S_v, S_k]
+        if is_decode:
+            oc, st_new_t = _gdn_decode_step_impl(q_exp, k_exp, v, torch.exp(log_g), beta, st_t, inv_sqrt_s)
+        else:
+            log_g = torch.where(vmask, log_g, torch.zeros_like(log_g))
+            beta = torch.where(vmask, beta, torch.zeros_like(beta))
+            oc, st_new_t = _gdn_chunk_wy_impl(q_exp, k_exp, v, log_g, beta, st_t, inv_sqrt_s)
+
+        oc_f = oc.to(torch.float32)
+        oc_norm = (
+            oc_f * torch.rsqrt(torch.mean(oc_f * oc_f, dim=-1, keepdim=True) + eps) * gdn_norm.reshape(1, 1, S)
+        ) * torch.sigmoid(z.reshape(T, hv, S))
+        y = _int8_mm(oc_norm.reshape(T, v_dim).to(torch.bfloat16), out_q, out_s)
+        wgt = 2.0 * torch.sigmoid(raw * inv_hc)
+        return h + y.unsqueeze(1) * wgt.unsqueeze(-1), ext, st_new_t.transpose(1, 2)
+
+    return _fn
+
+
+def qwen4_gdn_block_fast(
+    h: torch.Tensor, layer: Any, conv_hist: torch.Tensor, gdn_st: torch.Tensor, cfg: Any, *, valid_len: int
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-graph compiled Qwen4 / Qwen3.8 GDN block (HC read + GDN + sigmoid gate + HC inject)."""
+    T = int(h.shape[0])
+    dev = h.device
+    is_decode = T == 1
+    hk, hv, S = cfg.linear_num_key_heads, cfg.linear_num_value_heads, cfg.linear_key_head_dim
+    key = f"q4_gdn_{cfg.hc_count}_{cfg.hidden_size}_{hk}_{hv}_{S}_{int(cfg.gdn_modulo_heads)}_{int(is_decode)}"
+    fn = _get_compiled(
+        key,
+        _make_qwen4_gdn_block_fn(cfg.hc_count, cfg.hidden_size, hk, hv, S, cfg.gdn_modulo_heads, cfg.rms_norm_eps, is_decode),
+        dev,
+    )
+    vmask = (torch.arange(T, device=dev) < valid_len).unsqueeze(-1) if valid_len < T else torch.ones((T, 1), dtype=torch.bool, device=dev)
+    hca = layer.hc_attn
+    h_new, ext, st_new = fn(
+        h, hca.hc_norm,
+        hca.down.q, hca.down.scale, hca.up.q, hca.up.scale, hca.inject.q, hca.inject.scale,
+        layer.in_proj_qkv.q, layer.in_proj_qkv.scale,
+        layer.in_proj_z.q, layer.in_proj_z.scale,
+        layer.in_proj_a, layer.in_proj_b,
+        layer.conv1d, layer.A_log, layer.dt_bias, layer.gdn_norm,
+        layer.out_proj.q, layer.out_proj.scale,
+        conv_hist, gdn_st, vmask,
+    )
+    return h_new, ext[valid_len : valid_len + 3], st_new
+
+
+def _make_qwen4_router_shared_fn(hc: int, D: int, top_k: int, norm_topk: bool, eps: float) -> Callable:
+    inv_hc = 1.0 / float(hc)
+
+    def _int8_mm(x_b: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor) -> torch.Tensor:
+        return torch.matmul(x_b, w_q.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32) * w_s.to(torch.float32)
+
+    def _fn(
+        h: torch.Tensor,
+        hc_norm: torch.Tensor,
+        hcd_q: torch.Tensor, hcd_s: torch.Tensor,
+        hcu_q: torch.Tensor, hcu_s: torch.Tensor,
+        hci_q: torch.Tensor, hci_s: torch.Tensor,
+        router_w: torch.Tensor,
+        sh_gate_q: torch.Tensor, sh_gate_s: torch.Tensor,
+        sh_up_q: torch.Tensor, sh_up_s: torch.Tensor,
+        sh_down_q: torch.Tensor, sh_down_s: torch.Tensor,
+        sh_gate_w: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        T = h.shape[0]
+        hn = h * torch.rsqrt(torch.mean(h * h, dim=-1, keepdim=True) + eps) * (1.0 + hc_norm.reshape(1, hc, D).to(torch.float32))
+        hn_flat_b = hn.reshape(T, hc * D).to(torch.bfloat16)
+        t_hc = F.silu(_int8_mm(hn_flat_b, hcd_q, hcd_s) * inv_hc)
+        u_hc = _int8_mm(t_hc.to(torch.bfloat16), hcu_q, hcu_s).reshape(T, hc, D)
+        x_moe = torch.sum(torch.sigmoid(u_hc) * hn, dim=1) * inv_hc
+        raw_moe = _int8_mm(hn_flat_b, hci_q, hci_s)
+
+        xb = x_moe.to(torch.bfloat16)
+        r_logits = torch.matmul(xb, router_w.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32)
+        probs = torch.softmax(r_logits, dim=-1)
+        top_w, top_idx = torch.topk(probs, top_k, dim=-1)
+        if norm_topk:
+            top_w = top_w / (torch.sum(top_w, dim=-1, keepdim=True) + 1e-20)
+
+        sh_act = F.silu(_int8_mm(xb, sh_gate_q, sh_gate_s)) * _int8_mm(xb, sh_up_q, sh_up_s)
+        sh_y = _int8_mm(sh_act.to(torch.bfloat16), sh_down_q, sh_down_s)
+        sg = (x_moe * sh_gate_w.to(torch.float32).unsqueeze(0)).sum(dim=-1)
+        sh_out = sh_y * torch.sigmoid(sg).unsqueeze(-1)
+        return x_moe, raw_moe, top_w, top_idx, sh_out
+
+    return _fn
+
+
+def qwen4_router_shared_fast(
+    h: torch.Tensor, layer: Any, cfg: Any
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    key = f"q4_rsh_{cfg.hc_count}_{cfg.hidden_size}_{cfg.num_experts_per_tok}_{int(cfg.norm_topk_prob)}"
+    fn = _get_compiled(
+        key,
+        _make_qwen4_router_shared_fn(cfg.hc_count, cfg.hidden_size, cfg.num_experts_per_tok, cfg.norm_topk_prob, cfg.rms_norm_eps),
+        h.device,
+    )
+    hcm = layer.hc_mlp
+    return fn(
+        h, hcm.hc_norm,
+        hcm.down.q, hcm.down.scale, hcm.up.q, hcm.up.scale, hcm.inject.q, hcm.inject.scale,
+        layer.router_w,
+        layer.sh_gate.q, layer.sh_gate.scale,
+        layer.sh_up.q, layer.sh_up.scale,
+        layer.sh_down.q, layer.sh_down.scale,
+        layer.sh_gate_w,
+    )
+
+
+def _make_qwen4_hc_inject_fn(hc: int) -> Callable:
+    inv_hc = 1.0 / float(hc)
+
+    def _fn(h: torch.Tensor, routed: torch.Tensor, sh_out: torch.Tensor, raw: torch.Tensor) -> torch.Tensor:
+        wgt = 2.0 * torch.sigmoid(raw * inv_hc)
+        return h + (routed + sh_out).unsqueeze(1) * wgt.unsqueeze(-1)
+
+    return _fn
+
+
+def qwen4_hc_inject_fast(
+    h: torch.Tensor, routed: torch.Tensor, sh_out: torch.Tensor, raw: torch.Tensor, hc: int
+) -> torch.Tensor:
+    fn = _get_compiled(f"q4_hci_{hc}", _make_qwen4_hc_inject_fn(hc), h.device)
+    return fn(h, routed, sh_out, raw)
+
+
+def _make_qwen4_full_attn_pre_fn(
+    hc: int, D: int, n_head: int, n_kv: int, hd: int, n_rot: int, theta: float,
+    ix_h: int, ix_d: int, eps: float,
+) -> Callable:
+    inv_hc = 1.0 / float(hc)
+    half = n_rot // 2
+
+    def _int8_mm(x_b: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor) -> torch.Tensor:
+        return torch.matmul(x_b, w_q.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32) * w_s.to(torch.float32)
+
+    def _rms1p(v: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        return v * torch.rsqrt(torch.mean(v * v, dim=-1, keepdim=True) + eps) * (1.0 + w.to(torch.float32))
+
+    def _rope(v: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        a = v[..., :half]
+        b = v[..., half:n_rot]
+        return torch.cat([a * cos - b * sin, a * sin + b * cos, v[..., n_rot:]], dim=-1)
+
+    def _fn(
+        h: torch.Tensor, hc_norm: torch.Tensor,
+        hcd_q: torch.Tensor, hcd_s: torch.Tensor,
+        hcu_q: torch.Tensor, hcu_s: torch.Tensor,
+        hci_q: torch.Tensor, hci_s: torch.Tensor,
+        qp_q: torch.Tensor, qp_s: torch.Tensor,
+        kp_q: torch.Tensor, kp_s: torch.Tensor,
+        vp_q: torch.Tensor, vp_s: torch.Tensor,
+        q_norm: torch.Tensor, k_norm: torch.Tensor,
+        ix_q: torch.Tensor, ix_s: torch.Tensor,
+        ix_q_ln: torch.Tensor, ix_k_ln: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        T = h.shape[0]
+        hn = _rms1p(h, hc_norm.reshape(1, hc, D))
+        hn_flat_b = hn.reshape(T, hc * D).to(torch.bfloat16)
+        t_hc = F.silu(_int8_mm(hn_flat_b, hcd_q, hcd_s) * inv_hc)
+        u_hc = _int8_mm(t_hc.to(torch.bfloat16), hcu_q, hcu_s).reshape(T, hc, D)
+        xb = (torch.sum(torch.sigmoid(u_hc) * hn, dim=1) * inv_hc).to(torch.bfloat16)
+        raw = _int8_mm(hn_flat_b, hci_q, hci_s)
+
+        qg = _int8_mm(xb, qp_q, qp_s).reshape(T, n_head, 2, hd)
+        q_raw, gate_a = qg[:, :, 0, :], qg[:, :, 1, :]
+        k_raw = _int8_mm(xb, kp_q, kp_s).reshape(T, n_kv, hd)
+        v_raw = _int8_mm(xb, vp_q, vp_s).reshape(T, n_kv, hd)
+
+        idx = torch.arange(0, n_rot, 2, dtype=torch.float32, device=h.device)
+        freqs = 1.0 / (theta ** (idx / float(n_rot)))
+        ang = positions.to(torch.float32).unsqueeze(-1) * freqs.unsqueeze(0)
+        cos = torch.cos(ang).unsqueeze(1)
+        sin = torch.sin(ang).unsqueeze(1)
+
+        q = _rope(_rms1p(q_raw, q_norm.reshape(1, 1, hd)), cos, sin)
+        k = _rope(_rms1p(k_raw, k_norm.reshape(1, 1, hd)), cos, sin)
+
+        ix_qk = _int8_mm(xb, ix_q, ix_s)
+        ix_q_out = _rope(_rms1p(ix_qk[:, : ix_h * ix_d].reshape(T, ix_h, ix_d), ix_q_ln.reshape(1, 1, ix_d)), cos, sin)
+        ix_k_out = _rope(_rms1p(ix_qk[:, ix_h * ix_d :].reshape(T, 1, ix_d), ix_k_ln.reshape(1, 1, ix_d)), cos, sin)[:, 0, :]
+        return raw, q, k, v_raw, gate_a, ix_q_out, ix_k_out
+
+    return _fn
+
+
+def qwen4_full_attn_pre_fast(
+    h: torch.Tensor, layer: Any, positions: torch.Tensor, cfg: Any
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    key = f"q4_fapre_{cfg.hc_count}_{cfg.hidden_size}_{cfg.num_attention_heads}_{cfg.num_key_value_heads}_{cfg.head_dim}_{cfg.n_rot}"
+    fn = _get_compiled(
+        key,
+        _make_qwen4_full_attn_pre_fn(
+            cfg.hc_count, cfg.hidden_size, cfg.num_attention_heads, cfg.num_key_value_heads,
+            cfg.head_dim, cfg.n_rot, cfg.rope_theta, cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.rms_norm_eps,
+        ),
+        h.device,
+    )
+    hca = layer.hc_attn
+    return fn(
+        h, hca.hc_norm,
+        hca.down.q, hca.down.scale, hca.up.q, hca.up.scale, hca.inject.q, hca.inject.scale,
+        layer.q_proj.q, layer.q_proj.scale, layer.k_proj.q, layer.k_proj.scale, layer.v_proj.q, layer.v_proj.scale,
+        layer.q_norm, layer.k_norm,
+        layer.ix_qk_proj.q, layer.ix_qk_proj.scale, layer.ix_q_ln, layer.ix_k_ln,
+        positions,
+    )
+
+
+def _make_qwen4_full_attn_post_fn(hc: int, n_head: int, hd: int) -> Callable:
+    inv_hc = 1.0 / float(hc)
+
+    def _fn(
+        h: torch.Tensor, attn_out: torch.Tensor, gate_a: torch.Tensor, raw: torch.Tensor,
+        o_q: torch.Tensor, o_s: torch.Tensor,
+    ) -> torch.Tensor:
+        T = attn_out.shape[0]
+        gated = (attn_out * torch.sigmoid(gate_a)).reshape(T, n_head * hd).to(torch.bfloat16)
+        y = torch.matmul(gated, o_q.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32) * o_s.to(torch.float32)
+        wgt = 2.0 * torch.sigmoid(raw * inv_hc)
+        return h + y.unsqueeze(1) * wgt.unsqueeze(-1)
+
+    return _fn
+
+
+def qwen4_full_attn_post_fast(
+    h: torch.Tensor, attn_out: torch.Tensor, gate_a: torch.Tensor, raw: torch.Tensor, layer: Any, cfg: Any
+) -> torch.Tensor:
+    key = f"q4_fapost_{cfg.hc_count}_{cfg.num_attention_heads}_{cfg.head_dim}"
+    fn = _get_compiled(key, _make_qwen4_full_attn_post_fn(cfg.hc_count, cfg.num_attention_heads, cfg.head_dim), h.device)
+    return fn(h, attn_out, gate_a, raw, layer.o_proj.q, layer.o_proj.scale)
+
+
+# ---------------------------------------------------------------------------
+# 16. Whole-block compiled Ling-3.2-Air Kernels (KDA + MLA + Group Router)
+# ---------------------------------------------------------------------------
+
+def _make_ling32_kda_pre_fn(H: int, hd: int, kda_lb: float, eps: float) -> Callable:
+    inv_sqrt_hd = 1.0 / math.sqrt(hd)
+
+    def _int8_mm(x_b: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor) -> torch.Tensor:
+        return torch.matmul(x_b, w_q.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32) * w_s.to(torch.float32)
+
+    def _conv4(x: torch.Tensor, w: torch.Tensor, hist: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        T = x.shape[0]
+        ext = torch.cat([hist, x.to(torch.float32)], dim=0)
+        y = (
+            ext[0:T] * w[:, 0].unsqueeze(0)
+            + ext[1 : T + 1] * w[:, 1].unsqueeze(0)
+            + ext[2 : T + 2] * w[:, 2].unsqueeze(0)
+            + ext[3 : T + 3] * w[:, 3].unsqueeze(0)
+        )
+        return F.silu(y), ext
+
+    def _fn(
+        x: torch.Tensor, in_ln: torch.Tensor,
+        wq_q: torch.Tensor, wq_s: torch.Tensor,
+        wk_q: torch.Tensor, wk_s: torch.Tensor,
+        wv_q: torch.Tensor, wv_s: torch.Tensor,
+        wf_q: torch.Tensor, wf_s: torch.Tensor,
+        wg_q: torch.Tensor, wg_s: torch.Tensor,
+        b_proj: torch.Tensor,
+        qc_w: torch.Tensor, kc_w: torch.Tensor, vc_w: torch.Tensor,
+        q_hist: torch.Tensor, k_hist: torch.Tensor, v_hist: torch.Tensor,
+        A_log: torch.Tensor, dt_bias: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        T = x.shape[0]
+        hb = (x * torch.rsqrt(torch.mean(x * x, dim=-1, keepdim=True) + eps) * in_ln.to(torch.float32)).to(torch.bfloat16)
+        q_c, q_ext = _conv4(_int8_mm(hb, wq_q, wq_s), qc_w, q_hist)
+        k_c, k_ext = _conv4(_int8_mm(hb, wk_q, wk_s), kc_w, k_hist)
+        v_c, v_ext = _conv4(_int8_mm(hb, wv_q, wv_s), vc_w, v_hist)
+        f_raw = _int8_mm(hb, wf_q, wf_s)
+        g_raw = _int8_mm(hb, wg_q, wg_s)
+        beta_raw = torch.matmul(hb, b_proj.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32)
+
+        q = q_c.reshape(T, H, hd)
+        q = q * torch.rsqrt(torch.sum(q * q, dim=-1, keepdim=True) + 1e-6) * inv_sqrt_hd
+        k = k_c.reshape(T, H, hd)
+        k = k * torch.rsqrt(torch.sum(k * k, dim=-1, keepdim=True) + 1e-6)
+        v = v_c.reshape(T, H, hd)
+        decay = torch.exp(kda_lb * torch.sigmoid(torch.exp(A_log).reshape(1, H, 1) * (f_raw.reshape(T, H, hd) + dt_bias.reshape(1, H, hd))))
+        beta = torch.sigmoid(beta_raw)
+        return q, k, v, decay, beta, g_raw, q_ext, k_ext, v_ext
+
+    return _fn
+
+
+def _make_ling32_kda_post_fn(H: int, hd: int, eps: float) -> Callable:
+    def _fn(
+        x: torch.Tensor, o: torch.Tensor, g_raw: torch.Tensor, o_norm: torch.Tensor,
+        wo_q: torch.Tensor, wo_s: torch.Tensor,
+    ) -> torch.Tensor:
+        T = o.shape[0]
+        o_n = o * torch.rsqrt(torch.mean(o * o, dim=-1, keepdim=True) + eps) * o_norm.reshape(1, 1, hd)
+        y = (o_n * torch.sigmoid(g_raw.reshape(T, H, hd))).reshape(T, H * hd).to(torch.bfloat16)
+        return x + torch.matmul(y, wo_q.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32) * wo_s.to(torch.float32)
+
+    return _fn
+
+
+def ling32_kda_block_fast(
+    x: torch.Tensor, layer: Any, q_hist: torch.Tensor, k_hist: torch.Tensor, v_hist: torch.Tensor,
+    S: torch.Tensor, cfg: Any, *, valid_len: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    m = layer.mods
+    H, hd = cfg.n_heads, cfg.head_dim
+    pre_fn = _get_compiled(
+        f"l32_kda_pre_{H}_{hd}_{cfg.kda_lower_bound:.3g}_{cfg.rms_eps:.2g}",
+        _make_ling32_kda_pre_fn(H, hd, cfg.kda_lower_bound, cfg.rms_eps),
+        x.device,
+    )
+    q, k, v, decay, beta, g_raw, q_ext, k_ext, v_ext = pre_fn(
+        x, layer.in_ln,
+        m["q_proj"].q, m["q_proj"].scale, m["k_proj"].q, m["k_proj"].scale,
+        m["v_proj"].q, m["v_proj"].scale, m["f_proj"].q, m["f_proj"].scale,
+        m["g_proj"].q, m["g_proj"].scale, layer.get_buffer("b_proj"),
+        layer.get_buffer("q_conv1d"), layer.get_buffer("k_conv1d"), layer.get_buffer("v_conv1d"),
+        q_hist, k_hist, v_hist, layer.get_buffer("A_log"), layer.get_buffer("dt_bias"),
+    )
+    T = int(x.shape[0])
+    if valid_len < T:
+        vm = torch.arange(T, device=x.device) < valid_len
+        decay = torch.where(vm[:, None, None], decay, torch.ones_like(decay))
+        beta = torch.where(vm.unsqueeze(-1), beta, torch.zeros_like(beta))
+    o, S_new = kda_recurrence_fast(q, k, v, decay, beta, S)
+    post_fn = _get_compiled(f"l32_kda_post_{H}_{hd}_{cfg.rms_eps:.2g}", _make_ling32_kda_post_fn(H, hd, cfg.rms_eps), x.device)
+    x_new = post_fn(x, o, g_raw, layer.get_buffer("o_norm"), m["o_proj"].q, m["o_proj"].scale)
+    return (
+        x_new,
+        q_ext[valid_len : valid_len + 3],
+        k_ext[valid_len : valid_len + 3],
+        v_ext[valid_len : valid_len + 3],
+        S_new,
+    )
+
+
+def _make_ling32_mla_pre_fn(H: int, nope: int, rope: int, kv_lora: int, theta: float, eps: float) -> Callable:
+    def _int8_mm(x_b: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor) -> torch.Tensor:
+        return torch.matmul(x_b, w_q.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32) * w_s.to(torch.float32)
+
+    def _rope(v: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        idx = torch.arange(0, rope, 2, dtype=torch.float32, device=v.device)
+        freqs = 1.0 / (theta ** (idx / float(rope)))
+        ang = positions.to(torch.float32).unsqueeze(-1) * freqs.unsqueeze(0)
+        cos, sin = torch.cos(ang), torch.sin(ang)
+        if v.ndim == 3:
+            cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
+        xe, xo = v[..., 0::2], v[..., 1::2]
+        return torch.stack([xe * cos - xo * sin, xo * cos + xe * sin], dim=-1).reshape_as(v)
+
+    def _fn(
+        x: torch.Tensor, in_ln: torch.Tensor,
+        qp_q: torch.Tensor, qp_s: torch.Tensor,
+        kva_q: torch.Tensor, kva_s: torch.Tensor,
+        kva_ln: torch.Tensor, wk_b: torch.Tensor, g_proj: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        T = x.shape[0]
+        hb = (x * torch.rsqrt(torch.mean(x * x, dim=-1, keepdim=True) + eps) * in_ln.to(torch.float32)).to(torch.bfloat16)
+        q = _int8_mm(hb, qp_q, qp_s).reshape(T, H, nope + rope)
+        q_abs = torch.einsum("thn,hnl->thl", q[:, :, :nope].to(torch.bfloat16), wk_b).to(torch.float32)
+        q_rope = _rope(q[:, :, nope:], positions)
+        kva = _int8_mm(hb, kva_q, kva_s)
+        c_raw = kva[:, :kv_lora]
+        c_kv = c_raw * torch.rsqrt(torch.mean(c_raw * c_raw, dim=-1, keepdim=True) + eps) * kva_ln.to(torch.float32)
+        k_rope = _rope(kva[:, kv_lora:], positions)
+        kv_row = torch.cat([c_kv, k_rope], dim=-1)
+        gate_logit = torch.matmul(hb, g_proj.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32)
+        return q_abs, q_rope, kv_row, gate_logit
+
+    return _fn
+
+
+def _make_ling32_mla_post_fn(H: int, nope: int, rope: int, kv_lora: int, vhead: int) -> Callable:
+    scale = 1.0 / math.sqrt(float(nope + rope))
+
+    def _fn(
+        x: torch.Tensor, q_abs: torch.Tensor, q_rope: torch.Tensor, gate_logit: torch.Tensor,
+        kv_cache: torch.Tensor, wv_b: torch.Tensor,
+        positions: torch.Tensor, slot_ids: torch.Tensor,
+        dn_q: torch.Tensor, dn_s: torch.Tensor,
+    ) -> torch.Tensor:
+        T = q_abs.shape[0]
+        c_all = kv_cache[:, :kv_lora].to(torch.bfloat16)
+        kr_all = kv_cache[:, kv_lora:].to(torch.bfloat16)
+        scores = (
+            torch.einsum("thl,sl->ths", q_abs.to(torch.bfloat16), c_all).to(torch.float32)
+            + torch.einsum("thr,sr->ths", q_rope.to(torch.bfloat16), kr_all).to(torch.float32)
+        ) * scale
+        causal = slot_ids.unsqueeze(0) <= positions.unsqueeze(1)
+        scores = torch.where(causal.unsqueeze(1), scores, torch.full_like(scores, -1e30))
+        probs = torch.softmax(scores, dim=-1)
+        ctx_lat = torch.einsum("ths,sl->thl", probs.to(torch.bfloat16), c_all)
+        attn_out = torch.einsum("thl,hvl->thv", ctx_lat, wv_b).to(torch.float32)
+        gated = (attn_out * torch.sigmoid(gate_logit).unsqueeze(-1)).reshape(T, H * vhead).to(torch.bfloat16)
+        return x + torch.matmul(gated, dn_q.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32) * dn_s.to(torch.float32)
+
+    return _fn
+
+
+def ling32_mla_pre_fast(
+    x: torch.Tensor, layer: Any, positions: torch.Tensor, cfg: Any
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    m = layer.mods
+    key = f"l32_mlapre_{cfg.n_heads}_{cfg.qk_nope_dim}_{cfg.qk_rope_dim}_{cfg.kv_lora_rank}_{cfg.rope_theta:.3g}"
+    fn = _get_compiled(
+        key,
+        _make_ling32_mla_pre_fn(cfg.n_heads, cfg.qk_nope_dim, cfg.qk_rope_dim, cfg.kv_lora_rank, cfg.rope_theta, cfg.rms_eps),
+        x.device,
+    )
+    return fn(
+        x, layer.in_ln, m["q_proj"].q, m["q_proj"].scale, m["kv_a_proj"].q, m["kv_a_proj"].scale,
+        layer.get_buffer("kva_ln"), layer.get_buffer("wk_b"), layer.get_buffer("g_proj"), positions,
+    )
+
+
+def ling32_mla_post_fast(
+    x: torch.Tensor, q_abs: torch.Tensor, q_rope: torch.Tensor, gate_logit: torch.Tensor,
+    kv_cache: torch.Tensor, positions: torch.Tensor, slot_ids: torch.Tensor, layer: Any, cfg: Any,
+) -> torch.Tensor:
+    m = layer.mods
+    key = f"l32_mlapost_{cfg.n_heads}_{cfg.kv_lora_rank}_{cfg.v_head_dim}_{kv_cache.shape[0]}"
+    fn = _get_compiled(
+        key,
+        _make_ling32_mla_post_fn(cfg.n_heads, cfg.qk_nope_dim, cfg.qk_rope_dim, cfg.kv_lora_rank, cfg.v_head_dim),
+        x.device,
+    )
+    return fn(
+        x, q_abs, q_rope, gate_logit, kv_cache, layer.get_buffer("wv_b"),
+        positions, slot_ids, m["dense"].q, m["dense"].scale,
+    )
+
+
+def _make_ling32_router_shared_fn(
+    n_experts: int, n_group: int, topk_group: int, top_k: int, routed_scale: float, sh_lim: float, eps: float
+) -> Callable:
+    E_g = n_experts // n_group
+
+    def _int8_mm(x_b: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor) -> torch.Tensor:
+        return torch.matmul(x_b, w_q.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32) * w_s.to(torch.float32)
+
+    def _fn(
+        x: torch.Tensor, post_ln: torch.Tensor, gate_w: torch.Tensor, gate_bias: torch.Tensor,
+        shg_q: torch.Tensor, shg_s: torch.Tensor,
+        shu_q: torch.Tensor, shu_s: torch.Tensor,
+        shd_q: torch.Tensor, shd_s: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        T = x.shape[0]
+        h2 = x * torch.rsqrt(torch.mean(x * x, dim=-1, keepdim=True) + eps) * post_ln.to(torch.float32)
+        h2b = h2.to(torch.bfloat16)
+        r_logits = torch.matmul(h2b, gate_w.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32)
+        sig = torch.sigmoid(r_logits)
+        sc = sig + gate_bias.unsqueeze(0)
+        sc_g = sc.reshape(T, n_group, E_g)
+        top2_g, _ = torch.topk(sc_g, 2, dim=-1)
+        _, top_g = torch.topk(top2_g.sum(dim=-1), topk_group, dim=-1)
+        g_mask = torch.zeros((T, n_group), dtype=torch.bool, device=x.device).scatter(1, top_g, True)
+        e_mask = g_mask.unsqueeze(-1).expand(T, n_group, E_g).reshape(T, n_experts)
+        sc_masked = torch.where(e_mask, sc, torch.full_like(sc, -1e30))
+        _, top_idx = torch.topk(sc_masked, top_k, dim=-1)
+        top_p = torch.gather(sig, -1, top_idx)
+        top_w = top_p * (routed_scale / (torch.sum(top_p, dim=-1, keepdim=True) + 1e-20))
+
+        sh_g = _int8_mm(h2b, shg_q, shg_s)
+        sh_u = _int8_mm(h2b, shu_q, shu_s)
+        if sh_lim > 0.0:
+            sh_g = torch.clamp(sh_g, max=sh_lim)
+            sh_u = torch.clamp(sh_u, min=-sh_lim, max=sh_lim)
+        sh_out = _int8_mm((F.silu(sh_g) * sh_u).to(torch.bfloat16), shd_q, shd_s)
+        return h2, top_idx, top_w, sh_out
+
+    return _fn
+
+
+def ling32_router_shared_fast(
+    x: torch.Tensor, layer: Any, cfg: Any, *, sh_lim: float
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    key = f"l32_rsh_{cfg.n_experts}_{cfg.n_group}_{cfg.topk_group}_{cfg.top_k}_{sh_lim:.2g}"
+    fn = _get_compiled(
+        key,
+        _make_ling32_router_shared_fn(cfg.n_experts, cfg.n_group, cfg.topk_group, cfg.top_k, cfg.routed_scale, sh_lim, cfg.rms_eps),
+        x.device,
+    )
+    m = layer.mods
+    return fn(
+        x, layer.post_ln, layer.get_buffer("gate_w"), layer.get_buffer("gate_bias"),
+        m["sh_gate"].q, m["sh_gate"].scale, m["sh_up"].q, m["sh_up"].scale, m["sh_down"].q, m["sh_down"].scale,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 17. Whole-block compiled Tencent Hy4-Flash Kernels (iHC + MLA + Router)
+# ---------------------------------------------------------------------------
+
+def _make_hy4_attn_pre_fn(
+    hc: int, D: int, NH: int, qk_nope: int, qk_rope: int, kv_lora: int, theta: float,
+    hc_mag: float, hc_eps: float, eps: float,
+) -> Callable:
+    qk_head = qk_nope + qk_rope
+
+    def _int8_mm(x_b: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor) -> torch.Tensor:
+        return torch.matmul(x_b, w_q.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32) * w_s.to(torch.float32)
+
+    def _rope(v: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        idx = torch.arange(0, qk_rope, 2, dtype=torch.float32, device=v.device)
+        freqs = 1.0 / (theta ** (idx / float(qk_rope)))
+        ang = positions.to(torch.float32).unsqueeze(-1) * freqs.unsqueeze(0)
+        cos, sin = torch.cos(ang), torch.sin(ang)
+        if v.ndim == 3:
+            cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
+        xe, xo = v[..., 0::2], v[..., 1::2]
+        return torch.stack([xe * cos - xo * sin, xo * cos + xe * sin], dim=-1).reshape_as(v)
+
+    def _fn(
+        x: torch.Tensor, hc_fn: torch.Tensor, hc_sc: torch.Tensor, hc_base: torch.Tensor, in_ln: torch.Tensor,
+        qa_q: torch.Tensor, qa_s: torch.Tensor, qa_ln: torch.Tensor,
+        qb_q: torch.Tensor, qb_s: torch.Tensor,
+        kva_q: torch.Tensor, kva_s: torch.Tensor, kva_ln: torch.Tensor,
+        wk_b: torch.Tensor, lg_q: torch.Tensor, lg_s: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        T = x.shape[0]
+        xf = x.reshape(T, hc * D)
+        fl = (xf * torch.rsqrt(torch.mean(xf * xf, dim=-1, keepdim=True) + eps)).to(torch.bfloat16)
+        mix = torch.matmul(fl, hc_fn.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32)
+        pre = torch.sigmoid(mix[:, :hc] * hc_sc[0] + hc_base[:hc].unsqueeze(0)) + hc_eps
+        post_a = hc_mag * torch.sigmoid(mix[:, hc:] * hc_sc[1] + hc_base[hc:].unsqueeze(0)) + hc_eps
+        cur_a = (pre.unsqueeze(-1) * x).sum(dim=1)
+        cur_an_b = (cur_a * torch.rsqrt(torch.mean(cur_a * cur_a, dim=-1, keepdim=True) + eps) * in_ln.to(torch.float32)).to(torch.bfloat16)
+
+        qr_raw = _int8_mm(cur_an_b, qa_q, qa_s)
+        qr_b = (qr_raw * torch.rsqrt(torch.mean(qr_raw * qr_raw, dim=-1, keepdim=True) + eps) * qa_ln.to(torch.float32)).to(torch.bfloat16)
+        q = _int8_mm(qr_b, qb_q, qb_s).reshape(T, NH, qk_head)
+        q_abs = torch.einsum("thn,hnl->thl", q[:, :, :qk_nope].to(torch.bfloat16), wk_b).to(torch.float32)
+        q_rope = _rope(q[:, :, qk_nope:], positions)
+
+        kva = _int8_mm(cur_an_b, kva_q, kva_s)
+        c_raw = kva[:, :kv_lora]
+        c_kv = c_raw * torch.rsqrt(torch.mean(c_raw * c_raw, dim=-1, keepdim=True) + eps) * kva_ln.to(torch.float32)
+        k_rope = _rope(kva[:, kv_lora:], positions)
+        kv_row = torch.cat([c_kv, k_rope], dim=-1)
+        gate = _int8_mm(cur_an_b, lg_q, lg_s)
+        return post_a, q_abs, q_rope, kv_row, gate
+
+    return _fn
+
+
+def _make_hy4_attn_post_fn(
+    NH: int, qk_head: int, kv_lora: int, v_head: int, is_swa: bool, eps: float
+) -> Callable:
+    scale = 1.0 / math.sqrt(float(qk_head))
+
+    def _fn(
+        x: torch.Tensor, post_a: torch.Tensor, q_abs: torch.Tensor, q_rope: torch.Tensor, gate: torch.Tensor,
+        kv_cache: torch.Tensor, wv_b: torch.Tensor, sinks: torch.Tensor,
+        positions: torch.Tensor, slot_ids: torch.Tensor,
+        wo_q: torch.Tensor, wo_s: torch.Tensor, post_proj_norm: torch.Tensor,
+    ) -> torch.Tensor:
+        T = q_abs.shape[0]
+        cap = kv_cache.shape[0]
+        c_all = kv_cache[:, :kv_lora].to(torch.bfloat16)
+        kr_all = kv_cache[:, kv_lora:].to(torch.bfloat16)
+        scores = (
+            torch.einsum("thl,sl->ths", q_abs.to(torch.bfloat16), c_all).to(torch.float32)
+            + torch.einsum("thr,sr->ths", q_rope.to(torch.bfloat16), kr_all).to(torch.float32)
+        ) * scale
+        if is_swa:
+            dist = (positions.unsqueeze(1) - slot_ids.unsqueeze(0)) % cap
+            key_pos = positions.unsqueeze(1) - dist
+            mask = (key_pos >= 0) & (dist < cap)
+        else:
+            mask = slot_ids.unsqueeze(0) <= positions.unsqueeze(1)
+        scores = torch.where(mask.unsqueeze(1), scores, torch.full_like(scores, -1e30))
+        s_exp = sinks.reshape(1, NH, 1).expand(T, NH, 1)
+        probs = torch.softmax(torch.cat([scores, s_exp], dim=-1), dim=-1)[..., :-1]
+        ctx_lat = torch.einsum("ths,sl->thl", probs.to(torch.bfloat16), c_all)
+        attn_out = torch.einsum("thl,hvl->thv", ctx_lat, wv_b).to(torch.float32).reshape(T, NH * v_head)
+        gated = (attn_out * torch.sigmoid(gate[:, : NH * v_head])).to(torch.bfloat16)
+        o = torch.matmul(gated, wo_q.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32) * wo_s.to(torch.float32)
+        sub_a = o * torch.rsqrt(torch.mean(o * o, dim=-1, keepdim=True) + eps) * post_proj_norm.to(torch.float32)
+        return x + sub_a.unsqueeze(1) * post_a.unsqueeze(-1)
+
+    return _fn
+
+
+def hy4_attn_pre_fast(
+    x: torch.Tensor, layer: Any, positions: torch.Tensor, cfg: Any
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    NH = cfg.heads_swa if layer.is_swa else cfg.heads_sparse
+    theta = cfg.theta_swa if layer.is_swa else cfg.theta_sparse
+    m = layer.mods
+    key = f"hy4_apre_{cfg.hc}_{cfg.hidden_size}_{NH}_{int(layer.is_swa)}"
+    fn = _get_compiled(
+        key,
+        _make_hy4_attn_pre_fn(
+            cfg.hc, cfg.hidden_size, NH, cfg.qk_nope, cfg.qk_rope, cfg.kv_lora, theta,
+            cfg.hc_mag, cfg.hc_eps, cfg.rms_eps,
+        ),
+        x.device,
+    )
+    return fn(
+        x, layer.get_buffer("hc_a_fn"), layer.get_buffer("hc_a_sc"), layer.get_buffer("hc_a_base"), layer.get_buffer("in_ln"),
+        m["q_a_proj"].q, m["q_a_proj"].scale, layer.get_buffer("q_a_ln"),
+        m["q_b_proj"].q, m["q_b_proj"].scale,
+        m["kv_a_proj"].q, m["kv_a_proj"].scale, layer.get_buffer("kv_a_ln"),
+        layer.get_buffer("wk_b"), m["linear_gate"].q, m["linear_gate"].scale,
+        positions,
+    )
+
+
+def hy4_attn_post_fast(
+    x: torch.Tensor, post_a: torch.Tensor, q_abs: torch.Tensor, q_rope: torch.Tensor, gate: torch.Tensor,
+    kv_cache: torch.Tensor, positions: torch.Tensor, slot_ids: torch.Tensor, layer: Any, cfg: Any,
+) -> torch.Tensor:
+    NH = cfg.heads_swa if layer.is_swa else cfg.heads_sparse
+    m = layer.mods
+    key = f"hy4_apost_{NH}_{cfg.kv_lora}_{cfg.v_head}_{int(layer.is_swa)}_{kv_cache.shape[0]}"
+    fn = _get_compiled(
+        key,
+        _make_hy4_attn_post_fn(NH, cfg.qk_head, cfg.kv_lora, cfg.v_head, layer.is_swa, cfg.rms_eps),
+        x.device,
+    )
+    return fn(
+        x, post_a, q_abs, q_rope, gate, kv_cache, layer.get_buffer("wv_b"), layer.get_buffer("sinks"),
+        positions, slot_ids, m["o_proj"].q, m["o_proj"].scale, layer.get_buffer("post_proj_norm"),
+    )
+
+
+def _make_hy4_router_shared_fn(
+    hc: int, D: int, top_k: int, routed_scale: float, hc_mag: float, hc_eps: float, eps: float
+) -> Callable:
+    def _int8_mm(x_b: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor) -> torch.Tensor:
+        return torch.matmul(x_b, w_q.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32) * w_s.to(torch.float32)
+
+    def _fn(
+        x: torch.Tensor, hc_fn: torch.Tensor, hc_sc: torch.Tensor, hc_base: torch.Tensor, post_ln: torch.Tensor,
+        gate_w: torch.Tensor, gate_bias: torch.Tensor,
+        rd_q: torch.Tensor, rd_s: torch.Tensor,
+        shg_q: torch.Tensor, shg_s: torch.Tensor,
+        shu_q: torch.Tensor, shu_s: torch.Tensor,
+        shd_q: torch.Tensor, shd_s: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        T = x.shape[0]
+        xf = x.reshape(T, hc * D)
+        fl = (xf * torch.rsqrt(torch.mean(xf * xf, dim=-1, keepdim=True) + eps)).to(torch.bfloat16)
+        mix = torch.matmul(fl, hc_fn.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32)
+        pre = torch.sigmoid(mix[:, :hc] * hc_sc[0] + hc_base[:hc].unsqueeze(0)) + hc_eps
+        post_m = hc_mag * torch.sigmoid(mix[:, hc:] * hc_sc[1] + hc_base[hc:].unsqueeze(0)) + hc_eps
+        cur_m = (pre.unsqueeze(-1) * x).sum(dim=1)
+        cur_mn_b = (cur_m * torch.rsqrt(torch.mean(cur_m * cur_m, dim=-1, keepdim=True) + eps) * post_ln.to(torch.float32)).to(torch.bfloat16)
+
+        r_logits = torch.matmul(cur_mn_b, gate_w.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32)
+        pr = torch.sigmoid(r_logits)
+        sel = pr + gate_bias.unsqueeze(0)
+        _, top_idx = torch.topk(sel, top_k, dim=-1)
+        top_p = torch.gather(pr, -1, top_idx)
+        top_w = top_p * (routed_scale / (torch.sum(top_p, dim=-1, keepdim=True) + 1e-20))
+        z = _int8_mm(cur_mn_b, rd_q, rd_s)
+        sh_out = _int8_mm((F.silu(_int8_mm(cur_mn_b, shg_q, shg_s)) * _int8_mm(cur_mn_b, shu_q, shu_s)).to(torch.bfloat16), shd_q, shd_s)
+        return post_m, top_idx, top_w, z, sh_out
+
+    return _fn
+
+
+def hy4_router_shared_fast(
+    x: torch.Tensor, layer: Any, cfg: Any
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    m = layer.mods
+    key = f"hy4_rsh_{cfg.hc}_{cfg.hidden_size}_{cfg.top_k}"
+    fn = _get_compiled(
+        key,
+        _make_hy4_router_shared_fn(cfg.hc, cfg.hidden_size, cfg.top_k, cfg.routed_scale, cfg.hc_mag, cfg.hc_eps, cfg.rms_eps),
+        x.device,
+    )
+    return fn(
+        x, layer.get_buffer("hc_m_fn"), layer.get_buffer("hc_m_sc"), layer.get_buffer("hc_m_base"), layer.get_buffer("post_ln"),
+        layer.get_buffer("gate_w"), layer.get_buffer("gate_bias"),
+        m["routed_down"].q, m["routed_down"].scale,
+        m["sh_gate"].q, m["sh_gate"].scale, m["sh_up"].q, m["sh_up"].scale, m["sh_down"].q, m["sh_down"].scale,
+    )
+
+
+def _make_hy4_moe_post_fn(eps: float) -> Callable:
+    def _fn(
+        x: torch.Tensor, post_m: torch.Tensor, z_out: torch.Tensor, sh_out: torch.Tensor,
+        ru_q: torch.Tensor, ru_s: torch.Tensor, combine_norm: torch.Tensor,
+    ) -> torch.Tensor:
+        routed = torch.matmul(z_out.to(torch.bfloat16), ru_q.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32) * ru_s.to(torch.float32)
+        tot = routed + sh_out
+        sub_m = tot * torch.rsqrt(torch.mean(tot * tot, dim=-1, keepdim=True) + eps) * combine_norm.to(torch.float32)
+        return x + sub_m.unsqueeze(1) * post_m.unsqueeze(-1)
+
+    return _fn
+
+
+def hy4_moe_post_fast(
+    x: torch.Tensor, post_m: torch.Tensor, z_out: torch.Tensor, sh_out: torch.Tensor, layer: Any, cfg: Any
+) -> torch.Tensor:
+    m = layer.mods
+    fn = _get_compiled(f"hy4_mpost_{cfg.rms_eps:.2g}", _make_hy4_moe_post_fn(cfg.rms_eps), x.device)
+    return fn(x, post_m, z_out, sh_out, m["routed_up"].q, m["routed_up"].scale, layer.get_buffer("combine_norm"))
+

@@ -606,7 +606,9 @@ class Qwen4Model(nn.Module):
     def create_cache(self, max_ctx: int = 4096) -> Qwen4Cache:
         return Qwen4Cache.create(self.cfg, max_ctx=max_ctx, device=self.device)
 
-    def _run_ple(self, layer: Qwen4LayerTrunk, h: torch.Tensor, ple_emb: torch.Tensor, cache: Qwen4Cache) -> torch.Tensor:
+    def _run_ple(
+        self, layer: Qwen4LayerTrunk, h: torch.Tensor, ple_emb: torch.Tensor, cache: Qwen4Cache, vlen: int
+    ) -> torch.Tensor:
         pl = layer.ple
         assert pl is not None
         cfg = self.cfg
@@ -631,11 +633,23 @@ class Qwen4Model(nn.Module):
         for j in range(K_c):
             start = j * dil
             acc = acc + ext[start : start + T] * pl.conv1d[:, j].unsqueeze(0)
-        cache.ple_hist = ext[T : T + H_len].clone()
+        cache.ple_hist = ext[vlen : vlen + H_len].clone()
         return h + gv + F.silu(acc).reshape(T, hc, D)
 
-    def _run_gdn(self, layer: Qwen4LayerTrunk, il: int, h: torch.Tensor, cache: Qwen4Cache) -> torch.Tensor:
+    def _run_gdn(
+        self, layer: Qwen4LayerTrunk, il: int, h: torch.Tensor, cache: Qwen4Cache, vlen: int
+    ) -> torch.Tensor:
         cfg = self.cfg
+        from siphon.kernels import is_fast_mode, qwen4_gdn_block_fast
+
+        if is_fast_mode() and self.device.type == "tpu":
+            h_new, new_conv, new_st = qwen4_gdn_block_fast(
+                h, layer, cache.gdn_conv[il], cache.gdn_state[il], cfg, valid_len=vlen
+            )
+            cache.gdn_conv[il] = new_conv
+            cache.gdn_state[il] = new_st
+            return h_new
+
         T = h.shape[0]
         hc, D = cfg.hc_count, cfg.hidden_size
         hk, hv, S = cfg.linear_num_key_heads, cfg.linear_num_value_heads, cfg.linear_key_head_dim
@@ -658,7 +672,7 @@ class Qwen4Model(nn.Module):
             + ext[2 : T + 2] * cw[:, 2].unsqueeze(0)
             + ext[3 : T + 3] * cw[:, 3].unsqueeze(0)
         )
-        cache.gdn_conv[il] = ext[T : T + 3].clone()
+        cache.gdn_conv[il] = ext[vlen : vlen + 3].clone()
         conv_act = F.silu(conv_out)
 
         q = conv_act[:, :qk_dim].reshape(T, hk, S)
@@ -683,27 +697,21 @@ class Qwen4Model(nn.Module):
 
         inv_sqrt_s = 1.0 / math.sqrt(S)
         st = cache.gdn_state[il]  # [hv, S_k, S_v]
-        from siphon.kernels import gdn_recurrence_fast, is_fast_mode
-
-        if is_fast_mode() and self.device.type == "tpu":
-            oc, st_t = gdn_recurrence_fast(q_exp, k_exp, v, log_g, beta, st.transpose(1, 2), inv_sqrt_s)
-            cache.gdn_state[il] = st_t.transpose(1, 2)
-        else:
-            g = torch.exp(log_g)  # [T, hv]
-            outs = []
-            for t in range(T):
-                qt = q_exp[t]  # [hv, S]
-                kt = k_exp[t]
-                vt = v[t]
-                gt = g[t]      # [hv]
-                bt = beta[t]
-                kv = (st * kt.unsqueeze(-1)).sum(dim=1)
-                delta = (vt - gt.unsqueeze(-1) * kv) * bt.unsqueeze(-1)
-                st = gt[:, None, None] * st + kt.unsqueeze(-1) * delta.unsqueeze(1)
-                ot = (st * qt.unsqueeze(-1)).sum(dim=1) * inv_sqrt_s
-                outs.append(ot)
-            cache.gdn_state[il] = st
-            oc = torch.stack(outs, dim=0)  # [T, hv, S]
+        g = torch.exp(log_g)  # [T, hv]
+        outs = []
+        for t in range(T):
+            qt = q_exp[t]  # [hv, S]
+            kt = k_exp[t]
+            vt = v[t]
+            gt = g[t]      # [hv]
+            bt = beta[t]
+            kv = (st * kt.unsqueeze(-1)).sum(dim=1)
+            delta = (vt - gt.unsqueeze(-1) * kv) * bt.unsqueeze(-1)
+            st = gt[:, None, None] * st + kt.unsqueeze(-1) * delta.unsqueeze(1)
+            ot = (st * qt.unsqueeze(-1)).sum(dim=1) * inv_sqrt_s
+            outs.append(ot)
+        cache.gdn_state[il] = st
+        oc = torch.stack(outs, dim=0)  # [T, hv, S]
 
         oc_norm = _rms_norm_plain(oc, layer.gdn_norm.reshape(1, 1, S), eps) * torch.sigmoid(z.reshape(T, hv, S))
         y = layer.out_proj(oc_norm.reshape(T, v_dim))
@@ -723,44 +731,55 @@ class Qwen4Model(nn.Module):
             cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.indexer_compress_ratio, cfg.indexer_budget
         )
 
-        x, raw = layer.hc_attn.read(h, hc, D, eps)
-        assert raw is not None
-        qg_proj = layer.q_proj(x).reshape(T, n_head, 2, hd)
-        q_raw = qg_proj[:, :, 0, :]
-        gate_a = qg_proj[:, :, 1, :]
-        k_raw = layer.k_proj(x).reshape(T, n_kv, hd)
-        v_raw = layer.v_proj(x).reshape(T, n_kv, hd)
+        from siphon.kernels import (
+            is_fast_mode,
+            qwen4_full_attn_post_fast,
+            qwen4_full_attn_pre_fast,
+            sdpa_gqa_cached_fast,
+        )
 
+        use_fast = is_fast_mode() and self.device.type == "tpu"
         positions = pos_start + torch.arange(T, dtype=torch.long, device=self.device)
-        q = _apply_partial_rope(_rms_norm_1pw(q_raw, layer.q_norm.reshape(1, 1, hd), eps), positions, n_rot, cfg.rope_theta)
-        k = _apply_partial_rope(_rms_norm_1pw(k_raw, layer.k_norm.reshape(1, 1, hd), eps), positions, n_rot, cfg.rope_theta)
+
+        if use_fast:
+            raw, q, k, v_raw, gate_a, ix_q, ix_k_cur = qwen4_full_attn_pre_fast(h, layer, positions, cfg)
+        else:
+            x, raw = layer.hc_attn.read(h, hc, D, eps)
+            assert raw is not None
+            qg_proj = layer.q_proj(x).reshape(T, n_head, 2, hd)
+            q_raw = qg_proj[:, :, 0, :]
+            gate_a = qg_proj[:, :, 1, :]
+            k_raw = layer.k_proj(x).reshape(T, n_kv, hd)
+            v_raw = layer.v_proj(x).reshape(T, n_kv, hd)
+
+            q = _apply_partial_rope(_rms_norm_1pw(q_raw, layer.q_norm.reshape(1, 1, hd), eps), positions, n_rot, cfg.rope_theta)
+            k = _apply_partial_rope(_rms_norm_1pw(k_raw, layer.k_norm.reshape(1, 1, hd), eps), positions, n_rot, cfg.rope_theta)
+
+            ix_qk = layer.ix_qk_proj(x)
+            ix_q = _apply_partial_rope(
+                _rms_norm_1pw(ix_qk[:, : ix_h * ix_d].reshape(T, ix_h, ix_d), layer.ix_q_ln.reshape(1, 1, ix_d), eps),
+                positions, n_rot, cfg.rope_theta,
+            )
+            ix_k_cur = _apply_partial_rope(
+                _rms_norm_1pw(ix_qk[:, ix_h * ix_d :].reshape(T, 1, ix_d), layer.ix_k_ln.reshape(1, 1, ix_d), eps),
+                positions, n_rot, cfg.rope_theta,
+            )[:, 0, :]
 
         kv_k = cache.kv_k[il]
         kv_v = cache.kv_v[il]
         kv_k[positions] = k.to(torch.float32)
         kv_v[positions] = v_raw.to(torch.float32)
-
-        ix_qk = layer.ix_qk_proj(x)
-        ix_q = _apply_partial_rope(
-            _rms_norm_1pw(ix_qk[:, : ix_h * ix_d].reshape(T, ix_h, ix_d), layer.ix_q_ln.reshape(1, 1, ix_d), eps),
-            positions, n_rot, cfg.rope_theta,
-        )
-        ix_k_cur = _apply_partial_rope(
-            _rms_norm_1pw(ix_qk[:, ix_h * ix_d :].reshape(T, 1, ix_d), layer.ix_k_ln.reshape(1, 1, ix_d), eps),
-            positions, n_rot, cfg.rope_theta,
-        )[:, 0, :]
         cache.ix_k[il][positions] = ix_k_cur
 
         kv_len = pos_start + T
         cap = kv_k.shape[0]
         slot_ids = cache.slot_ids
 
-        from siphon.kernels import is_fast_mode, sdpa_gqa_cached_fast
-
-        if kv_len <= ix_budget and is_fast_mode() and self.device.type == "tpu":
+        if kv_len <= ix_budget and use_fast:
             attn_out = sdpa_gqa_cached_fast(
                 q, kv_k, kv_v, positions, slot_ids, is_swa=False, scale=1.0 / math.sqrt(hd)
             ).reshape(T, n_head, hd)
+            return qwen4_full_attn_post_fast(h, attn_out, gate_a, raw, layer, cfg)
         else:
             causal = slot_ids.unsqueeze(0) <= positions.unsqueeze(1)
             if kv_len > ix_budget:
@@ -816,50 +835,62 @@ class Qwen4Model(nn.Module):
         token_ids: np.ndarray | Sequence[int],
         cache: Qwen4Cache,
         return_last_only: bool = True,
+        valid_len: Optional[int] = None,
     ) -> torch.Tensor:
         ids_list = [int(t) for t in token_ids]
         T = len(ids_list)
+        vlen = T if valid_len is None else int(valid_len)
         ids = torch.tensor(ids_list, dtype=torch.long, device=self.device)
         pos_start = cache.seq_len
         cfg = self.cfg
         hc, D = cfg.hc_count, cfg.hidden_size
 
+        from siphon.kernels import is_fast_mode, qwen4_hc_inject_fast, qwen4_router_shared_fast
+
+        use_fast = is_fast_mode() and self.device.type == "tpu"
+
         x0 = self.embed_q[ids].to(torch.float32) * self.embed_scale[ids].unsqueeze(-1)
         h = x0.unsqueeze(1).expand(T, hc, D).clone()
         record_layer("embed", h)
 
-        ple_emb_np, new_ple_ctx = self.ple_table.gather(ids_list, cache.ple_ctx)
+        ple_emb_np, new_ple_ctx = self.ple_table.gather(ids_list[:vlen], cache.ple_ctx)
+        if vlen < T:
+            pad_ple = np.zeros((T - vlen, cfg.ple_embed_dim), dtype=np.float32)
+            ple_emb_np = np.concatenate([ple_emb_np, pad_ple], axis=0)
         ple_emb = torch.from_numpy(ple_emb_np).to(device=self.device, dtype=torch.float32)
         cache.ple_ctx = new_ple_ctx
 
         for il in range(cfg.num_hidden_layers):
             layer: Qwen4LayerTrunk = self.layers[il]
             if layer.ple is not None:
-                h = self._run_ple(layer, h, ple_emb, cache)
+                h = self._run_ple(layer, h, ple_emb, cache, vlen)
             if layer.is_full:
                 h = self._run_full_attn(layer, il, h, cache, pos_start)
             else:
-                h = self._run_gdn(layer, il, h, cache)
+                h = self._run_gdn(layer, il, h, cache, vlen)
 
-            x_moe, raw_moe = layer.hc_mlp.read(h, hc, D, cfg.rms_norm_eps)
-            assert raw_moe is not None
-            r_logits = bf16_matmul_f32(x_moe, layer.router_w.t())
-            probs = torch.softmax(r_logits, dim=-1)
-            top_w, top_idx = torch.topk(probs, cfg.num_experts_per_tok, dim=-1)
-            if cfg.norm_topk_prob:
-                top_w = top_w / (torch.sum(top_w, dim=-1, keepdim=True) + 1e-20)
+            if use_fast:
+                x_moe, raw_moe, top_w, top_idx, sh_out = qwen4_router_shared_fast(h, layer, cfg)
+            else:
+                x_moe, raw_moe = layer.hc_mlp.read(h, hc, D, cfg.rms_norm_eps)
+                assert raw_moe is not None
+                r_logits = bf16_matmul_f32(x_moe, layer.router_w.t())
+                probs = torch.softmax(r_logits, dim=-1)
+                top_w, top_idx = torch.topk(probs, cfg.num_experts_per_tok, dim=-1)
+                if cfg.norm_topk_prob:
+                    top_w = top_w / (torch.sum(top_w, dim=-1, keepdim=True) + 1e-20)
 
-            sh_act = F.silu(layer.sh_gate(x_moe)) * layer.sh_up(x_moe)
-            sh_y = layer.sh_down(sh_act)
-            sg = (x_moe * layer.sh_gate_w.to(torch.float32).unsqueeze(0)).sum(dim=-1)
-            sh_out = sh_y * torch.sigmoid(sg).unsqueeze(-1)
+                sh_act = F.silu(layer.sh_gate(x_moe)) * layer.sh_up(x_moe)
+                sh_y = layer.sh_down(sh_act)
+                sg = (x_moe * layer.sh_gate_w.to(torch.float32).unsqueeze(0)).sum(dim=-1)
+                sh_out = sh_y * torch.sigmoid(sg).unsqueeze(-1)
 
-            top_idx_np = top_idx.cpu().numpy()
+            top_idx_np = top_idx[:vlen].cpu().numpy()
             layer_base = il * cfg.num_experts
             routed_parts = []
-            step_t = max(1, min(T, max(1, self.expert_pool.hbm_slots // cfg.num_experts_per_tok)))
-            for t0 in range(0, T, step_t):
-                t1 = min(T, t0 + step_t)
+            step_t = max(1, min(vlen, max(1, self.expert_pool.hbm_slots // cfg.num_experts_per_tok)))
+            for t0 in range(0, vlen, step_t):
+                t1 = min(vlen, t0 + step_t)
                 sub_idx = top_idx_np[t0:t1]
                 flat_gids = [layer_base + int(e) for e in sub_idx.reshape(-1)]
                 flat_slots = self.expert_pool.ensure_resident_batch(flat_gids)
@@ -869,11 +900,17 @@ class Qwen4Model(nn.Module):
                 ]
                 routed_parts.append(self._eval_moe_tokens(x_moe[t0:t1], slot_mat, top_w[t0:t1]))
             routed = routed_parts[0] if len(routed_parts) == 1 else torch.cat(routed_parts, dim=0)
-            h = _hc_inject(h, routed + sh_out, raw_moe, hc)
+            if vlen < T:
+                pad_z = torch.zeros((T - vlen, D), dtype=routed.dtype, device=self.device)
+                routed = torch.cat([routed, pad_z], dim=0)
+            if use_fast:
+                h = qwen4_hc_inject_fast(h, routed, sh_out, raw_moe, hc)
+            else:
+                h = _hc_inject(h, routed + sh_out, raw_moe, hc)
             record_layer(f"layer.{il:02d}", h)
 
-        cache.seq_len += T
-        h_sel = h[-1:] if return_last_only else h
+        cache.seq_len += vlen
+        h_sel = h[vlen - 1 : vlen] if return_last_only else h[:vlen]
         x_final, _ = self.final_mixer.read(h_sel, hc, D, cfg.rms_norm_eps)
         return self.lm_head(x_final)
 

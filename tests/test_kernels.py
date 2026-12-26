@@ -230,3 +230,208 @@ def test_sdpa_gqa_cached_fast_matches_reference(is_swa: bool):
     )
     sync_device(dev)
     assert (out.cpu() - ref).abs().max().item() < 0.05
+
+
+def test_pure_i32_fp4_fp8_ue8m0_exact_tables():
+    from siphon.kernels import _e2m1_i32_to_bf16, _e4m3_i32_to_bf16, _ue8m0_i32_to_bf16
+    from siphon.quant import E2M1_TABLE_NP, E4M3_TABLE_NP, UE8M0_TABLE_NP
+
+    dev = get_device(prefer_tpu=True)
+    n16 = torch.arange(16, dtype=torch.int32, device=dev)
+    b256 = torch.arange(256, dtype=torch.int32, device=dev)
+
+    e2m1 = _e2m1_i32_to_bf16(n16).to(torch.float32).cpu().numpy()
+    assert np.allclose(e2m1, E2M1_TABLE_NP, atol=0.0, rtol=0.0)
+
+    e4m3 = _e4m3_i32_to_bf16(b256).to(torch.float32).cpu().numpy()
+    e4m3_ref = torch.from_numpy(E4M3_TABLE_NP).to(torch.bfloat16).to(torch.float32).numpy()
+    assert np.allclose(e4m3, e4m3_ref, atol=0.0, rtol=0.0)
+
+    ue8m0 = _ue8m0_i32_to_bf16(b256).to(torch.float32).cpu().numpy()
+    ue8m0_ref = torch.from_numpy(UE8M0_TABLE_NP).to(torch.bfloat16).to(torch.float32).numpy()
+    assert np.allclose(ue8m0, ue8m0_ref, atol=0.0, rtol=0.0)
+
+
+def test_nvfp4_mxfp8_mxfp4_moe_kernels_match_reference():
+    from siphon.kernels import (
+        _clamped_relu2_f32,
+        _situ_f32,
+        eval_mxfp4_experts_decode_fast,
+        eval_mxfp4_moe_ragged,
+        eval_mxfp8_experts_decode_fast,
+        eval_mxfp8_moe_ragged,
+        eval_nvfp4_experts_decode_fast,
+        eval_nvfp4_moe_ragged,
+    )
+    from siphon.quant import (
+        dequant_mxfp4_torch,
+        dequant_mxfp8_torch,
+        dequant_nvfp4_torch,
+        inkling2_expert_layout,
+        inkling2_mxfp8_expert_layout,
+        pack_inkling2_expert_mxfp8,
+        pack_inkling2_expert_nvfp4,
+        pack_pair_mxfp4,
+        pair_mxfp4_layout,
+        slice_blob_f32,
+    )
+
+    rng = np.random.default_rng(77)
+    dev = get_device(prefer_tpu=True)
+    D, I, E, T, K = 256, 128, 6, 8, 3
+    x_c = torch.from_numpy(rng.normal(0.0, 0.25, size=(T, D)).astype(np.float32))
+    slot_mat = [rng.choice(E, size=K, replace=False).tolist() for _ in range(T)]
+    w_c = torch.softmax(torch.from_numpy(rng.normal(0.0, 1.0, size=(T, K)).astype(np.float32)), dim=-1)
+
+    # 1. NVFP4 (Inkling-2 L0..19)
+    nv_lay = inkling2_expert_layout(D, I)
+    nv_blobs = np.empty((E, *nv_lay["slot_shape"]), dtype=np.int32)
+    for e in range(E):
+        nv_blobs[e] = pack_inkling2_expert_nvfp4(
+            rng.integers(0, 256, size=(2 * I, D // 2), dtype=np.uint8),
+            rng.integers(0x28, 0x48, size=(2 * I, D // 16), dtype=np.uint8),
+            0.05,
+            rng.integers(0, 256, size=(D, I // 2), dtype=np.uint8),
+            rng.integers(0x28, 0x48, size=(D, I // 16), dtype=np.uint8),
+            0.05,
+            nv_lay,
+        )
+    nv_pool_c = torch.from_numpy(nv_blobs)
+    nv_pool = nv_pool_c.to(dev)
+    ref_nv = torch.zeros_like(x_c)
+    for t in range(T):
+        for k in range(K):
+            b = fetch_single_blob(nv_pool_c, slot_mat[t][k])
+            hdr = slice_blob_f32(b, 0, 2)
+            w13 = dequant_nvfp4_torch(
+                slice_blob_u8(b, nv_lay["w13_p_off"], nv_lay["w13_p_bytes"]),
+                slice_blob_u8(b, nv_lay["w13_s_off"], nv_lay["w13_s_bytes"]),
+                hdr[0], 2 * I, D,
+            ).to(torch.float32)
+            w2 = dequant_nvfp4_torch(
+                slice_blob_u8(b, nv_lay["w2_p_off"], nv_lay["w2_p_bytes"]),
+                slice_blob_u8(b, nv_lay["w2_s_off"], nv_lay["w2_s_bytes"]),
+                hdr[1], D, I,
+            ).to(torch.float32)
+            gu = x_c[t : t + 1] @ w13.T
+            act = _situ_f32(gu[:, 0::2], gu[:, 1::2], 4.0, 25.0)
+            ref_nv[t] += w_c[t, k] * (act @ w2.T).squeeze(0)
+    dec_nv = eval_nvfp4_experts_decode_fast(nv_pool, slot_mat[0], x_c[0].to(dev), w_c[0].to(dev), nv_lay, 4.0, 25.0)
+    sync_device(dev)
+    assert (dec_nv.cpu() - ref_nv[0]).abs().max().item() < 0.05
+    if HAS_TORCH_TPU:
+        rag_nv = eval_nvfp4_moe_ragged(nv_pool, x_c.to(dev), slot_mat, w_c.to(dev), nv_lay, 4.0, 25.0)
+        assert rag_nv is not None
+        sync_device(dev)
+        assert (rag_nv.cpu() - ref_nv).abs().max().item() < 0.05
+
+    # 2. MXFP8 (Inkling-2 L20..23)
+    mx8_lay = inkling2_mxfp8_expert_layout(D, I)
+    mx8_blobs = np.empty((E, *mx8_lay["slot_shape"]), dtype=np.int32)
+    for e in range(E):
+        mx8_blobs[e] = pack_inkling2_expert_mxfp8(
+            rng.integers(0, 256, size=(2 * I, D), dtype=np.uint8),
+            rng.integers(114, 119, size=(2 * I, D // 32), dtype=np.uint8),
+            rng.integers(0, 256, size=(D, I), dtype=np.uint8),
+            rng.integers(114, 119, size=(D, I // 32), dtype=np.uint8),
+            mx8_lay,
+        )
+    mx8_pool_c = torch.from_numpy(mx8_blobs)
+    mx8_pool = mx8_pool_c.to(dev)
+    ref_mx8 = torch.zeros_like(x_c)
+    for t in range(T):
+        for k in range(K):
+            b = fetch_single_blob(mx8_pool_c, slot_mat[t][k])
+            w13 = dequant_mxfp8_torch(
+                slice_blob_u8(b, mx8_lay["w13_w_off"], mx8_lay["w13_w_bytes"]),
+                slice_blob_u8(b, mx8_lay["w13_s_off"], mx8_lay["w13_s_bytes"]),
+                2 * I, D,
+            ).to(torch.float32)
+            w2 = dequant_mxfp8_torch(
+                slice_blob_u8(b, mx8_lay["w2_w_off"], mx8_lay["w2_w_bytes"]),
+                slice_blob_u8(b, mx8_lay["w2_s_off"], mx8_lay["w2_s_bytes"]),
+                D, I,
+            ).to(torch.float32)
+            gu = x_c[t : t + 1] @ w13.T
+            act = _situ_f32(gu[:, 0::2], gu[:, 1::2], 4.0, 25.0)
+            ref_mx8[t] += w_c[t, k] * (act @ w2.T).squeeze(0)
+    dec_mx8 = eval_mxfp8_experts_decode_fast(mx8_pool, slot_mat[0], x_c[0].to(dev), w_c[0].to(dev), mx8_lay, 4.0, 25.0)
+    sync_device(dev)
+    assert torch.allclose(dec_mx8.cpu(), ref_mx8[0], rtol=2e-2, atol=0.05)
+    if HAS_TORCH_TPU:
+        rag_mx8 = eval_mxfp8_moe_ragged(mx8_pool, x_c.to(dev), slot_mat, w_c.to(dev), mx8_lay, 4.0, 25.0)
+        assert rag_mx8 is not None
+        sync_device(dev)
+        assert torch.allclose(rag_mx8.cpu(), ref_mx8, rtol=2e-2, atol=0.05)
+
+    # 3. OCP MXFP4 (NemoChonk-Nano)
+    mx4_lay = pair_mxfp4_layout(I, D, D, I)
+    mx4_blobs = np.empty((E, *mx4_lay["slot_shape"]), dtype=np.int32)
+    for e in range(E):
+        mx4_blobs[e] = pack_pair_mxfp4(
+            rng.integers(0, 256, size=(I, D // 2), dtype=np.uint8),
+            rng.integers(118, 123, size=(I, D // 32), dtype=np.uint8),
+            rng.integers(0, 256, size=(D, I // 2), dtype=np.uint8),
+            rng.integers(118, 123, size=(D, I // 32), dtype=np.uint8),
+            mx4_lay,
+        )
+    mx4_pool_c = torch.from_numpy(mx4_blobs)
+    mx4_pool = mx4_pool_c.to(dev)
+    ref_mx4 = torch.zeros_like(x_c)
+    for t in range(T):
+        for k in range(K):
+            b = fetch_single_blob(mx4_pool_c, slot_mat[t][k])
+            w1 = dequant_mxfp4_torch(
+                slice_blob_u8(b, mx4_lay["w1_p_off"], mx4_lay["w1_p_bytes"]),
+                slice_blob_u8(b, mx4_lay["w1_s_off"], mx4_lay["w1_s_bytes"]),
+                I, D, split_half_nibbles=False,
+            ).to(torch.float32)
+            w2 = dequant_mxfp4_torch(
+                slice_blob_u8(b, mx4_lay["w2_p_off"], mx4_lay["w2_p_bytes"]),
+                slice_blob_u8(b, mx4_lay["w2_s_off"], mx4_lay["w2_s_bytes"]),
+                D, I, split_half_nibbles=False,
+            ).to(torch.float32)
+            act = _clamped_relu2_f32(x_c[t : t + 1] @ w1.T, 16.0)
+            ref_mx4[t] += w_c[t, k] * (act @ w2.T).squeeze(0)
+    dec_mx4 = eval_mxfp4_experts_decode_fast(mx4_pool, slot_mat[0], x_c[0].to(dev), w_c[0].to(dev), mx4_lay, 16.0)
+    sync_device(dev)
+    assert torch.allclose(dec_mx4.cpu(), ref_mx4[0], rtol=2e-2, atol=0.05)
+    if HAS_TORCH_TPU:
+        rag_mx4 = eval_mxfp4_moe_ragged(mx4_pool, x_c.to(dev), slot_mat, w_c.to(dev), mx4_lay, 16.0)
+        assert rag_mx4 is not None
+        sync_device(dev)
+        assert torch.allclose(rag_mx4.cpu(), ref_mx4, rtol=2e-2, atol=0.05)
+
+
+@pytest.mark.parametrize("T,vlen", [(1, 1), (7, 7), (16, 11), (20, 20)])
+def test_gdp_recurrence_fast_matches_sequential(T: int, vlen: int):
+    from siphon.kernels import gdp_recurrence_fast
+
+    torch.manual_seed(91 + T)
+    dev = get_device(prefer_tpu=True)
+    H, dk, dv, n_hh = 4, 32, 16, 3
+    q = F.normalize(torch.randn(T, H, dk), dim=-1) / math.sqrt(dk)
+    k = F.normalize(torch.randn(T, H, n_hh, dk), dim=-1)
+    v = torch.randn(T, H, n_hh, dv) * 0.25
+    decay = torch.sigmoid(torch.randn(T, H))
+    beta = torch.sigmoid(torch.randn(T, H, n_hh))
+    S0 = torch.randn(H, dv, dk) * 0.1
+
+    S_ref = S0.clone()
+    outs_ref = []
+    for t in range(vlen):
+        S_ref = S_ref * decay[t][:, None, None]
+        for hh in range(n_hh):
+            kt, vt, bt = k[t, :, hh, :], v[t, :, hh, :], beta[t, :, hh]
+            kv = (S_ref * kt.unsqueeze(1)).sum(dim=-1)
+            S_ref = S_ref + ((vt - kv) * bt.unsqueeze(-1)).unsqueeze(-1) * kt.unsqueeze(1)
+        outs_ref.append((S_ref * q[t].unsqueeze(1)).sum(dim=-1))
+    o_ref = torch.stack(outs_ref, dim=0)
+
+    o_fast, S_fast = gdp_recurrence_fast(
+        q.to(dev), k.to(dev), v.to(dev), decay.to(dev), beta.to(dev), S0.to(dev), valid_len=vlen
+    )
+    sync_device(dev)
+    assert (o_fast[:vlen].cpu() - o_ref).abs().max().item() < 1e-4
+    assert (S_fast.cpu() - S_ref).abs().max().item() < 1e-4
+

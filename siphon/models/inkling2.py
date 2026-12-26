@@ -282,6 +282,8 @@ class Inkling2Cache:
     v_hist: List[torch.Tensor]
     attn_hist: List[torch.Tensor]
     mlp_hist: List[torch.Tensor]
+    slot_ids_swa: torch.Tensor
+    slot_ids_full: torch.Tensor
     seq_len: int = 0
 
     @classmethod
@@ -317,6 +319,8 @@ class Inkling2Cache:
             v_hist=v_hist,
             attn_hist=attn_hist,
             mlp_hist=mlp_hist,
+            slot_ids_swa=torch.arange(cfg.sliding_window_size, dtype=torch.long, device=dev),
+            slot_ids_full=torch.arange(max_ctx, dtype=torch.long, device=dev),
             seq_len=0,
         )
 
@@ -376,7 +380,7 @@ class Inkling2Model(nn.Module):
         top_w: torch.Tensor,
         pool_kind: str,
     ) -> torch.Tensor:
-        """Fixed-chunk K-batched MoE evaluation (static XLA shapes, zero per-slot recompilation)."""
+        """Compiled pure-int32 NVFP4/MXFP8 MoE evaluation (Tokamax ragged_dot prefill + single-graph decode)."""
         T, D = mlp_in.shape
         K = self.cfg.num_experts_per_tok
         x_b_all = mlp_in.to(torch.float32)  # [T, D]
@@ -385,6 +389,39 @@ class Inkling2Model(nn.Module):
         lay = self.mxfp8_layout if is_mx8 else self.expert_layout
         assert lay is not None
         I = self.cfg.intermediate_size
+
+        from siphon.kernels import (
+            eval_mxfp8_experts_decode_fast,
+            eval_mxfp8_moe_ragged,
+            eval_nvfp4_experts_decode_fast,
+            eval_nvfp4_moe_ragged,
+            is_fast_mode,
+        )
+
+        if is_fast_mode() and self.device.type == "tpu":
+            if T == 1:
+                if is_mx8:
+                    return eval_mxfp8_experts_decode_fast(
+                        pool.hbm_pool, slot_mat[0], x_b_all[0], top_w_f[0], lay,
+                        self.cfg.situ_beta, self.cfg.situ_linear_bound,
+                    ).unsqueeze(0)
+                return eval_nvfp4_experts_decode_fast(
+                    pool.hbm_pool, slot_mat[0], x_b_all[0], top_w_f[0], lay,
+                    self.cfg.situ_beta, self.cfg.situ_linear_bound,
+                ).unsqueeze(0)
+            ragged_out = (
+                eval_mxfp8_moe_ragged(
+                    pool.hbm_pool, x_b_all, slot_mat, top_w_f, lay,
+                    self.cfg.situ_beta, self.cfg.situ_linear_bound,
+                )
+                if is_mx8
+                else eval_nvfp4_moe_ragged(
+                    pool.hbm_pool, x_b_all, slot_mat, top_w_f, lay,
+                    self.cfg.situ_beta, self.cfg.situ_linear_bound,
+                )
+            )
+            if ragged_out is not None:
+                return ragged_out
 
         def _run_chunk(slot_ids_k: List[int], w_kt: torch.Tensor) -> torch.Tensor:
             idx_t = torch.tensor(slot_ids_k, dtype=torch.long, device=self.device)
@@ -464,9 +501,34 @@ class Inkling2Model(nn.Module):
         cache: Inkling2Cache,
         visit: int,
         pos_start: int,
+        vlen: int,
     ) -> torch.Tensor:
         cfg = self.cfg
         T = in0.shape[0]
+        positions = pos_start + torch.arange(T, dtype=torch.long, device=self.device)
+        k_cache = cache.k_cache[visit]
+        v_cache = cache.v_cache[visit]
+        cap = k_cache.shape[0]
+
+        from siphon.kernels import inkling2_attn_post_fast, inkling2_attn_pre_fast, is_fast_mode
+
+        if is_fast_mode() and self.device.type == "tpu":
+            q_scaled, k, v, rel_logits, sinks, gate_a, kh_ext, vh_ext = inkling2_attn_pre_fast(
+                layer, in0, in1, in2, cache.k_hist[visit], cache.v_hist[visit], positions, cfg
+            )
+            cache.k_hist[visit] = kh_ext[vlen : vlen + 3]
+            cache.v_hist[visit] = vh_ext[vlen : vlen + 3]
+            write_slots = (positions % cap) if layer.is_swa else positions
+            k_cache[write_slots] = k.to(torch.float32)
+            v_cache[write_slots] = v.to(torch.float32)
+            slot_ids = cache.slot_ids_swa if layer.is_swa else cache.slot_ids_full
+            a_sconv, ah_ext = inkling2_attn_post_fast(
+                q_scaled, k_cache, v_cache, rel_logits, sinks, gate_a,
+                positions, slot_ids, layer, cache.attn_hist[visit], cfg,
+            )
+            cache.attn_hist[visit] = ah_ext[vlen : vlen + 3]
+            return a_sconv
+
         n_head, n_kv, hd = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim
         n_rep = n_head // n_kv
         d_rel, rel_ext = cfg.d_rel, cfg.rel_extent
@@ -497,8 +559,6 @@ class Inkling2Model(nn.Module):
         v = _rms_norm(v_sc.reshape(T, n_kv, hd), None, cfg.rms_norm_eps)
         rel_q = _l2_clip(rel_q_raw, r_sc, cfg.rel_l2_clip_threshold)
 
-        positions = pos_start + torch.arange(T, dtype=torch.long, device=self.device)
-
         if not layer.is_swa:
             r = torch.clamp((positions.to(torch.float32) + 1.0) / float(cfg.log_pos_n_floor), min=1.0)
             tau = 1.0 + cfg.log_pos_alpha * torch.log(r)  # [T]
@@ -512,9 +572,6 @@ class Inkling2Model(nn.Module):
             dim=-1,
         )
 
-        k_cache = cache.k_cache[visit]
-        v_cache = cache.v_cache[visit]
-        cap = k_cache.shape[0]
         q_scaled = q * inv_sqrt_hd
 
         if layer.is_swa:
@@ -522,7 +579,7 @@ class Inkling2Model(nn.Module):
             k_cache[write_slots] = k.to(torch.float32)
             v_cache[write_slots] = v.to(torch.float32)
 
-            slot_ids = torch.arange(cap, dtype=torch.long, device=self.device)
+            slot_ids = cache.slot_ids_swa
             dist = (positions.unsqueeze(1) - slot_ids.unsqueeze(0)) % cap
             key_pos = positions.unsqueeze(1) - dist
             valid = (key_pos >= 0) & (dist < cap)
@@ -531,7 +588,7 @@ class Inkling2Model(nn.Module):
             k_cache[positions] = k.to(torch.float32)
             v_cache[positions] = v.to(torch.float32)
 
-            key_pos = torch.arange(cap, dtype=torch.long, device=self.device).unsqueeze(0)
+            key_pos = cache.slot_ids_full.unsqueeze(0)
             dist = positions.unsqueeze(1) - key_pos
             valid = dist >= 0
             rel_idx = torch.clamp(dist, 0, rel_ext)
@@ -573,14 +630,30 @@ class Inkling2Model(nn.Module):
         token_ids: np.ndarray | Sequence[int],
         cache: Inkling2Cache,
         return_last_only: bool = True,
+        valid_len: Optional[int] = None,
     ) -> torch.Tensor:
         ids = torch.tensor([int(t) for t in token_ids], dtype=torch.long, device=self.device)
         T = int(ids.shape[0])
+        vlen = T if valid_len is None else int(valid_len)
         pos_start = cache.seq_len
         cfg = self.cfg
 
+        from siphon.kernels import (
+            bf16_linear_chunked_fast,
+            inkling2_attn_res_mix_fast,
+            inkling2_loop_ctrl_fast,
+            inkling2_mlp_post_fast,
+            inkling2_router_fast,
+            is_fast_mode,
+            rmsnorm_fast,
+        )
+
+        use_fast = is_fast_mode() and self.device.type == "tpu"
+        _mix = inkling2_attn_res_mix_fast if use_fast else _attn_res_mix
+        _rn = rmsnorm_fast if use_fast else _rms_norm
+
         raw_emb = self.embed_w[ids]
-        cur = _rms_norm(raw_emb, self.embed_norm_w, cfg.rms_norm_eps)
+        cur = _rn(raw_emb, self.embed_norm_w, cfg.rms_norm_eps)
         record_layer("embed", cur)
 
         blocks: List[torch.Tensor] = []
@@ -594,7 +667,7 @@ class Inkling2Model(nn.Module):
             # Depth mix (AttnRes)
             if ip > 0:
                 q_res = self.attn_res_attn_q[ip - 1]
-                mx = _attn_res_mix(blocks, cur, q_res, cfg.rms_norm_eps)
+                mx = _mix(blocks, cur, q_res, cfg.rms_norm_eps)
                 if layer.is_swa:
                     if mx.ndim == 3:
                         mx = mx[:, 0, :]
@@ -605,35 +678,40 @@ class Inkling2Model(nn.Module):
                 in0 = in1 = in2 = cur
 
             if msgs is not None:
-                in0 = _loop_control(
-                    in0, msgs[:, 0, :],
-                    layer.ctrl_attn.down_weight, layer.ctrl_attn.gain_weight, layer.ctrl_attn.forget_weight,
-                    cfg.rms_norm_eps,
-                )
-                in1 = _loop_control(
-                    in1, msgs[:, 1, :],
-                    layer.ctrl_k.down_weight, layer.ctrl_k.gain_weight, layer.ctrl_k.forget_weight,
-                    cfg.rms_norm_eps,
-                )
-                in2 = _loop_control(
-                    in2, msgs[:, 2, :],
-                    layer.ctrl_v.down_weight, layer.ctrl_v.gain_weight, layer.ctrl_v.forget_weight,
-                    cfg.rms_norm_eps,
-                )
+                if use_fast:
+                    in0 = inkling2_loop_ctrl_fast(in0, msgs[:, 0, :], layer.ctrl_attn, cfg.rms_norm_eps)
+                    in1 = inkling2_loop_ctrl_fast(in1, msgs[:, 1, :], layer.ctrl_k, cfg.rms_norm_eps)
+                    in2 = inkling2_loop_ctrl_fast(in2, msgs[:, 2, :], layer.ctrl_v, cfg.rms_norm_eps)
+                else:
+                    in0 = _loop_control(
+                        in0, msgs[:, 0, :],
+                        layer.ctrl_attn.down_weight, layer.ctrl_attn.gain_weight, layer.ctrl_attn.forget_weight,
+                        cfg.rms_norm_eps,
+                    )
+                    in1 = _loop_control(
+                        in1, msgs[:, 1, :],
+                        layer.ctrl_k.down_weight, layer.ctrl_k.gain_weight, layer.ctrl_k.forget_weight,
+                        cfg.rms_norm_eps,
+                    )
+                    in2 = _loop_control(
+                        in2, msgs[:, 2, :],
+                        layer.ctrl_v.down_weight, layer.ctrl_v.gain_weight, layer.ctrl_v.forget_weight,
+                        cfg.rms_norm_eps,
+                    )
 
             if layer.is_swa:
-                in0 = _rms_norm(in0, layer.attn_norm, cfg.rms_norm_eps)
+                in0 = _rn(in0, layer.attn_norm, cfg.rms_norm_eps)
                 if msgs is not None:
-                    in1 = _rms_norm(in1, layer.attn_norm, cfg.rms_norm_eps)
-                    in2 = _rms_norm(in2, layer.attn_norm, cfg.rms_norm_eps)
+                    in1 = _rn(in1, layer.attn_norm, cfg.rms_norm_eps)
+                    in2 = _rn(in2, layer.attn_norm, cfg.rms_norm_eps)
                 else:
                     in1 = in2 = in0
             else:
-                in0 = _rms_norm(in0, layer.q_input_norm, cfg.rms_norm_eps)
-                in1 = _rms_norm(in1, layer.k_input_norm, cfg.rms_norm_eps)
-                in2 = _rms_norm(in2, layer.v_input_norm, cfg.rms_norm_eps)
+                in0 = _rn(in0, layer.q_input_norm, cfg.rms_norm_eps)
+                in1 = _rn(in1, layer.k_input_norm, cfg.rms_norm_eps)
+                in2 = _rn(in2, layer.v_input_norm, cfg.rms_norm_eps)
 
-            a_sconv = self._run_attn(layer, in0, in1, in2, cache, visit, pos_start)
+            a_sconv = self._run_attn(layer, in0, in1, in2, cache, visit, pos_start, vlen)
 
             if ip % cfg.n_layers_per_attn_res_block == 0:
                 blocks.append(residual)
@@ -643,25 +721,33 @@ class Inkling2Model(nn.Module):
 
             # MoE sublayer
             residual = cur
-            mlp_in = _attn_res_mix(blocks, cur, self.attn_res_mlp_q[ip], cfg.rms_norm_eps)
+            mlp_in = _mix(blocks, cur, self.attn_res_mlp_q[ip], cfg.rms_norm_eps)
             if mlp_in.ndim == 3:
                 mlp_in = mlp_in[:, 0, :]
             if msgs is not None:
-                mlp_in = _loop_control(
-                    mlp_in, msgs[:, 3, :],
-                    layer.ctrl_mlp.down_weight, layer.ctrl_mlp.gain_weight, layer.ctrl_mlp.forget_weight,
-                    cfg.rms_norm_eps,
-                )
-            mlp_in = _rms_norm(mlp_in, layer.mlp_norm, cfg.rms_norm_eps)
+                if use_fast:
+                    mlp_in = inkling2_loop_ctrl_fast(mlp_in, msgs[:, 3, :], layer.ctrl_mlp, cfg.rms_norm_eps)
+                else:
+                    mlp_in = _loop_control(
+                        mlp_in, msgs[:, 3, :],
+                        layer.ctrl_mlp.down_weight, layer.ctrl_mlp.gain_weight, layer.ctrl_mlp.forget_weight,
+                        cfg.rms_norm_eps,
+                    )
 
-            # Router top-8 sigmoid + load-balance bias
-            r_logits = bf16_matmul_f32(mlp_in, layer.router_w.t())
-            probs = torch.sigmoid(r_logits)
-            scores = probs + layer.router_b.to(torch.float32).unsqueeze(0)
-            _, top_idx = torch.topk(scores, cfg.num_experts_per_tok, dim=-1)
-            top_p = torch.gather(probs, -1, top_idx)
-            top_w = top_p * (cfg.routed_scaling_factor / (torch.sum(top_p, dim=-1, keepdim=True) + 1e-20))
-            top_idx_np = top_idx.cpu().numpy()
+            if use_fast:
+                mlp_in, top_idx, top_w = inkling2_router_fast(
+                    mlp_in, layer, top_k=cfg.num_experts_per_tok,
+                    routed_scale=cfg.routed_scaling_factor, eps=cfg.rms_norm_eps,
+                )
+            else:
+                mlp_in = _rms_norm(mlp_in, layer.mlp_norm, cfg.rms_norm_eps)
+                r_logits = bf16_matmul_f32(mlp_in, layer.router_w.t())
+                probs = torch.sigmoid(r_logits)
+                scores = probs + layer.router_b.to(torch.float32).unsqueeze(0)
+                _, top_idx = torch.topk(scores, cfg.num_experts_per_tok, dim=-1)
+                top_p = torch.gather(probs, -1, top_idx)
+                top_w = top_p * (cfg.routed_scaling_factor / (torch.sum(top_p, dim=-1, keepdim=True) + 1e-20))
+            top_idx_np = top_idx[:vlen].cpu().numpy()
 
             pool_kind, pool_layer_idx = self.layer_expert_route[ip]
             active_pool = self.mxfp8_pool if pool_kind == "mxfp8" else self.expert_pool
@@ -670,9 +756,9 @@ class Inkling2Model(nn.Module):
 
             # Process in sub-chunks so all active experts fit HBM pool simultaneously
             moe_parts = []
-            step_t = max(1, min(T, max(1, active_pool.hbm_slots // cfg.num_experts_per_tok)))
-            for t0 in range(0, T, step_t):
-                t1 = min(T, t0 + step_t)
+            step_t = max(1, min(vlen, max(1, active_pool.hbm_slots // cfg.num_experts_per_tok)))
+            for t0 in range(0, vlen, step_t):
+                t1 = min(vlen, t0 + step_t)
                 sub_idx = top_idx_np[t0:t1]
                 flat_gids = [layer_base + int(e) for e in sub_idx.reshape(-1)]
                 flat_slots = active_pool.ensure_resident_batch(flat_gids)
@@ -684,10 +770,17 @@ class Inkling2Model(nn.Module):
                     self._eval_moe_tokens(mlp_in[t0:t1], active_pool, slot_mat, top_w[t0:t1], pool_kind)
                 )
             moe_out = moe_parts[0] if len(moe_parts) == 1 else torch.cat(moe_parts, dim=0)
+            if vlen < T:
+                pad_z = torch.zeros((T - vlen, cfg.hidden_size), dtype=moe_out.dtype, device=self.device)
+                moe_out = torch.cat([moe_out, pad_z], dim=0)
 
-            m_sconv, new_mh = _shortconv4_seq(moe_out, layer.mlp_sconv, cache.mlp_hist[visit])
-            cache.mlp_hist[visit] = new_mh
-            cur = residual.to(torch.float32) + m_sconv
+            if use_fast:
+                cur, mh_ext = inkling2_mlp_post_fast(residual, moe_out, layer.mlp_sconv, cache.mlp_hist[visit])
+                cache.mlp_hist[visit] = mh_ext[vlen : vlen + 3]
+            else:
+                m_sconv, new_mh = _shortconv4_seq(moe_out, layer.mlp_sconv, cache.mlp_hist[visit])
+                cache.mlp_hist[visit] = new_mh
+                cur = residual.to(torch.float32) + m_sconv
             record_layer(f"visit.{visit:02d}.layer.{ip:02d}", cur)
             visit += 1
             return cur
@@ -708,25 +801,28 @@ class Inkling2Model(nn.Module):
             for ip in range(cfg.core_start, cfg.core_end):
                 msgs = None
                 if p_idx > 0:
-                    msgs = _attn_res_mix(bank, bank_out, self.cross_pass_msg_q[ip], cfg.rms_norm_eps)
+                    msgs = _mix(bank, bank_out, self.cross_pass_msg_q[ip], cfg.rms_norm_eps)
                 run_visit(ip, msgs)
 
         # Coda: L18..23
         for ip in range(cfg.core_end, cfg.num_hidden_layers):
             run_visit(ip, None)
 
-        h_out = _attn_res_mix(blocks, cur, self.attn_res_out_q, cfg.rms_norm_eps)
+        h_out = _mix(blocks, cur, self.attn_res_out_q, cfg.rms_norm_eps)
         if h_out.ndim == 3:
             h_out = h_out[:, 0, :]
-        cache.seq_len += T
-        h_sel = h_out[-1:] if return_last_only else h_out
+        cache.seq_len += vlen
+        h_sel = h_out[vlen - 1 : vlen] if return_last_only else h_out[:vlen]
         hn = _rms_norm(h_sel, self.final_norm_w, cfg.rms_norm_eps)
-        z_parts = []
-        v_unpad = cfg.unpadded_vocab_size
-        for r0 in range(0, v_unpad, 32768):
-            r1 = min(v_unpad, r0 + 32768)
-            z_parts.append(bf16_matmul_f32(hn, self.unembed_w[r0:r1].t()))
-        z = torch.cat(z_parts, dim=-1)
+        if use_fast:
+            z = bf16_linear_chunked_fast(hn, self.unembed_w, out_limit=cfg.unpadded_vocab_size)
+        else:
+            z_parts = []
+            v_unpad = cfg.unpadded_vocab_size
+            for r0 in range(0, v_unpad, 32768):
+                r1 = min(v_unpad, r0 + 32768)
+                z_parts.append(bf16_matmul_f32(hn, self.unembed_w[r0:r1].t()))
+            z = torch.cat(z_parts, dim=-1)
         return cfg.logit_softcap * torch.tanh(z / cfg.logit_softcap)
 
     @classmethod
@@ -734,7 +830,7 @@ class Inkling2Model(nn.Module):
         cls,
         model_dir: str | Path,
         *,
-        hbm_expert_gb: float = 7.0,
+        hbm_expert_gb: float = 5.5,
         use_tpu_sync: bool = True,
         enable_shm: bool = False,
         device: Optional[torch.device] = None,

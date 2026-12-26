@@ -191,7 +191,8 @@ class Ling32Cache:
     kda_k_conv: List[Optional[torch.Tensor]]
     kda_v_conv: List[Optional[torch.Tensor]]
     kda_state: List[Optional[torch.Tensor]]
-    mla_kv: List[Optional[torch.Tensor]]  # [max_ctx, kv_lora + qk_rope] bf16
+    mla_kv: List[Optional[torch.Tensor]]  # [max_ctx, kv_lora + qk_rope]
+    slot_ids: torch.Tensor
     seq_len: int = 0
 
     @classmethod
@@ -209,7 +210,7 @@ class Ling32Cache:
                 kda_v.append(torch.zeros((3, C), dtype=torch.float32, device=dev))
                 kda_s.append(torch.zeros((cfg.n_heads, cfg.head_dim, cfg.head_dim), dtype=torch.float32, device=dev))
                 mla_kv.append(None)
-        return cls(max_ctx, kda_q, kda_k, kda_v, kda_s, mla_kv, 0)
+        return cls(max_ctx, kda_q, kda_k, kda_v, kda_s, mla_kv, torch.arange(max_ctx, dtype=torch.long, device=dev), 0)
 
 
 def _conv4_silu(x: torch.Tensor, w: torch.Tensor, hist: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -353,59 +354,98 @@ class Ling32Model(nn.Module):
 
     @torch.inference_mode()
     def forward(
-        self, token_ids: np.ndarray | Sequence[int], cache: Ling32Cache, return_last_only: bool = True
+        self,
+        token_ids: np.ndarray | Sequence[int],
+        cache: Ling32Cache,
+        return_last_only: bool = True,
+        valid_len: Optional[int] = None,
     ) -> torch.Tensor:
         ids = torch.tensor([int(t) for t in token_ids], dtype=torch.long, device=self.device)
         T = int(ids.shape[0])
+        vlen = T if valid_len is None else int(valid_len)
         pos_start = cache.seq_len
         cfg = self.cfg
+
+        from siphon.kernels import (
+            is_fast_mode,
+            ling32_kda_block_fast,
+            ling32_mla_post_fast,
+            ling32_mla_pre_fast,
+            ling32_router_shared_fast,
+        )
+
+        use_fast = is_fast_mode() and self.device.type == "tpu"
+        positions = pos_start + torch.arange(T, dtype=torch.long, device=self.device)
 
         x = self.embed_q[ids].to(torch.float32) * self.embed_scale[ids].unsqueeze(-1)
         record_layer("embed", x)
 
         for il, layer in enumerate(self.layers):
-            h = _rms_norm(x, layer.in_ln, cfg.rms_eps)
-            if layer.is_mla:
-                x = x + self._run_mla(layer, il, h, cache, pos_start)
+            if use_fast:
+                if layer.is_mla:
+                    q_abs, q_rope, kv_row, gate_logit = ling32_mla_pre_fast(x, layer, positions, cfg)
+                    kv_cache = cache.mla_kv[il]
+                    kv_cache[positions] = kv_row.to(torch.float32)
+                    x = ling32_mla_post_fast(
+                        x, q_abs, q_rope, gate_logit, kv_cache, positions, cache.slot_ids, layer, cfg
+                    )
+                else:
+                    x, cache.kda_q_conv[il], cache.kda_k_conv[il], cache.kda_v_conv[il], cache.kda_state[il] = (
+                        ling32_kda_block_fast(
+                            x, layer,
+                            cache.kda_q_conv[il], cache.kda_k_conv[il], cache.kda_v_conv[il],
+                            cache.kda_state[il], cfg, valid_len=vlen,
+                        )
+                    )
             else:
-                x = x + self._run_kda(layer, il, h, cache)
+                h = _rms_norm(x, layer.in_ln, cfg.rms_eps)
+                if layer.is_mla:
+                    x = x + self._run_mla(layer, il, h, cache, pos_start)
+                else:
+                    x = x + self._run_kda(layer, il, h, cache)
 
-            h2 = _rms_norm(x, layer.post_ln, cfg.rms_eps)
             if not layer.is_moe:
+                h2 = _rms_norm(x, layer.post_ln, cfg.rms_eps)
                 g = layer.mods["dense_gate"](h2)
                 u = layer.mods["dense_up"](h2)
                 x = x + layer.mods["dense_down"](_swiglu_lim(g, u, cfg.shared_limit(il)))
             else:
-                # Group-routed sigmoid MoE (n_group=8, topk_group=4, top-2 sum per group)
-                r_logits = bf16_matmul_f32(h2, layer.get_buffer("gate_w").t())
-                sig = torch.sigmoid(r_logits)
-                sc = sig + layer.get_buffer("gate_bias").unsqueeze(0)
-                E_g = cfg.n_experts // cfg.n_group
-                sc_g = sc.reshape(T, cfg.n_group, E_g)
-                top2_g, _ = torch.topk(sc_g, 2, dim=-1)
-                g_scores = top2_g.sum(dim=-1)  # [T, n_group]
-                _, top_g = torch.topk(g_scores, cfg.topk_group, dim=-1)
-                g_mask = torch.zeros((T, cfg.n_group), dtype=torch.bool, device=self.device)
-                g_mask.scatter_(1, top_g, True)
-                e_mask = g_mask.unsqueeze(-1).expand(T, cfg.n_group, E_g).reshape(T, cfg.n_experts)
-                sc_masked = torch.where(e_mask, sc, torch.full_like(sc, -1e30))
-                _, top_idx = torch.topk(sc_masked, cfg.top_k, dim=-1)
-                top_p = torch.gather(sig, -1, top_idx)
-                top_w = top_p * (cfg.routed_scale / (torch.sum(top_p, dim=-1, keepdim=True) + 1e-20))
+                if use_fast:
+                    h2, top_idx, top_w, sh_out = ling32_router_shared_fast(
+                        x, layer, cfg, sh_lim=cfg.shared_limit(il)
+                    )
+                else:
+                    h2 = _rms_norm(x, layer.post_ln, cfg.rms_eps)
+                    # Group-routed sigmoid MoE (n_group=8, topk_group=4, top-2 sum per group)
+                    r_logits = bf16_matmul_f32(h2, layer.get_buffer("gate_w").t())
+                    sig = torch.sigmoid(r_logits)
+                    sc = sig + layer.get_buffer("gate_bias").unsqueeze(0)
+                    E_g = cfg.n_experts // cfg.n_group
+                    sc_g = sc.reshape(T, cfg.n_group, E_g)
+                    top2_g, _ = torch.topk(sc_g, 2, dim=-1)
+                    g_scores = top2_g.sum(dim=-1)  # [T, n_group]
+                    _, top_g = torch.topk(g_scores, cfg.topk_group, dim=-1)
+                    g_mask = torch.zeros((T, cfg.n_group), dtype=torch.bool, device=self.device)
+                    g_mask.scatter_(1, top_g, True)
+                    e_mask = g_mask.unsqueeze(-1).expand(T, cfg.n_group, E_g).reshape(T, cfg.n_experts)
+                    sc_masked = torch.where(e_mask, sc, torch.full_like(sc, -1e30))
+                    _, top_idx = torch.topk(sc_masked, cfg.top_k, dim=-1)
+                    top_p = torch.gather(sig, -1, top_idx)
+                    top_w = top_p * (cfg.routed_scale / (torch.sum(top_p, dim=-1, keepdim=True) + 1e-20))
 
-                # Shared expert
-                sh_g = layer.mods["sh_gate"](h2)
-                sh_u = layer.mods["sh_up"](h2)
-                sh_out = layer.mods["sh_down"](_swiglu_lim(sh_g, sh_u, cfg.shared_limit(il)))
+                    # Shared expert
+                    sh_g = layer.mods["sh_gate"](h2)
+                    sh_u = layer.mods["sh_up"](h2)
+                    sh_out = layer.mods["sh_down"](_swiglu_lim(sh_g, sh_u, cfg.shared_limit(il)))
 
                 # Routed experts via 3-tier TpuSyncExpertPool
                 moe_idx = il - cfg.first_k_dense
                 layer_base = moe_idx * cfg.n_experts
-                top_idx_np = top_idx.cpu().numpy()
+                top_idx_np = top_idx[:vlen].cpu().numpy()
                 routed_parts = []
-                step_t = max(1, min(T, max(1, self.expert_pool.hbm_slots // cfg.top_k)))
-                for t0 in range(0, T, step_t):
-                    t1 = min(T, t0 + step_t)
+                step_t = max(1, min(vlen, max(1, self.expert_pool.hbm_slots // cfg.top_k)))
+                for t0 in range(0, vlen, step_t):
+                    t1 = min(vlen, t0 + step_t)
                     flat_gids = [layer_base + int(e) for e in top_idx_np[t0:t1].reshape(-1)]
                     flat_slots = self.expert_pool.ensure_resident_batch(flat_gids)
                     slot_mat = [
@@ -423,11 +463,14 @@ class Ling32Model(nn.Module):
                         )
                     )
                 routed = routed_parts[0] if len(routed_parts) == 1 else torch.cat(routed_parts, dim=0)
+                if vlen < T:
+                    pad_z = torch.zeros((T - vlen, cfg.hidden_size), dtype=routed.dtype, device=self.device)
+                    routed = torch.cat([routed, pad_z], dim=0)
                 x = x + routed + sh_out
             record_layer(f"layer.{il:02d}", x)
 
-        cache.seq_len += T
-        x_sel = x[-1:] if return_last_only else x
+        cache.seq_len += vlen
+        x_sel = x[vlen - 1 : vlen] if return_last_only else x[:vlen]
         return self.lm_head(_rms_norm(x_sel, self.final_norm, cfg.rms_eps))
 
     @classmethod
