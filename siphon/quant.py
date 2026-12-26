@@ -478,8 +478,47 @@ def _ue8m0_u8_to_bf16(u8: torch.Tensor) -> torch.Tensor:
 # NVFP4 (E2M1 nibbles + E4M3FN group-16 scales + outer scale) for Inkling-2-Mini
 # ---------------------------------------------------------------------------
 
-def inkling2_expert_layout(hidden_size: int, inter_size: int) -> dict:
-    """Compute exact 512-byte row-aligned byte offsets for one native NVFP4 Inkling-2-Mini expert blob."""
+def inkling2_expert_layout(hidden_size: int, inter_size: int, *, colmajor: bool = False) -> dict:
+    """Compute exact byte/row offsets for one native NVFP4 Inkling-2-Mini expert blob.
+
+    When `colmajor=True` (requires `2 * inter_size == hidden_size`, `hidden_size % 256 == 0`,
+    `inter_size % 128 == 0`), packs weights in TPU-v5e `(8, 128)` col-major `[cols // 8, D]`
+    order with slot_shape `(tot_r, D)` so Mosaic TPU Pallas VMEM-fused kernels can read
+    directly from `hbm_pool` with zero reshape or gather copy (~50x faster than `index_select`).
+    """
+    if colmajor:
+        D = hidden_size
+        I = inter_size
+        assert 2 * I == D and D % 256 == 0 and I % 128 == 0, (
+            f"colmajor NVFP4 requires 2*I==D, D%256==0, I%128==0; got D={D}, I={I}"
+        )
+        r = 0
+        hdr_r0 = r; hdr_nr = 8; r += hdr_nr
+        w13_p_r0 = r; w13_p_nr = D // 8; r += w13_p_nr
+        w13_s_r0 = r; w13_s_real = D // 64; w13_s_nr = align_up(w13_s_real, 8); r += w13_s_nr
+        w2_p_r0 = r; w2_p_nr = I // 8; r += w2_p_nr
+        w2_s_r0 = r; w2_s_real = I // 64; w2_s_nr = align_up(w2_s_real, 8); r += w2_s_nr
+        tot_r = align_up(r, 8)
+        return {
+            "colmajor": True,
+            "hdr_r0": hdr_r0,
+            "hdr_nr": hdr_nr,
+            "w13_p_r0": w13_p_r0,
+            "w13_p_nr": w13_p_nr,
+            "w13_s_r0": w13_s_r0,
+            "w13_s_real": w13_s_real,
+            "w13_s_nr": w13_s_nr,
+            "w2_p_r0": w2_p_r0,
+            "w2_p_nr": w2_p_nr,
+            "w2_s_r0": w2_s_r0,
+            "w2_s_real": w2_s_real,
+            "w2_s_nr": w2_s_nr,
+            "total_bytes": tot_r * D * 4,
+            "slot_shape": (tot_r, D),
+            "hidden_size": D,
+            "inter_size": I,
+        }
+
     hdr_bytes = 512
     w13_p_bytes = (2 * inter_size) * (hidden_size // 2)
     w13_s_bytes = (2 * inter_size) * (hidden_size // 16)
@@ -492,6 +531,7 @@ def inkling2_expert_layout(hidden_size: int, inter_size: int) -> dict:
     w2_s_off = off; off = align_up(off + w2_s_bytes, 512)
     rows, cols = slot_shape_for_bytes(off)
     return {
+        "colmajor": False,
         "hdr_bytes": hdr_bytes,
         "w13_p_off": w13_p_off,
         "w13_p_bytes": w13_p_bytes,
@@ -517,8 +557,28 @@ def pack_inkling2_expert_nvfp4(
     w2_outer: float,
     layout: dict,
 ) -> np.ndarray:
-    """Pack one native HF NVFP4 Inkling-2-Mini expert into int32 [slot_rows, 128]."""
+    """Pack one native HF NVFP4 Inkling-2-Mini expert into int32 [slot_rows, slot_cols]."""
     slot_rows, slot_cols = layout["slot_shape"]
+    if layout.get("colmajor", False):
+        D = layout["hidden_size"]
+        I = layout["inter_size"]
+        buf = np.zeros((slot_rows, slot_cols), dtype=np.int32)
+        buf[0, :] = np.float32(w13_outer).view(np.int32)
+        buf[1, :] = np.float32(w2_outer).view(np.int32)
+        buf[layout["w13_p_r0"] : layout["w13_p_r0"] + layout["w13_p_nr"], :] = (
+            np.ascontiguousarray(w13_packed_u8).view(np.int32).reshape(2 * I, D // 8).T
+        )
+        buf[layout["w13_s_r0"] : layout["w13_s_r0"] + layout["w13_s_real"], :] = (
+            np.ascontiguousarray(w13_scale_u8).view(np.int32).reshape(2 * I, D // 64).T
+        )
+        buf[layout["w2_p_r0"] : layout["w2_p_r0"] + layout["w2_p_nr"], :] = (
+            np.ascontiguousarray(w2_packed_u8).view(np.int32).reshape(D, I // 8).T
+        )
+        buf[layout["w2_s_r0"] : layout["w2_s_r0"] + layout["w2_s_real"], :] = (
+            np.ascontiguousarray(w2_scale_u8).view(np.int32).reshape(D, I // 64).T
+        )
+        return buf
+
     buf = np.zeros(slot_rows * slot_cols * 4, dtype=np.uint8)
     hdr = np.array([w13_outer, w2_outer, 0.0, 0.0], dtype=np.float32)
     buf[0:16] = hdr.view(np.uint8)
@@ -532,6 +592,46 @@ def pack_inkling2_expert_nvfp4(
         off = layout[key_off]
         buf[off : off + flat.size] = flat
     return buf.view(np.int32).reshape(slot_rows, slot_cols)
+
+
+def pack_inkling2_layer_nvfp4_batch(
+    w13_packed_u8: np.ndarray,
+    w13_scale_u8: np.ndarray,
+    w13_outer_arr: np.ndarray,
+    w2_packed_u8: np.ndarray,
+    w2_scale_u8: np.ndarray,
+    w2_outer_arr: np.ndarray,
+    layout: dict,
+) -> np.ndarray:
+    """Vectorized pack of [E, ...] NVFP4 Inkling-2-Mini experts into int32 [E, slot_rows, slot_cols]."""
+    E = int(w13_packed_u8.shape[0])
+    slot_rows, slot_cols = layout["slot_shape"]
+    if layout.get("colmajor", False):
+        D = layout["hidden_size"]
+        I = layout["inter_size"]
+        buf = np.zeros((E, slot_rows, slot_cols), dtype=np.int32)
+        buf[:, 0, :] = np.asarray(w13_outer_arr, dtype=np.float32).view(np.int32)[:, None]
+        buf[:, 1, :] = np.asarray(w2_outer_arr, dtype=np.float32).view(np.int32)[:, None]
+        buf[:, layout["w13_p_r0"] : layout["w13_p_r0"] + layout["w13_p_nr"], :] = np.transpose(
+            np.ascontiguousarray(w13_packed_u8).view(np.int32).reshape(E, 2 * I, D // 8), (0, 2, 1)
+        )
+        buf[:, layout["w13_s_r0"] : layout["w13_s_r0"] + layout["w13_s_real"], :] = np.transpose(
+            np.ascontiguousarray(w13_scale_u8).view(np.int32).reshape(E, 2 * I, D // 64), (0, 2, 1)
+        )
+        buf[:, layout["w2_p_r0"] : layout["w2_p_r0"] + layout["w2_p_nr"], :] = np.transpose(
+            np.ascontiguousarray(w2_packed_u8).view(np.int32).reshape(E, D, I // 8), (0, 2, 1)
+        )
+        buf[:, layout["w2_s_r0"] : layout["w2_s_r0"] + layout["w2_s_real"], :] = np.transpose(
+            np.ascontiguousarray(w2_scale_u8).view(np.int32).reshape(E, D, I // 64), (0, 2, 1)
+        )
+        return buf
+    out = np.empty((E, slot_rows, slot_cols), dtype=np.int32)
+    for e in range(E):
+        out[e] = pack_inkling2_expert_nvfp4(
+            w13_packed_u8[e], w13_scale_u8[e], float(w13_outer_arr[e]),
+            w2_packed_u8[e], w2_scale_u8[e], float(w2_outer_arr[e]), layout,
+        )
+    return out
 
 
 def dequant_nvfp4_torch(
@@ -556,8 +656,38 @@ def dequant_nvfp4_torch(
 # MXFP8 (FP8 E4M3FN weights + UE8M0 group-32 scales) for Inkling-2-Mini L20..23
 # ---------------------------------------------------------------------------
 
-def inkling2_mxfp8_expert_layout(hidden_size: int, inter_size: int) -> dict:
-    """Compute exact 512-byte row-aligned byte offsets for one native MXFP8 Inkling-2-Mini expert blob."""
+def inkling2_mxfp8_expert_layout(hidden_size: int, inter_size: int, *, colmajor: bool = False) -> dict:
+    """Compute exact byte/row offsets for one native MXFP8 Inkling-2-Mini expert blob."""
+    if colmajor:
+        D = hidden_size
+        I = inter_size
+        assert 2 * I == D and D % 256 == 0 and I % 128 == 0, (
+            f"colmajor MXFP8 requires 2*I==D, D%256==0, I%128==0; got D={D}, I={I}"
+        )
+        r = 0
+        w13_w_r0 = r; w13_w_nr = D // 4; r += w13_w_nr
+        w13_s_r0 = r; w13_s_real = D // 128; w13_s_nr = align_up(w13_s_real, 8); r += w13_s_nr
+        w2_w_r0 = r; w2_w_nr = I // 4; r += w2_w_nr
+        w2_s_r0 = r; w2_s_real = I // 128; w2_s_nr = align_up(w2_s_real, 8); r += w2_s_nr
+        tot_r = align_up(r, 8)
+        return {
+            "colmajor": True,
+            "w13_w_r0": w13_w_r0,
+            "w13_w_nr": w13_w_nr,
+            "w13_s_r0": w13_s_r0,
+            "w13_s_real": w13_s_real,
+            "w13_s_nr": w13_s_nr,
+            "w2_w_r0": w2_w_r0,
+            "w2_w_nr": w2_w_nr,
+            "w2_s_r0": w2_s_r0,
+            "w2_s_real": w2_s_real,
+            "w2_s_nr": w2_s_nr,
+            "total_bytes": tot_r * D * 4,
+            "slot_shape": (tot_r, D),
+            "hidden_size": D,
+            "inter_size": I,
+        }
+
     w13_w_bytes = (2 * inter_size) * hidden_size
     w13_s_bytes = (2 * inter_size) * (hidden_size // 32)
     w2_w_bytes = hidden_size * inter_size
@@ -569,6 +699,7 @@ def inkling2_mxfp8_expert_layout(hidden_size: int, inter_size: int) -> dict:
     w2_s_off = off; off = align_up(off + w2_s_bytes, 512)
     rows, cols = slot_shape_for_bytes(off)
     return {
+        "colmajor": False,
         "w13_w_off": w13_w_off,
         "w13_w_bytes": w13_w_bytes,
         "w13_s_off": w13_s_off,
@@ -591,8 +722,26 @@ def pack_inkling2_expert_mxfp8(
     w2_s_u8: np.ndarray,
     layout: dict,
 ) -> np.ndarray:
-    """Pack one native HF MXFP8 Inkling-2-Mini expert into int32 [slot_rows, 128]."""
+    """Pack one native HF MXFP8 Inkling-2-Mini expert into int32 [slot_rows, slot_cols]."""
     slot_rows, slot_cols = layout["slot_shape"]
+    if layout.get("colmajor", False):
+        D = layout["hidden_size"]
+        I = layout["inter_size"]
+        buf = np.zeros((slot_rows, slot_cols), dtype=np.int32)
+        buf[layout["w13_w_r0"] : layout["w13_w_r0"] + layout["w13_w_nr"], :] = (
+            np.ascontiguousarray(w13_w_u8).view(np.int32).reshape(2 * I, D // 4).T
+        )
+        buf[layout["w13_s_r0"] : layout["w13_s_r0"] + layout["w13_s_real"], :] = (
+            np.ascontiguousarray(w13_s_u8).view(np.int32).reshape(2 * I, D // 128).T
+        )
+        buf[layout["w2_w_r0"] : layout["w2_w_r0"] + layout["w2_w_nr"], :] = (
+            np.ascontiguousarray(w2_w_u8).view(np.int32).reshape(D, I // 4).T
+        )
+        buf[layout["w2_s_r0"] : layout["w2_s_r0"] + layout["w2_s_real"], :] = (
+            np.ascontiguousarray(w2_s_u8).view(np.int32).reshape(D, I // 128).T
+        )
+        return buf
+
     buf = np.zeros(slot_rows * slot_cols * 4, dtype=np.uint8)
     for key_off, arr in (
         ("w13_w_off", w13_w_u8),
@@ -604,6 +753,39 @@ def pack_inkling2_expert_mxfp8(
         off = layout[key_off]
         buf[off : off + flat.size] = flat
     return buf.view(np.int32).reshape(slot_rows, slot_cols)
+
+
+def pack_inkling2_layer_mxfp8_batch(
+    w13_w_u8: np.ndarray,
+    w13_s_u8: np.ndarray,
+    w2_w_u8: np.ndarray,
+    w2_s_u8: np.ndarray,
+    layout: dict,
+) -> np.ndarray:
+    """Vectorized pack of [E, ...] MXFP8 Inkling-2-Mini experts into int32 [E, slot_rows, slot_cols]."""
+    E = int(w13_w_u8.shape[0])
+    slot_rows, slot_cols = layout["slot_shape"]
+    if layout.get("colmajor", False):
+        D = layout["hidden_size"]
+        I = layout["inter_size"]
+        buf = np.zeros((E, slot_rows, slot_cols), dtype=np.int32)
+        buf[:, layout["w13_w_r0"] : layout["w13_w_r0"] + layout["w13_w_nr"], :] = np.transpose(
+            np.ascontiguousarray(w13_w_u8).view(np.int32).reshape(E, 2 * I, D // 4), (0, 2, 1)
+        )
+        buf[:, layout["w13_s_r0"] : layout["w13_s_r0"] + layout["w13_s_real"], :] = np.transpose(
+            np.ascontiguousarray(w13_s_u8).view(np.int32).reshape(E, 2 * I, D // 128), (0, 2, 1)
+        )
+        buf[:, layout["w2_w_r0"] : layout["w2_w_r0"] + layout["w2_w_nr"], :] = np.transpose(
+            np.ascontiguousarray(w2_w_u8).view(np.int32).reshape(E, D, I // 4), (0, 2, 1)
+        )
+        buf[:, layout["w2_s_r0"] : layout["w2_s_r0"] + layout["w2_s_real"], :] = np.transpose(
+            np.ascontiguousarray(w2_s_u8).view(np.int32).reshape(E, D, I // 128), (0, 2, 1)
+        )
+        return buf
+    out = np.empty((E, slot_rows, slot_cols), dtype=np.int32)
+    for e in range(E):
+        out[e] = pack_inkling2_expert_mxfp8(w13_w_u8[e], w13_s_u8[e], w2_w_u8[e], w2_s_u8[e], layout)
+    return out
 
 
 def dequant_mxfp8_torch(

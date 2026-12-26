@@ -68,6 +68,7 @@ Siphon defaults to `SIPHON_PRECISION=fast` (BF16 MXU matmuls with FP32 norms, ro
 Key optimizations in `siphon/kernels.py`, `siphon/tpu_sync_pool.py`, `siphon/quant.py`, and `siphon/engine.py`:
 
 - **Tokamax Pallas Mosaic TPU `ragged_dot`** (`tokamax.experimental.torch_tpu.ops.ragged_dot`, automatic fallback to `torch.tpu.ops.ragged_dot`): Groups routed MoE prefill tokens by active HBM expert slot across INT4-g64, NVFP4, MXFP8, and OCP MXFP4 models, eliminating ~16x wasted FLOPs and mid-layer TPU sync stalls.
+- **Mosaic TPU Pallas VMEM-fused col-major NVFP4/MXFP8 + pinned Core (`Inkling-2-Mini`)**: Packs experts in TPU v5e `(8, 128)` col-major layout with load-time DMA pre-tiling (`TpuSyncExpertPool._maybe_tile_for_dma`), dequantizes and executes `w13` / SITU / `w2` / `mlp_sconv` directly in VMEM via `torch.tpu.pallas.jax_op` without `index_select` HBM copies, and permanently pins all 1,536 3x-looped Core experts (`L6-L17`, 36/48 visits) in HBM prefix slots (`pinned_slots=1536`) for zero-D2H-sync single-graph whole-visit decode.
 - **Pure-`int32` zero-split dequant + matmul (INT4-g64, NVFP4, MXFP8, MXFP4)**: Unpacks 4-bit nibbles, FP8 E4M3FN weights/scales, UE8M0 scales, and BF16 scales using pure 32-bit `int32` shifts and same-width `view(float32)` in 8-way nibble-plane / 4-way byte-plane order, eliminating cross-bitwidth `.view(uint8)` / `.view(bfloat16)` `split_compiler` graph breaks and 64x TPU `(8, 128)` minor-dimension tile padding (`12.36 ms` -> `1.37 ms/slab`, 9x faster).
 - **Whole-block `torch.compile(backend="tpu")`**: Fuses full Attention/MLA/DSA blocks, GDN/GDP/KDA linear-attention blocks, Router+SharedExpert blocks, AttnRes depth mixing & loop controllers (Inkling-2-Mini), unrolled multi-slab FFN blocks (Gemma-4, Glimmer), 4-stream HC/iHC/mHC blocks (Qwen4, Qwen3.8, Hy4-Flash, DeepSeek-V4.1), and GLM-5.4 3D MLA `wk_b`/`wv_b` into compact XLA graphs.
 - **Chunkwise parallel WY-representation GDN & compiled GDP/KDA scans**: Replaces sequential Python token loops across Qwen3.6, Ornith-1.5, Qwen4, Qwen3.8, Mistral-5-NemoChonk-Nano (3-Householder GDP), and Ling-3.2-Air (KDA) with compiled chunked prefill and single-step decode graphs.
@@ -86,15 +87,15 @@ Measured on a single `v5litepod-1` chip (16 GiB HBM, `SIPHON_PRECISION=fast` wit
 
 | # | Model | Size (total / active, disk) | Architecture & tiering | Prefill | Decode | Notes / DMA telemetry |
 | -: | :--- | :--- | :--- | ---: | ---: | :--- |
-| 1 | **Ornith-1.5-35B-A3B** | 35B / 3B active (21 GB) | 40L GDN+MoE (Q4_K_M, Tier 1-2) | **96.77 tok/s** | **15.19 tok/s** | 93.0% HBM hit, 10.7 GB/s H2D |
-| 2 | **Qwen3.6-35B-A3B** | 35B / 3B active (21 GB) | 40L GDN+MoE (MXFP4, Tier 1-2) | **65.60 tok/s**\* | **14.20 tok/s**\* | 95.1% HBM hit |
-| 3 | **Gemma-4-31B-it** | 31B dense (18 GB) | 60L Dense 6-Slab GeGLU (Tier 1-2) | **79.52 tok/s** | **1.59 tok/s** | 19.2 GB/s async H2D |
-| 4 | **Meta-Muse-Glimmer-1.5-30B** | 30B dense (15 GB) | 52L Dense 6-Slab SwiGLU (Tier 1-2) | **83.66 tok/s** | **1.68 tok/s** | 20.5 GB/s async H2D (207t prompt) |
-| 5 | **Qwen4-35B-A3B** | 35B (+20B PLE) / 3B active (106 GB) | 40L HC+PLE+GDN MoE (Tier 1-2+PLE) | **65.77 tok/s** | **6.95 tok/s** | 94.5% HBM hit, 41 GB SSD PLE |
-| 6 | **Ling-3.2-Air** | 128B / 4.4B active (81 GB) | 42L KDA+MLA MoE (`S_K`, Tier 1-3) | **20.33 tok/s** | **2.48 tok/s**† | 13.7 GB/s H2D + 763 cold SSD reads |
-| 7 | **Qwen3.8-Flash-Next** | 125B (+51B PLE) / 6B active (62 GB) | 48L HC+GDN MoE (Q2_0, Tier 1-3) | **18.59 tok/s** | **2.56 tok/s**† | 13.7 GB/s H2D + 932 cold SSD reads |
-| 8 | **Mistral-5-NemoChonk-Nano** | 95.2B / 6.7B active (59 GB) | 40B GDP+DSA MoE (MXFP4, Tier 1-3) | **17.26 tok/s** | **2.46 tok/s**† | 13.8 GB/s H2D + 723 cold SSD reads |
-| 9 | **Inkling-2-Mini** | 26.4B / 5.4B eff. active (19 GB) | 24Lx3 Looped MoE (NVFP4+MXFP8) | **5.99 tok/s** | **1.27 tok/s** | 48 visits; 13.4-13.9 GB/s H2D |
+| 1 | **Inkling-2-Mini** | 26.4B / 5.4B eff. active (19 GB) | 24Lx3 Looped MoE (Pallas NVFP4+MXFP8) | **47.50 tok/s** | **22.95 tok/s** | 99.1% NVFP4 (1536 pinned) / 85.3% MXFP8 hit; 13.3-13.8 GB/s H2D |
+| 2 | **Ornith-1.5-35B-A3B** | 35B / 3B active (21 GB) | 40L GDN+MoE (Q4_K_M, Tier 1-2) | **96.77 tok/s** | **15.19 tok/s** | 93.0% HBM hit, 10.7 GB/s H2D |
+| 3 | **Qwen3.6-35B-A3B** | 35B / 3B active (21 GB) | 40L GDN+MoE (MXFP4, Tier 1-2) | **65.60 tok/s**\* | **14.20 tok/s**\* | 95.1% HBM hit |
+| 4 | **Gemma-4-31B-it** | 31B dense (18 GB) | 60L Dense 6-Slab GeGLU (Tier 1-2) | **79.52 tok/s** | **1.59 tok/s** | 19.2 GB/s async H2D |
+| 5 | **Meta-Muse-Glimmer-1.5-30B** | 30B dense (15 GB) | 52L Dense 6-Slab SwiGLU (Tier 1-2) | **83.66 tok/s** | **1.68 tok/s** | 20.5 GB/s async H2D (207t prompt) |
+| 6 | **Qwen4-35B-A3B** | 35B (+20B PLE) / 3B active (106 GB) | 40L HC+PLE+GDN MoE (Tier 1-2+PLE) | **65.77 tok/s** | **6.95 tok/s** | 94.5% HBM hit, 41 GB SSD PLE |
+| 7 | **Ling-3.2-Air** | 128B / 4.4B active (81 GB) | 42L KDA+MLA MoE (`S_K`, Tier 1-3) | **20.33 tok/s** | **2.48 tok/s**† | 13.7 GB/s H2D + 763 cold SSD reads |
+| 8 | **Qwen3.8-Flash-Next** | 125B (+51B PLE) / 6B active (62 GB) | 48L HC+GDN MoE (Q2_0, Tier 1-3) | **18.59 tok/s** | **2.56 tok/s**† | 13.7 GB/s H2D + 932 cold SSD reads |
+| 9 | **Mistral-5-NemoChonk-Nano** | 95.2B / 6.7B active (59 GB) | 40B GDP+DSA MoE (MXFP4, Tier 1-3) | **17.26 tok/s** | **2.46 tok/s**† | 13.8 GB/s H2D + 723 cold SSD reads |
 | 10 | **Tencent-Hy4-Flash** | 159B (+Engram) / ~8B active (121 GB) | 42L iHC+Engram+MLA MoE (Tier 1-3) | **2.31 tok/s** | **1.45 tok/s** | 13.9 GB/s H2D; 47.3 GB SSD @ 1.68 GB/s |
 | 11 | **DeepSeek-V4.1-Flash-1214** | 552B / ~18B active (200 GB) | 40L mHC+MLA MoE (IQ1_S, Tier 1-3) | **0.53 tok/s** | **0.22 tok/s** | SSD-bound (103.9 GB @ 2.21 GB/s) |
 | 12 | **GLM-5.4** | 743B / ~42B active (217 GB) | 106-visit Loop+DSA MoE (Tier 1-3) | **0.12 tok/s** | **0.07 tok/s** | SSD-bound (286.3 GB @ 1.32 GB/s) |
@@ -132,10 +133,10 @@ siphon bench \
   --max-tokens 64 \
   --prompt "What is the capital of France? Answer in one short sentence."
 
-# Inkling-2-Mini (native NVFP4 + MXFP8)
+# Inkling-2-Mini (native NVFP4 + MXFP8, pinned Looped Core)
 siphon bench \
   --model-dir ~/data/models/Inkling-2-Mini \
-  --hbm-expert-gb 5.5 \
+  --hbm-expert-gb 11.0 \
   --max-ctx 1024 \
   --max-tokens 64 \
   --prompt "What is the capital of France? Answer in one short sentence."
@@ -251,8 +252,8 @@ Note: The 9 single-prompt outliers across the 550 runs occur exclusively in spar
 
 ## Project layout
 
-- `siphon/kernels.py` - High-performance TPU v5e kernels: Tokamax Pallas Mosaic TPU `ragged_dot`, pure-`int32` zero-split INT4-g64 unpack, whole-block `torch.compile(backend="tpu")` Attention/GDN/FFN/MLA/KDA/mHC kernels, and chunkwise parallel WY-GDN.
-- `siphon/tpu_sync_pool.py` - 3-tier unified cross-layer LRU/MRU `TpuSyncExpertPool` (TPU HBM <-> `tpu-sync-torch` Host DRAM <-> parallel 8-worker SSD) with async double-buffered `prefetch_async()` / `await_prefetch()` and `TpuSyncKVOffloader`.
+- `siphon/kernels.py` - High-performance TPU v5e kernels: Tokamax Pallas Mosaic TPU `ragged_dot`, Mosaic TPU Pallas VMEM-fused col-major NVFP4/MXFP8 MoE kernels, pure-`int32` zero-split INT4-g64 unpack, whole-block `torch.compile(backend="tpu")` Attention/GDN/FFN/MLA/KDA/mHC/Inkling-2 kernels, and chunkwise parallel WY-GDN.
+- `siphon/tpu_sync_pool.py` - 3-tier unified cross-layer LRU/MRU `TpuSyncExpertPool` (TPU HBM <-> `tpu-sync-torch` Host DRAM <-> parallel 8-worker SSD) with `(8, 128)` physical tile pre-tiling, pinned HBM prefix slots, async double-buffered `prefetch_async()` / `await_prefetch()`, and `TpuSyncKVOffloader`.
 - `siphon/quant.py` - TPU v5e tile alignment, rowwise INT8, tile-dense 2D INT4-g64 with optional SmoothQuant `inv_sxd` activation scaling, and branchless VPU NVFP4 / MXFP8 / MXFP4 decoders.
 - `siphon/gguf_io.py`, `siphon/sk_container_io.py`, `siphon/safetensors_io.py` - Readers for GGUF, 6-section S_K containers, and sharded safetensors checkpoints.
 - `siphon/csrc/` - 24-core OpenMP C++ dequantization and FWHT-128 host kernels.
@@ -263,4 +264,4 @@ Note: The 9 single-prompt outliers across the 550 runs occur exclusively in spar
 - `siphon/server.py`, `siphon/cli.py` - FastAPI OpenAI-compatible server and CLI (`download`, `run`, `bench`, `eval50`, `parity`, `serve`).
 - `eval50_results/`, `parity_results/`, `parity50_results/` - Raw JSON logs for 50-prompt correctness and layer-by-layer parity runs.
 - `notebooks/siphon_colab_tpu_v5e.ipynb` - End-to-end Google Colab TPU v5e-1 walkthrough notebook (installation, model picker, `SiphonEngine`, multi-turn chat, `siphon parity`, `siphon eval50`, and `siphon serve`).
-- `tests/` - Unit and integration tests (`test_core.py`, `test_models.py`, `test_gemma4.py`, `test_glm54.py`, `test_kernels.py`, `test_parity.py` - 36/36 passing on TPU v5e-1).
+- `tests/` - Unit and integration tests (`test_core.py`, `test_models.py`, `test_gemma4.py`, `test_glm54.py`, `test_kernels.py`, `test_parity.py` - 39/39 passing on TPU v5e-1).

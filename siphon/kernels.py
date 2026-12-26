@@ -2381,6 +2381,913 @@ def bf16_linear_chunked_fast(x: torch.Tensor, w_bf16: torch.Tensor, out_limit: O
 
 
 # ---------------------------------------------------------------------------
+# 13b. Mosaic TPU Pallas VMEM-fused Col-Major NVFP4/MXFP8 & Whole-Visit Inkling-2-Mini
+# ---------------------------------------------------------------------------
+
+_PALLAS_INK2_CACHE: Dict[str, Any] = {}
+_INK2_PALLAS_BUCKETS = (16, 32, 64, 128, 256, 512)
+
+
+def _bucket_ink2_bins(n: int) -> int:
+    for b in _INK2_PALLAS_BUCKETS:
+        if n <= b:
+            return b
+    return ((n + 63) // 64) * 64
+
+
+def _get_inkling2_pallas_ops(layout: dict, kind: str, situ_beta: float, situ_lb: float) -> Optional[Dict[str, Any]]:
+    """Build & cache Mosaic TPU Pallas VMEM-fused col-major NVFP4/MXFP8 ops via `torch.tpu.pallas.jax_op`."""
+    if not layout.get("colmajor", False):
+        return None
+    D = int(layout["hidden_size"])
+    I = int(layout["inter_size"])
+    key = f"{kind}_{D}_{I}_{situ_beta:.4g}_{situ_lb:.4g}"
+    if key in _PALLAS_INK2_CACHE:
+        return _PALLAS_INK2_CACHE[key]
+    try:
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import pallas as pl
+        from jax.experimental.pallas import tpu as pltpu
+        jax_op = torch.tpu.pallas.jax_op
+    except Exception:
+        _PALLAS_INK2_CACHE[key] = None
+        return None
+
+    tile_r = 256 if (D % 256 == 0) else 128
+    inv_sqrt5 = 1.0 / math.sqrt(5.0)
+    beta_f = float(situ_beta)
+    lb_f = float(situ_lb)
+    tag = f"{kind}_{D}_{I}_{int(round(beta_f * 100))}_{int(round(lb_f * 100))}"
+
+    def _e2m1_p(n):
+        sign_bits = (n & 8) << 28
+        mag = n & 7
+        norm_bits = (((mag >> 1) + 126) << 23) | ((mag & 1) << 22)
+        mag_bits = jnp.where(mag < 2, mag * 0x3F000000, norm_bits)
+        return jax.lax.bitcast_convert_type(sign_bits | mag_bits, jnp.float32).astype(jnp.bfloat16)
+
+    def _e4m3_p(b):
+        sign_bit = (b & 0x80) << 24
+        exp = (b >> 3) & 0x0F
+        mant = b & 0x07
+        norm = jax.lax.bitcast_convert_type(sign_bit | ((exp + 120) << 23) | (mant << 20), jnp.float32)
+        sub = mant.astype(jnp.float32) * (1.0 / 512.0)
+        sub = jnp.where((b & 0x80) != 0, -sub, sub)
+        val = jnp.where(exp == 0, sub, norm)
+        val = jnp.where((b & 0x7F) == 0x7F, 0.0, val)
+        return val.astype(jnp.bfloat16)
+
+    def _ue8m0_p(e):
+        valid = (e > 0) & (e < 255)
+        return jax.lax.bitcast_convert_type(jnp.where(valid, e << 23, 0), jnp.float32).astype(jnp.bfloat16)
+
+    def _situ_p(g, u):
+        return ((beta_f * jnp.tanh(g / beta_f) * jax.nn.sigmoid(g)) * (lb_f * jnp.tanh(u / lb_f))).astype(jnp.bfloat16)
+
+    if kind == "nvfp4":
+        w13_p_r0 = int(layout["w13_p_r0"])
+        w13_p_nr = int(layout["w13_p_nr"])
+        w13_s_r0 = int(layout["w13_s_r0"])
+        w13_s_real = int(layout["w13_s_real"])
+        w2_p_r0 = int(layout["w2_p_r0"])
+        w2_p_nr = int(layout["w2_p_nr"])
+        w2_s_r0 = int(layout["w2_s_r0"])
+        w2_s_real = int(layout["w2_s_real"])
+
+        def _pallas_nvfp4_mm(pool, idx, x_blk, p_r0, c8, s_r0, c64, hdr_row, rows, cols):
+            P = idx.shape[0]
+            B = x_blk.shape[-2]
+            is_shared = (x_blk.ndim == 2)
+            x_spec = (
+                pl.BlockSpec((B, cols), lambda p, rt, idx_r: (0, 0))
+                if is_shared
+                else pl.BlockSpec((None, B, cols), lambda p, rt, idx_r: (p, 0, 0))
+            )
+            n_tiles = rows // tile_r
+            tot_r = pool.shape[1]
+
+            def _kernel(idx_ref, blk_ref, x_ref, out_ref):
+                blk = blk_ref[...]
+                outer = jax.lax.bitcast_convert_type(blk[hdr_row, 0], jnp.float32).astype(jnp.bfloat16)
+                p = blk[p_r0 : p_r0 + c8, :]
+                s = blk[s_r0 : s_r0 + c64, :]
+                s_bytes = [_e4m3_p((s >> (8 * j)) & 0xFF) * outer for j in range(4)]
+                s_rep = jnp.stack(
+                    [s_bytes[0], s_bytes[0], s_bytes[1], s_bytes[1], s_bytes[2], s_bytes[2], s_bytes[3], s_bytes[3]],
+                    axis=1,
+                ).reshape(c8, tile_r)
+                w_full = jnp.concatenate([_e2m1_p((p >> (4 * b)) & 0xF) * s_rep for b in range(8)], axis=0)
+                out_ref[...] = jax.lax.dot_general(
+                    x_ref[...], w_full,
+                    dimension_numbers=(((1,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+
+            return pl.pallas_call(
+                _kernel,
+                out_shape=jax.ShapeDtypeStruct((P, B, rows), jnp.float32),
+                grid_spec=pltpu.PrefetchScalarGridSpec(
+                    num_scalar_prefetch=1,
+                    grid=(P, n_tiles),
+                    in_specs=[
+                        pl.BlockSpec((None, tot_r, tile_r), lambda p, rt, idx_r: (idx_r[p], 0, rt)),
+                        x_spec,
+                    ],
+                    out_specs=pl.BlockSpec((None, B, tile_r), lambda p, rt, idx_r: (p, 0, rt)),
+                ),
+            )(idx, pool, x_blk)
+
+        def _dec_impl(p: jax.Array, idx: jax.Array, x_f32: jax.Array, tw: jax.Array) -> jax.Array:
+            xb = x_f32.astype(jnp.bfloat16)
+            xp = jnp.concatenate([xb[b::8] for b in range(8)], axis=-1)
+            x_pad = jnp.zeros((8, D), dtype=jnp.bfloat16).at[0, :].set(xp)
+            gu = _pallas_nvfp4_mm(p, idx, x_pad, w13_p_r0, w13_p_nr, w13_s_r0, w13_s_real, 0, 2 * I, D)[:, 0, :]
+            act = _situ_p(gu[:, 0::2], gu[:, 1::2])
+            ap = jnp.concatenate([act[:, b::8] for b in range(8)], axis=-1)
+            a_pad = jnp.zeros((idx.shape[0], 8, I), dtype=jnp.bfloat16).at[:, 0, :].set(ap)
+            dn = _pallas_nvfp4_mm(p, idx, a_pad, w2_p_r0, w2_p_nr, w2_s_r0, w2_s_real, 1, D, I)[:, 0, :]
+            return jnp.sum(tw[:, None] * dn, axis=0)
+
+        def _dec_post_impl(
+            p: jax.Array, idx: jax.Array, x_f32: jax.Array, tw: jax.Array,
+            residual: jax.Array, mlp_sconv: jax.Array, mlp_hist: jax.Array,
+        ) -> Tuple[jax.Array, jax.Array]:
+            moe_1d = _dec_impl(p, idx, x_f32, tw)
+            moe_2d = moe_1d[None, :]
+            ext = jnp.concatenate([mlp_hist.astype(jnp.float32), moe_2d], axis=0)
+            acc = (
+                ext[0:1] * mlp_sconv[:, 0]
+                + ext[1:2] * mlp_sconv[:, 1]
+                + ext[2:3] * mlp_sconv[:, 2]
+                + ext[3:4] * mlp_sconv[:, 3]
+            )
+            cur_out = residual.astype(jnp.float32) + (ext[3:4] + acc) * inv_sqrt5
+            return cur_out, ext[1:4]
+
+        def _pf_impl(p: jax.Array, idx: jax.Array, x_bins: jax.Array) -> jax.Array:
+            xp = jnp.concatenate([x_bins[:, :, b::8] for b in range(8)], axis=-1)
+            gu = _pallas_nvfp4_mm(p, idx, xp, w13_p_r0, w13_p_nr, w13_s_r0, w13_s_real, 0, 2 * I, D)
+            act = _situ_p(gu[:, :, 0::2], gu[:, :, 1::2])
+            ap = jnp.concatenate([act[:, :, b::8] for b in range(8)], axis=-1)
+            return _pallas_nvfp4_mm(p, idx, ap, w2_p_r0, w2_p_nr, w2_s_r0, w2_s_real, 1, D, I)
+
+        _dec_impl.__annotations__ = {
+            "p": jax.Array, "idx": jax.Array, "x_f32": jax.Array, "tw": jax.Array, "return": jax.Array,
+        }
+        _dec_post_impl.__annotations__ = {
+            "p": jax.Array, "idx": jax.Array, "x_f32": jax.Array, "tw": jax.Array,
+            "residual": jax.Array, "mlp_sconv": jax.Array, "mlp_hist": jax.Array,
+            "return": Tuple[jax.Array, jax.Array],
+        }
+        _pf_impl.__annotations__ = {
+            "p": jax.Array, "idx": jax.Array, "x_bins": jax.Array, "return": jax.Array,
+        }
+        ops = {
+            "dec": jax_op(f"siphon::ink2_dec_{tag}", _dec_impl),
+            "dec_post": jax_op(f"siphon::ink2_decpost_{tag}", _dec_post_impl),
+            "pf": jax_op(f"siphon::ink2_pf_{tag}", _pf_impl),
+        }
+    else:
+        w13_w_r0 = int(layout["w13_w_r0"])
+        w13_w_nr = int(layout["w13_w_nr"])
+        w13_s_r0 = int(layout["w13_s_r0"])
+        w13_s_real = int(layout["w13_s_real"])
+        w2_w_r0 = int(layout["w2_w_r0"])
+        w2_w_nr = int(layout["w2_w_nr"])
+        w2_s_r0 = int(layout["w2_s_r0"])
+        w2_s_real = int(layout["w2_s_real"])
+
+        def _pallas_mxfp8_mm(pool, idx, x_blk, w_r0, c4, s_r0, c128, rows, cols):
+            P = idx.shape[0]
+            B = x_blk.shape[-2]
+            is_shared = (x_blk.ndim == 2)
+            x_spec = (
+                pl.BlockSpec((B, cols), lambda p, rt, idx_r: (0, 0))
+                if is_shared
+                else pl.BlockSpec((None, B, cols), lambda p, rt, idx_r: (p, 0, 0))
+            )
+            n_tiles = rows // tile_r
+            tot_r = pool.shape[1]
+
+            def _kernel(idx_ref, blk_ref, x_ref, out_ref):
+                blk = blk_ref[...]
+                w = blk[w_r0 : w_r0 + c4, :]
+                s = blk[s_r0 : s_r0 + c128, :]
+                s_bytes = [_ue8m0_p((s >> (8 * j)) & 0xFF) for j in range(4)]
+                s_rep = jnp.stack([s_bytes[j] for j in range(4) for _ in range(8)], axis=1).reshape(c4, tile_r)
+                w_full = jnp.concatenate([_e4m3_p((w >> (8 * j)) & 0xFF) * s_rep for j in range(4)], axis=0)
+                out_ref[...] = jax.lax.dot_general(
+                    x_ref[...], w_full,
+                    dimension_numbers=(((1,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+
+            return pl.pallas_call(
+                _kernel,
+                out_shape=jax.ShapeDtypeStruct((P, B, rows), jnp.float32),
+                grid_spec=pltpu.PrefetchScalarGridSpec(
+                    num_scalar_prefetch=1,
+                    grid=(P, n_tiles),
+                    in_specs=[
+                        pl.BlockSpec((None, tot_r, tile_r), lambda p, rt, idx_r: (idx_r[p], 0, rt)),
+                        x_spec,
+                    ],
+                    out_specs=pl.BlockSpec((None, B, tile_r), lambda p, rt, idx_r: (p, 0, rt)),
+                ),
+            )(idx, pool, x_blk)
+
+        def _dec_impl(p: jax.Array, idx: jax.Array, x_f32: jax.Array, tw: jax.Array) -> jax.Array:
+            xb = x_f32.astype(jnp.bfloat16)
+            xp = jnp.concatenate([xb[j::4] for j in range(4)], axis=-1)
+            x_pad = jnp.zeros((8, D), dtype=jnp.bfloat16).at[0, :].set(xp)
+            gu = _pallas_mxfp8_mm(p, idx, x_pad, w13_w_r0, w13_w_nr, w13_s_r0, w13_s_real, 2 * I, D)[:, 0, :]
+            act = _situ_p(gu[:, 0::2], gu[:, 1::2])
+            ap = jnp.concatenate([act[:, j::4] for j in range(4)], axis=-1)
+            a_pad = jnp.zeros((idx.shape[0], 8, I), dtype=jnp.bfloat16).at[:, 0, :].set(ap)
+            dn = _pallas_mxfp8_mm(p, idx, a_pad, w2_w_r0, w2_w_nr, w2_s_r0, w2_s_real, D, I)[:, 0, :]
+            return jnp.sum(tw[:, None] * dn, axis=0)
+
+        def _dec_post_impl(
+            p: jax.Array, idx: jax.Array, x_f32: jax.Array, tw: jax.Array,
+            residual: jax.Array, mlp_sconv: jax.Array, mlp_hist: jax.Array,
+        ) -> Tuple[jax.Array, jax.Array]:
+            moe_1d = _dec_impl(p, idx, x_f32, tw)
+            moe_2d = moe_1d[None, :]
+            ext = jnp.concatenate([mlp_hist.astype(jnp.float32), moe_2d], axis=0)
+            acc = (
+                ext[0:1] * mlp_sconv[:, 0]
+                + ext[1:2] * mlp_sconv[:, 1]
+                + ext[2:3] * mlp_sconv[:, 2]
+                + ext[3:4] * mlp_sconv[:, 3]
+            )
+            cur_out = residual.astype(jnp.float32) + (ext[3:4] + acc) * inv_sqrt5
+            return cur_out, ext[1:4]
+
+        def _pf_impl(p: jax.Array, idx: jax.Array, x_bins: jax.Array) -> jax.Array:
+            xp = jnp.concatenate([x_bins[:, :, j::4] for j in range(4)], axis=-1)
+            gu = _pallas_mxfp8_mm(p, idx, xp, w13_w_r0, w13_w_nr, w13_s_r0, w13_s_real, 2 * I, D)
+            act = _situ_p(gu[:, :, 0::2], gu[:, :, 1::2])
+            ap = jnp.concatenate([act[:, :, j::4] for j in range(4)], axis=-1)
+            return _pallas_mxfp8_mm(p, idx, ap, w2_w_r0, w2_w_nr, w2_s_r0, w2_s_real, D, I)
+
+        _dec_impl.__annotations__ = {
+            "p": jax.Array, "idx": jax.Array, "x_f32": jax.Array, "tw": jax.Array, "return": jax.Array,
+        }
+        _dec_post_impl.__annotations__ = {
+            "p": jax.Array, "idx": jax.Array, "x_f32": jax.Array, "tw": jax.Array,
+            "residual": jax.Array, "mlp_sconv": jax.Array, "mlp_hist": jax.Array,
+            "return": Tuple[jax.Array, jax.Array],
+        }
+        _pf_impl.__annotations__ = {
+            "p": jax.Array, "idx": jax.Array, "x_bins": jax.Array, "return": jax.Array,
+        }
+        ops = {
+            "dec": jax_op(f"siphon::ink2_dec_{tag}", _dec_impl),
+            "dec_post": jax_op(f"siphon::ink2_decpost_{tag}", _dec_post_impl),
+            "pf": jax_op(f"siphon::ink2_pf_{tag}", _pf_impl),
+        }
+
+    _PALLAS_INK2_CACHE[key] = ops
+    return ops
+
+
+def eval_inkling2_colmajor_decode_pallas(
+    hbm_pool: torch.Tensor,
+    slot_ids: Sequence[int] | torch.Tensor,
+    x_b: torch.Tensor,
+    top_w_f: torch.Tensor,
+    layout: dict,
+    kind: str,
+    situ_beta: float = 4.0,
+    situ_lb: float = 25.0,
+) -> Optional[torch.Tensor]:
+    """Mosaic TPU Pallas VMEM-fused col-major NVFP4/MXFP8 decode (~0.31 ms / 8 experts)."""
+    if hbm_pool.device.type != "tpu":
+        return None
+    ops = _get_inkling2_pallas_ops(layout, kind, situ_beta, situ_lb)
+    if ops is None:
+        return None
+    idx_t = (
+        slot_ids.to(torch.int32)
+        if isinstance(slot_ids, torch.Tensor)
+        else torch.tensor(list(slot_ids), dtype=torch.int32, device=hbm_pool.device)
+    )
+    return ops["dec"](hbm_pool, idx_t, x_b.to(torch.float32), top_w_f.to(torch.float32))
+
+
+def eval_inkling2_colmajor_decode_and_post_pallas(
+    hbm_pool: torch.Tensor,
+    slot_ids: Sequence[int] | torch.Tensor,
+    x_b: torch.Tensor,
+    top_w_f: torch.Tensor,
+    residual: torch.Tensor,
+    mlp_sconv: torch.Tensor,
+    mlp_hist: torch.Tensor,
+    layout: dict,
+    kind: str,
+    situ_beta: float = 4.0,
+    situ_lb: float = 25.0,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """Fused Pallas VMEM NVFP4/MXFP8 decode + mlp ShortConv-4 + residual (~0.31 ms total)."""
+    if hbm_pool.device.type != "tpu":
+        return None
+    ops = _get_inkling2_pallas_ops(layout, kind, situ_beta, situ_lb)
+    if ops is None:
+        return None
+    idx_t = (
+        slot_ids.to(torch.int32)
+        if isinstance(slot_ids, torch.Tensor)
+        else torch.tensor(list(slot_ids), dtype=torch.int32, device=hbm_pool.device)
+    )
+    return ops["dec_post"](
+        hbm_pool, idx_t,
+        x_b if x_b.dtype == torch.float32 else x_b.to(torch.float32),
+        top_w_f if top_w_f.dtype == torch.float32 else top_w_f.to(torch.float32),
+        residual if residual.dtype == torch.float32 else residual.to(torch.float32),
+        mlp_sconv if mlp_sconv.dtype == torch.float32 else mlp_sconv.to(torch.float32),
+        mlp_hist if mlp_hist.dtype == torch.float32 else mlp_hist.to(torch.float32),
+    )
+
+
+def eval_inkling2_colmajor_prefill_pallas(
+    hbm_pool: torch.Tensor,
+    x_moe: torch.Tensor,
+    slot_mat: List[List[int]],
+    top_w: torch.Tensor,
+    layout: dict,
+    kind: str,
+    situ_beta: float = 4.0,
+    situ_lb: float = 25.0,
+) -> Optional[torch.Tensor]:
+    """Batched 8-token-bin Mosaic TPU Pallas VMEM-fused NVFP4/MXFP8 prefill (~3.4 ms / 64-tok layer)."""
+    dev = x_moe.device
+    if dev.type != "tpu":
+        return None
+    ops = _get_inkling2_pallas_ops(layout, kind, situ_beta, situ_lb)
+    if ops is None:
+        return None
+    T, D = int(x_moe.shape[0]), int(x_moe.shape[1])
+    x_bf16 = x_moe.to(torch.bfloat16)
+
+    by_slot: Dict[int, List[Tuple[int, int]]] = {}
+    for t in range(T):
+        for k, sid in enumerate(slot_mat[t]):
+            by_slot.setdefault(int(sid), []).append((t, k))
+    if not by_slot:
+        return torch.zeros((T, D), dtype=torch.float32, device=dev)
+
+    top_w_np = top_w.to(torch.float32).cpu().numpy()
+    B = 8
+    bin_sids: List[int] = []
+    bin_toks: List[int] = []
+    bin_ws: List[float] = []
+    for sid, pairs in by_slot.items():
+        for i0 in range(0, len(pairs), B):
+            sub = pairs[i0 : i0 + B]
+            bin_sids.append(sid)
+            for t_i, k_i in sub:
+                bin_toks.append(t_i)
+                bin_ws.append(float(top_w_np[t_i, k_i]))
+            if len(sub) < B:
+                pad_n = B - len(sub)
+                bin_toks.extend([0] * pad_n)
+                bin_ws.extend([0.0] * pad_n)
+
+    P_real = len(bin_sids)
+    P_pad = _bucket_ink2_bins(P_real)
+    if P_pad > P_real:
+        pad_b = P_pad - P_real
+        bin_sids.extend([bin_sids[0]] * pad_b)
+        bin_toks.extend([0] * (pad_b * B))
+        bin_ws.extend([0.0] * (pad_b * B))
+
+    sids_t = torch.tensor(bin_sids, dtype=torch.int32, device=dev)
+    toks_t = torch.tensor(bin_toks, dtype=torch.long, device=dev)
+    ws_t = torch.tensor(bin_ws, dtype=torch.float32, device=dev)
+    x_bins = x_bf16.index_select(0, toks_t).reshape(P_pad, B, D)
+    ye_bins = ops["pf"](hbm_pool, sids_t, x_bins)  # [P_pad, B, D] f32
+    out = torch.zeros((T, D), dtype=torch.float32, device=dev)
+    out.index_add_(0, toks_t, ye_bins.reshape(P_pad * B, D) * ws_t.unsqueeze(-1))
+    return out
+
+
+_INK2_BLK_MASKS: Dict[Tuple[str, int], torch.Tensor] = {}
+
+
+def _get_ink2_blk_mask(dev: torch.device, n_blk: int) -> torch.Tensor:
+    k = (str(dev), n_blk)
+    m = _INK2_BLK_MASKS.get(k)
+    if m is None:
+        m = torch.tensor([i < n_blk for i in range(4)], dtype=torch.bool, device=dev)
+        _INK2_BLK_MASKS[k] = m
+    return m
+
+
+def _make_inkling2_visit_attn_to_router_fn(
+    n_head: int, n_kv: int, hd: int, d_rel: int, rel_ext: int,
+    is_swa: bool, has_prev: bool, has_msgs: bool, is_blk_bnd: bool, is_decode: bool,
+    l2_thr: float, rel_l2_thr: float, eps: float, log_n_floor: int, log_alpha: float,
+    top_k: int, routed_scale: float,
+) -> Callable:
+    n_rep = n_head // n_kv
+    inv_sqrt_hd = 1.0 / math.sqrt(hd)
+    inv_sqrt5 = 1.0 / math.sqrt(5.0)
+
+    def _mm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        return torch.matmul(x.to(torch.bfloat16), w.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32)
+
+    def _rms(x: torch.Tensor, w: Optional[torch.Tensor] = None) -> torch.Tensor:
+        xf = x.to(torch.float32)
+        y = xf * torch.rsqrt(torch.mean(xf * xf, dim=-1, keepdim=True) + eps)
+        return y * w.to(torch.float32) if w is not None else y
+
+    def _l2(x: torch.Tensor, sc: Optional[torch.Tensor], thr: float) -> torch.Tensor:
+        v = x.to(torch.float32) * sc.to(torch.float32) if sc is not None else x.to(torch.float32)
+        nrm = torch.sqrt(torch.sum(v * v, dim=-1, keepdim=True)) + 1e-6
+        return v * torch.clamp(thr / nrm, max=1.0)
+
+    def _ctrl(cur_x: torch.Tensor, msg_x: torch.Tensor, wd: torch.Tensor, wg: torch.Tensor, wf: torch.Tensor) -> torch.Tensor:
+        cf, mf = cur_x.to(torch.float32), msg_x.to(torch.float32)
+        cat_b = torch.cat([_rms(cf), _rms(mf)], dim=-1).to(torch.bfloat16)
+        gate = torch.matmul(cat_b, wd.to(torch.bfloat16).transpose(-1, -2))
+        g = torch.tanh(torch.matmul(gate, wg.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32))
+        f = torch.tanh(torch.matmul(gate, wf.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32))
+        return (1.0 - f) * cf + g * mf
+
+    def _mix_masked(all_n: torch.Tensor, vmask: torch.Tensor, q2: torch.Tensor) -> torch.Tensor:
+        # all_n: [S, T, D] already RMS-normalized; vmask: [S] bool; q2: [Q, D]
+        D = all_n.shape[-1]
+        nt = all_n.permute(1, 0, 2)  # [T, S, D]
+        sc = (nt.unsqueeze(1) * q2.to(torch.float32).unsqueeze(0).unsqueeze(2)).sum(dim=-1) / math.sqrt(D)  # [T, Q, S]
+        sc = torch.where(vmask.unsqueeze(0).unsqueeze(0), sc, torch.full_like(sc, -1e30))
+        w = torch.softmax(sc, dim=-1)
+        return (w.unsqueeze(-1) * nt.unsqueeze(1)).sum(dim=2)  # [T, Q, D]
+
+    def _sconv(x: torch.Tensor, sw: torch.Tensor, hist: torch.Tensor, dyn: Optional[torch.Tensor]) -> Tuple[torch.Tensor, torch.Tensor]:
+        T, C = x.shape
+        ext = torch.cat([hist.to(torch.float32), x.to(torch.float32)], dim=0)
+        l3, l2, l1, l0 = ext[0:T], ext[1 : T + 1], ext[2 : T + 2], ext[3 : T + 3]
+        acc = l3 * sw[:, 0] + l2 * sw[:, 1] + l1 * sw[:, 2] + l0 * sw[:, 3]
+        if dyn is not None:
+            dt = dyn.to(torch.float32).reshape(T, n_kv, 4)
+            acc = acc + (
+                l0.reshape(T, n_kv, hd) * dt[:, :, 0:1]
+                + l1.reshape(T, n_kv, hd) * dt[:, :, 1:2]
+                + l2.reshape(T, n_kv, hd) * dt[:, :, 2:3]
+                + l3.reshape(T, n_kv, hd) * dt[:, :, 3:4]
+            ).reshape(T, C)
+            return (l0 + acc) * (1.0 / 3.0), ext
+        return (l0 + acc) * inv_sqrt5, ext
+
+    def _fn(
+        cur: torch.Tensor,
+        blocks_n: torch.Tensor,       # [4, T, D]
+        blk_mask: torch.Tensor,       # [4] bool
+        attn_q: torch.Tensor,         # [Q_a, D] (unused if not has_prev)
+        mlp_q: torch.Tensor,          # [1, D]
+        bank_all_n: torch.Tensor,     # [2, T, D] (unused if not has_msgs)
+        cp_msg_q: torch.Tensor,       # [4, D] (unused if not has_msgs)
+        c_attn_d: torch.Tensor, c_attn_g: torch.Tensor, c_attn_f: torch.Tensor,
+        c_k_d: torch.Tensor, c_k_g: torch.Tensor, c_k_f: torch.Tensor,
+        c_v_d: torch.Tensor, c_v_g: torch.Tensor, c_v_f: torch.Tensor,
+        c_mlp_d: torch.Tensor, c_mlp_g: torch.Tensor, c_mlp_f: torch.Tensor,
+        n0_w: torch.Tensor, n1_w: torch.Tensor, n2_w: torch.Tensor,
+        wq: torch.Tensor, wk: torch.Tensor, wv: torch.Tensor, wo: torch.Tensor,
+        wr: torch.Tensor, sink_proj: torch.Tensor, gate_attn: torch.Tensor,
+        k_sw: torch.Tensor, v_sw: torch.Tensor, attn_sconv: torch.Tensor,
+        k_dyn_w: torch.Tensor, v_dyn_w: torch.Tensor,
+        q_sc: torch.Tensor, r_sc: torch.Tensor, rel_proj: torch.Tensor,
+        k_hist: torch.Tensor, v_hist: torch.Tensor, attn_hist: torch.Tensor,
+        k_cache: torch.Tensor, v_cache: torch.Tensor,
+        positions: torch.Tensor, slot_ids: torch.Tensor,
+        mlp_norm: torch.Tensor, router_w: torch.Tensor, router_b: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        T = cur.shape[0]
+        dev = cur.device
+        residual = cur.to(torch.float32)
+        cur_n = _rms(residual)
+
+        if has_prev:
+            all_n_a = torch.cat([blocks_n, cur_n.unsqueeze(0)], dim=0)
+            vm_a = torch.cat([blk_mask, torch.ones((1,), dtype=torch.bool, device=dev)], dim=0)
+            mx = _mix_masked(all_n_a, vm_a, attn_q)
+            if is_swa:
+                in0 = in1 = in2 = mx[:, 0, :]
+            else:
+                in0, in1, in2 = mx[:, 0, :], mx[:, 1, :], mx[:, 2, :]
+        else:
+            in0 = in1 = in2 = residual
+
+        if has_msgs:
+            D_c = bank_all_n.shape[-1]
+            bnt = bank_all_n.permute(1, 0, 2)  # [T, 2, D]
+            bsc = (bnt.unsqueeze(1) * cp_msg_q.to(torch.float32).unsqueeze(0).unsqueeze(2)).sum(dim=-1) / math.sqrt(D_c)
+            bw = torch.softmax(bsc, dim=-1)
+            msgs = (bw.unsqueeze(-1) * bnt.unsqueeze(1)).sum(dim=2)  # [T, 4, D]
+            in0 = _ctrl(in0, msgs[:, 0, :], c_attn_d, c_attn_g, c_attn_f)
+            in1 = _ctrl(in1, msgs[:, 1, :], c_k_d, c_k_g, c_k_f)
+            in2 = _ctrl(in2, msgs[:, 2, :], c_v_d, c_v_g, c_v_f)
+            msg_mlp = msgs[:, 3, :]
+        else:
+            msg_mlp = residual
+
+        if is_swa:
+            in0 = _rms(in0, n0_w)
+            if has_msgs:
+                in1 = _rms(in1, n0_w)
+                in2 = _rms(in2, n0_w)
+            else:
+                in1 = in2 = in0
+        else:
+            in0 = _rms(in0, n0_w)
+            in1 = _rms(in1, n1_w)
+            in2 = _rms(in2, n2_w)
+
+        q_raw = _mm(in0, wq).reshape(T, n_head, hd)
+        k_raw = _mm(in1, wk)
+        v_raw = _mm(in2, wv)
+        rel_q_raw = _mm(in0, wr).reshape(T, n_head, d_rel)
+        sinks = _mm(in0, sink_proj)
+        gate_a = _mm(in0, gate_attn)
+
+        if is_swa:
+            k_sc, kh_ext = _sconv(k_raw, k_sw, k_hist, None)
+            v_sc, vh_ext = _sconv(v_raw, v_sw, v_hist, None)
+        else:
+            k_sc, kh_ext = _sconv(k_raw, k_sw, k_hist, _mm(in1, k_dyn_w))
+            v_sc, vh_ext = _sconv(v_raw, v_sw, v_hist, _mm(in2, v_dyn_w))
+
+        q = _l2(q_raw, q_sc, l2_thr)
+        k = _l2(k_sc.reshape(T, n_kv, hd), None, l2_thr)
+        v = _rms(v_sc.reshape(T, n_kv, hd))
+        rel_q = _l2(rel_q_raw, r_sc, rel_l2_thr)
+
+        if not is_swa:
+            r = torch.clamp((positions.to(torch.float32) + 1.0) / float(log_n_floor), min=1.0)
+            tau = 1.0 + log_alpha * torch.log(r)
+            q = q * tau[:, None, None] * inv_sqrt_hd
+            rel_q = rel_q * tau[:, None, None]
+        else:
+            q = q * inv_sqrt_hd
+
+        rel_base = torch.einsum("thd,dr->thr", rel_q.to(torch.bfloat16), rel_proj.to(torch.bfloat16)).to(torch.float32)
+        rel_logits = torch.cat([rel_base, torch.zeros((T, n_head, 1), dtype=torch.float32, device=dev)], dim=-1)
+
+        cap = k_cache.shape[0]
+        if is_swa:
+            write_slots = positions % cap
+            k_cache[write_slots] = k.to(k_cache.dtype)
+            v_cache[write_slots] = v.to(v_cache.dtype)
+            dist = (positions.unsqueeze(1) - slot_ids.unsqueeze(0)) % cap
+            key_pos = positions.unsqueeze(1) - dist
+            valid = (key_pos >= 0) & (dist < cap)
+        else:
+            k_cache[positions] = k.to(k_cache.dtype)
+            v_cache[positions] = v.to(v_cache.dtype)
+            dist = positions.unsqueeze(1) - slot_ids.unsqueeze(0)
+            valid = dist >= 0
+        rel_idx = torch.clamp(dist, 0, rel_ext)
+
+        q_g = q.reshape(T, n_kv, n_rep, hd).to(torch.bfloat16)
+        scores = torch.einsum("tgrd,sgd->tgrs", q_g, k_cache.to(torch.bfloat16)).to(torch.float32).reshape(T, n_head, cap)
+        rel_bias = torch.gather(rel_logits, 2, rel_idx.unsqueeze(1).expand(T, n_head, cap))
+        scores = torch.where(valid.unsqueeze(1), scores + rel_bias, torch.full_like(scores, -1e30))
+        probs = torch.softmax(torch.cat([scores, sinks.unsqueeze(-1)], dim=-1), dim=-1)[..., :-1]
+        attn_out = torch.einsum(
+            "tgrs,sgd->tgrd", probs.reshape(T, n_kv, n_rep, cap).to(torch.bfloat16), v_cache.to(torch.bfloat16)
+        ).to(torch.float32).reshape(T, n_head * hd)
+
+        o_proj = _mm(attn_out * torch.sigmoid(gate_a), wo)
+        a_sconv, ah_ext = _sconv(o_proj, attn_sconv, attn_hist, None)
+
+        cur_mid = a_sconv if is_blk_bnd else (residual + a_sconv)
+        cur_mid_n = _rms(cur_mid)
+
+        if is_blk_bnd:
+            all_n_m = torch.cat([blocks_n, cur_n.unsqueeze(0), cur_mid_n.unsqueeze(0)], dim=0)
+            vm_m = torch.cat([blk_mask, torch.ones((2,), dtype=torch.bool, device=dev)], dim=0)
+        else:
+            all_n_m = torch.cat([blocks_n, cur_mid_n.unsqueeze(0)], dim=0)
+            vm_m = torch.cat([blk_mask, torch.ones((1,), dtype=torch.bool, device=dev)], dim=0)
+        mlp_in = _mix_masked(all_n_m, vm_m, mlp_q)[:, 0, :]
+
+        if has_msgs:
+            mlp_in = _ctrl(mlp_in, msg_mlp, c_mlp_d, c_mlp_g, c_mlp_f)
+
+        h = _rms(mlp_in, mlp_norm)
+        r_logits = _mm(h, router_w)
+        r_probs = torch.sigmoid(r_logits)
+        r_scores = r_probs + router_b.to(torch.float32).unsqueeze(0)
+        _, top_idx = torch.topk(r_scores, top_k, dim=-1)
+        top_p = torch.gather(r_probs, -1, top_idx)
+        top_w = top_p * (routed_scale / (torch.sum(top_p, dim=-1, keepdim=True) + 1e-20))
+        if is_decode:
+            return cur_mid, h, top_idx, top_w, kh_ext[1:4], vh_ext[1:4], ah_ext[1:4], cur_n
+        return cur_mid, h, top_idx, top_w, kh_ext, vh_ext, ah_ext, cur_n
+
+    return _fn
+
+
+def inkling2_visit_attn_to_router_fast(
+    cur: torch.Tensor,
+    blocks_n: torch.Tensor,
+    n_blk: int,
+    layer: Any,
+    attn_q: Optional[torch.Tensor],
+    mlp_q: torch.Tensor,
+    bank_all_n: Optional[torch.Tensor],
+    cp_msg_q: Optional[torch.Tensor],
+    k_hist: torch.Tensor,
+    v_hist: torch.Tensor,
+    attn_hist: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    positions: torch.Tensor,
+    slot_ids: torch.Tensor,
+    *,
+    is_blk_bnd: bool,
+    cfg: Any,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-graph compiled Inkling-2-Mini visit from AttnRes + controllers + attention + KV update + router (~0.25 ms)."""
+    dev = cur.device
+    has_prev = attn_q is not None
+    has_msgs = bank_all_n is not None and cp_msg_q is not None
+    is_decode = int(cur.shape[0]) == 1
+    n_head, n_kv, hd, d_rel = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.d_rel
+    cap = int(k_cache.shape[0])
+    key = (
+        f"ink2_visit_{n_head}_{n_kv}_{hd}_{d_rel}_{int(layer.is_swa)}_"
+        f"{int(has_prev)}_{int(has_msgs)}_{int(is_blk_bnd)}_{int(is_decode)}_{cap}_{cfg.num_experts_per_tok}"
+    )
+    fn = _get_compiled(
+        key,
+        _make_inkling2_visit_attn_to_router_fn(
+            n_head, n_kv, hd, d_rel, cfg.rel_extent,
+            layer.is_swa, has_prev, has_msgs, is_blk_bnd, is_decode,
+            cfg.l2_clip_threshold, cfg.rel_l2_clip_threshold, cfg.rms_norm_eps,
+            cfg.log_pos_n_floor, cfg.log_pos_alpha,
+            cfg.num_experts_per_tok, cfg.routed_scaling_factor,
+        ),
+        dev,
+    )
+    blk_mask = _get_ink2_blk_mask(dev, n_blk)
+    mq = mlp_q if mlp_q.ndim == 2 else mlp_q.unsqueeze(0)
+    aq = (attn_q if attn_q.ndim == 2 else attn_q.unsqueeze(0)) if has_prev else mq
+    dummy = mq
+    if has_msgs:
+        ca_d, ca_g, ca_f = layer.ctrl_attn.down_weight, layer.ctrl_attn.gain_weight, layer.ctrl_attn.forget_weight
+        ck_d, ck_g, ck_f = layer.ctrl_k.down_weight, layer.ctrl_k.gain_weight, layer.ctrl_k.forget_weight
+        cv_d, cv_g, cv_f = layer.ctrl_v.down_weight, layer.ctrl_v.gain_weight, layer.ctrl_v.forget_weight
+        cm_d, cm_g, cm_f = layer.ctrl_mlp.down_weight, layer.ctrl_mlp.gain_weight, layer.ctrl_mlp.forget_weight
+        b_n, cp_q = bank_all_n, cp_msg_q
+    else:
+        ca_d = ca_g = ca_f = ck_d = ck_g = ck_f = cv_d = cv_g = cv_f = cm_d = cm_g = cm_f = dummy
+        b_n = blocks_n
+        cp_q = dummy
+    if layer.is_swa:
+        n0_w = n1_w = n2_w = layer.attn_norm
+        k_dw = v_dw = dummy
+    else:
+        n0_w, n1_w, n2_w = layer.q_input_norm, layer.k_input_norm, layer.v_input_norm
+        k_dw, v_dw = layer.k_sconv_proj, layer.v_sconv_proj
+    q_sc = getattr(layer, "q_sc_3d", None)
+    if q_sc is None:
+        q_sc = layer.q_l2_scale.reshape(1, -1, hd) if layer.q_l2_scale.numel() == n_head * hd else layer.q_l2_scale.reshape(1, 1, hd)
+    r_sc = getattr(layer, "r_sc_3d", None)
+    if r_sc is None:
+        r_sc = layer.rel_l2_scale.reshape(1, -1, d_rel) if layer.rel_l2_scale.numel() == n_head * d_rel else layer.rel_l2_scale.reshape(1, 1, d_rel)
+    return fn(
+        cur, blocks_n, blk_mask, aq, mq, b_n, cp_q,
+        ca_d, ca_g, ca_f, ck_d, ck_g, ck_f, cv_d, cv_g, cv_f, cm_d, cm_g, cm_f,
+        n0_w, n1_w, n2_w,
+        layer.wq, layer.wk, layer.wv, layer.wo, layer.wr, layer.attn_sink_proj, layer.gate_attn,
+        layer.k_sconv_static, layer.v_sconv_static, layer.attn_sconv,
+        k_dw, v_dw, q_sc, r_sc, layer.rel_logits_proj,
+        k_hist, v_hist, attn_hist, k_cache, v_cache, positions, slot_ids,
+        layer.mlp_norm, layer.router_w, layer.router_b,
+    )
+
+
+def _make_inkling2_visit_pinned_decode_fn(
+    n_head: int, n_kv: int, hd: int, d_rel: int, rel_ext: int,
+    is_swa: bool, has_prev: bool, has_msgs: bool, is_blk_bnd: bool,
+    l2_thr: float, rel_l2_thr: float, eps: float, log_n_floor: int, log_alpha: float,
+    top_k: int, routed_scale: float, dec_post_op: Callable,
+) -> Callable:
+    base_fn = _make_inkling2_visit_attn_to_router_fn(
+        n_head, n_kv, hd, d_rel, rel_ext,
+        is_swa, has_prev, has_msgs, is_blk_bnd, True,
+        l2_thr, rel_l2_thr, eps, log_n_floor, log_alpha,
+        top_k, routed_scale,
+    )
+
+    def _fn(
+        cur: torch.Tensor,
+        blocks_n: torch.Tensor,
+        blk_mask: torch.Tensor,
+        attn_q: torch.Tensor,
+        mlp_q: torch.Tensor,
+        bank_all_n: torch.Tensor,
+        cp_msg_q: torch.Tensor,
+        c_attn_d: torch.Tensor, c_attn_g: torch.Tensor, c_attn_f: torch.Tensor,
+        c_k_d: torch.Tensor, c_k_g: torch.Tensor, c_k_f: torch.Tensor,
+        c_v_d: torch.Tensor, c_v_g: torch.Tensor, c_v_f: torch.Tensor,
+        c_mlp_d: torch.Tensor, c_mlp_g: torch.Tensor, c_mlp_f: torch.Tensor,
+        n0_w: torch.Tensor, n1_w: torch.Tensor, n2_w: torch.Tensor,
+        wq: torch.Tensor, wk: torch.Tensor, wv: torch.Tensor, wo: torch.Tensor,
+        wr: torch.Tensor, sink_proj: torch.Tensor, gate_attn: torch.Tensor,
+        k_sw: torch.Tensor, v_sw: torch.Tensor, attn_sconv: torch.Tensor,
+        k_dyn_w: torch.Tensor, v_dyn_w: torch.Tensor,
+        q_sc: torch.Tensor, r_sc: torch.Tensor, rel_proj: torch.Tensor,
+        k_hist: torch.Tensor, v_hist: torch.Tensor, attn_hist: torch.Tensor,
+        k_cache: torch.Tensor, v_cache: torch.Tensor,
+        positions: torch.Tensor, slot_ids: torch.Tensor,
+        mlp_norm: torch.Tensor, router_w: torch.Tensor, router_b: torch.Tensor,
+        hbm_pool: torch.Tensor, base_off: torch.Tensor,
+        mlp_sconv_f32: torch.Tensor, mlp_hist: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        cur_mid, h, top_idx, top_w, kh_new, vh_new, ah_new, cur_n = base_fn(
+            cur, blocks_n, blk_mask, attn_q, mlp_q, bank_all_n, cp_msg_q,
+            c_attn_d, c_attn_g, c_attn_f, c_k_d, c_k_g, c_k_f, c_v_d, c_v_g, c_v_f, c_mlp_d, c_mlp_g, c_mlp_f,
+            n0_w, n1_w, n2_w,
+            wq, wk, wv, wo, wr, sink_proj, gate_attn,
+            k_sw, v_sw, attn_sconv, k_dyn_w, v_dyn_w, q_sc, r_sc, rel_proj,
+            k_hist, v_hist, attn_hist, k_cache, v_cache, positions, slot_ids,
+            mlp_norm, router_w, router_b,
+        )
+        pinned_slots = top_idx[0].to(torch.int32) + base_off
+        cur_out, mh_new = dec_post_op(
+            hbm_pool, pinned_slots, h[0], top_w[0], cur_mid, mlp_sconv_f32, mlp_hist,
+        )
+        return cur_out, kh_new, vh_new, ah_new, mh_new, cur_n
+
+    return _fn
+
+
+def inkling2_visit_pinned_decode_fast(
+    cur: torch.Tensor,
+    blocks_n: torch.Tensor,
+    n_blk: int,
+    layer: Any,
+    attn_q: Optional[torch.Tensor],
+    mlp_q: torch.Tensor,
+    bank_all_n: Optional[torch.Tensor],
+    cp_msg_q: Optional[torch.Tensor],
+    k_hist: torch.Tensor,
+    v_hist: torch.Tensor,
+    attn_hist: torch.Tensor,
+    mlp_hist: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    positions: torch.Tensor,
+    slot_ids: torch.Tensor,
+    hbm_pool: torch.Tensor,
+    base_off: torch.Tensor,
+    layout: dict,
+    kind: str,
+    *,
+    is_blk_bnd: bool,
+    cfg: Any,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Zero-D2H-sync whole-visit decode graph: AttnRes + attention + router + Pallas VMEM MoE + mlp ShortConv-4."""
+    dev = cur.device
+    ops = _get_inkling2_pallas_ops(layout, kind, cfg.situ_beta, cfg.situ_linear_bound)
+    if ops is None:
+        return None
+    has_prev = attn_q is not None
+    has_msgs = bank_all_n is not None and cp_msg_q is not None
+    n_head, n_kv, hd, d_rel = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.d_rel
+    cap = int(k_cache.shape[0])
+    key = (
+        f"ink2_pindec_{kind}_{n_head}_{n_kv}_{hd}_{d_rel}_{int(layer.is_swa)}_"
+        f"{int(has_prev)}_{int(has_msgs)}_{int(is_blk_bnd)}_{cap}_{cfg.num_experts_per_tok}"
+    )
+    fn = _get_compiled(
+        key,
+        _make_inkling2_visit_pinned_decode_fn(
+            n_head, n_kv, hd, d_rel, cfg.rel_extent,
+            layer.is_swa, has_prev, has_msgs, is_blk_bnd,
+            cfg.l2_clip_threshold, cfg.rel_l2_clip_threshold, cfg.rms_norm_eps,
+            cfg.log_pos_n_floor, cfg.log_pos_alpha,
+            cfg.num_experts_per_tok, cfg.routed_scaling_factor,
+            ops["dec_post"],
+        ),
+        dev,
+    )
+    blk_mask = _get_ink2_blk_mask(dev, n_blk)
+    mq = mlp_q if mlp_q.ndim == 2 else mlp_q.unsqueeze(0)
+    aq = (attn_q if attn_q.ndim == 2 else attn_q.unsqueeze(0)) if has_prev else mq
+    dummy = mq
+    if has_msgs:
+        ca_d, ca_g, ca_f = layer.ctrl_attn.down_weight, layer.ctrl_attn.gain_weight, layer.ctrl_attn.forget_weight
+        ck_d, ck_g, ck_f = layer.ctrl_k.down_weight, layer.ctrl_k.gain_weight, layer.ctrl_k.forget_weight
+        cv_d, cv_g, cv_f = layer.ctrl_v.down_weight, layer.ctrl_v.gain_weight, layer.ctrl_v.forget_weight
+        cm_d, cm_g, cm_f = layer.ctrl_mlp.down_weight, layer.ctrl_mlp.gain_weight, layer.ctrl_mlp.forget_weight
+        b_n, cp_q = bank_all_n, cp_msg_q
+    else:
+        ca_d = ca_g = ca_f = ck_d = ck_g = ck_f = cv_d = cv_g = cv_f = cm_d = cm_g = cm_f = dummy
+        b_n = blocks_n
+        cp_q = dummy
+    if layer.is_swa:
+        n0_w = n1_w = n2_w = layer.attn_norm
+        k_dw = v_dw = dummy
+    else:
+        n0_w, n1_w, n2_w = layer.q_input_norm, layer.k_input_norm, layer.v_input_norm
+        k_dw, v_dw = layer.k_sconv_proj, layer.v_sconv_proj
+    q_sc = getattr(layer, "q_sc_3d", None)
+    if q_sc is None:
+        q_sc = layer.q_l2_scale.reshape(1, -1, hd) if layer.q_l2_scale.numel() == n_head * hd else layer.q_l2_scale.reshape(1, 1, hd)
+    r_sc = getattr(layer, "r_sc_3d", None)
+    if r_sc is None:
+        r_sc = layer.rel_l2_scale.reshape(1, -1, d_rel) if layer.rel_l2_scale.numel() == n_head * d_rel else layer.rel_l2_scale.reshape(1, 1, d_rel)
+    mlp_sconv_f32 = getattr(layer, "mlp_sconv_f32", None)
+    if mlp_sconv_f32 is None:
+        mlp_sconv_f32 = layer.mlp_sconv.to(torch.float32)
+    return fn(
+        cur, blocks_n, blk_mask, aq, mq, b_n, cp_q,
+        ca_d, ca_g, ca_f, ck_d, ck_g, ck_f, cv_d, cv_g, cv_f, cm_d, cm_g, cm_f,
+        n0_w, n1_w, n2_w,
+        layer.wq, layer.wk, layer.wv, layer.wo, layer.wr, layer.attn_sink_proj, layer.gate_attn,
+        layer.k_sconv_static, layer.v_sconv_static, layer.attn_sconv,
+        k_dw, v_dw, q_sc, r_sc, layer.rel_logits_proj,
+        k_hist, v_hist, attn_hist, k_cache, v_cache, positions, slot_ids,
+        layer.mlp_norm, layer.router_w, layer.router_b,
+        hbm_pool, base_off, mlp_sconv_f32, mlp_hist,
+    )
+
+
+def _make_inkling2_final_unembed_fn(out_limit: int, eps: float, softcap: float, is_decode: bool) -> Callable:
+    def _fn(
+        cur: torch.Tensor,
+        blocks_n: torch.Tensor,
+        blk_mask: torch.Tensor,
+        out_q: torch.Tensor,
+        final_norm_w: torch.Tensor,
+        unembed_w: torch.Tensor,
+    ) -> torch.Tensor:
+        cf = cur.to(torch.float32)
+        D = cf.shape[-1]
+        cur_n = cf * torch.rsqrt(torch.mean(cf * cf, dim=-1, keepdim=True) + eps)
+        all_n = torch.cat([blocks_n, cur_n.unsqueeze(0)], dim=0).permute(1, 0, 2)  # [T, 5, D]
+        vm = torch.cat([blk_mask, torch.ones((1,), dtype=torch.bool, device=cur.device)], dim=0)
+        sc = (all_n * out_q.to(torch.float32).unsqueeze(0).unsqueeze(0)).sum(dim=-1) / math.sqrt(D)
+        sc = torch.where(vm.unsqueeze(0), sc, torch.full_like(sc, -1e30))
+        h_out = (torch.softmax(sc, dim=-1).unsqueeze(-1) * all_n).sum(dim=1)  # [T, D]
+        hn = (h_out * torch.rsqrt(torch.mean(h_out * h_out, dim=-1, keepdim=True) + eps) * final_norm_w.to(torch.float32)).to(torch.bfloat16)
+        z = torch.matmul(hn, unembed_w[:out_limit].transpose(-1, -2)).to(torch.float32)
+        return softcap * torch.tanh(z / softcap)
+
+    return _fn
+
+
+def inkling2_final_unembed_fast(
+    cur: torch.Tensor,
+    blocks_n: torch.Tensor,
+    n_blk: int,
+    out_q: torch.Tensor,
+    final_norm_w: torch.Tensor,
+    unembed_w: torch.Tensor,
+    *,
+    out_limit: int,
+    eps: float,
+    softcap: float,
+) -> torch.Tensor:
+    """Single-graph final AttnRes output mix + final_norm + 200K BF16 unembed + softcap."""
+    dev = cur.device
+    is_decode = int(cur.shape[0]) == 1
+    q1 = out_q[0] if out_q.ndim == 2 else out_q
+    blk_mask = _get_ink2_blk_mask(dev, n_blk)
+    key = f"ink2_funemb_{out_limit}_{int(unembed_w.shape[1])}_{softcap:.3g}_{int(is_decode)}"
+    fn = _get_compiled(key, _make_inkling2_final_unembed_fn(out_limit, eps, softcap, is_decode), dev)
+    return fn(cur, blocks_n, blk_mask, q1, final_norm_w, unembed_w)
+
+
+def _make_inkling2_unembed_fn(out_limit: int, eps: float, softcap: float) -> Callable:
+    def _fn(h_sel: torch.Tensor, final_norm_w: torch.Tensor, unembed_w: torch.Tensor) -> torch.Tensor:
+        hf = h_sel.to(torch.float32)
+        hn = (hf * torch.rsqrt(torch.mean(hf * hf, dim=-1, keepdim=True) + eps) * final_norm_w.to(torch.float32)).to(torch.bfloat16)
+        z = torch.matmul(hn, unembed_w[:out_limit].transpose(-1, -2)).to(torch.float32)
+        return softcap * torch.tanh(z / softcap)
+    return _fn
+
+
+def inkling2_unembed_fast(
+    h_sel: torch.Tensor,
+    final_norm_w: torch.Tensor,
+    unembed_w: torch.Tensor,
+    *,
+    out_limit: int,
+    eps: float,
+    softcap: float,
+) -> torch.Tensor:
+    """Single-graph 1-shot final_norm + 200K BF16 unembed + softcap (~1.24 ms vs 4.04 ms chunked)."""
+    key = f"ink2_unemb_{out_limit}_{int(unembed_w.shape[1])}_{softcap:.3g}"
+    fn = _get_compiled(key, _make_inkling2_unembed_fn(out_limit, eps, softcap), h_sel.device)
+    return fn(h_sel, final_norm_w, unembed_w)
+
+
+# ---------------------------------------------------------------------------
 # 14. Compiled Mistral-5 NemoChonk-Nano Kernels (GDP + DSA + Wide MoE)
 # ---------------------------------------------------------------------------
 

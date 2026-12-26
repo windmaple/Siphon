@@ -435,3 +435,146 @@ def test_gdp_recurrence_fast_matches_sequential(T: int, vlen: int):
     assert (o_fast[:vlen].cpu() - o_ref).abs().max().item() < 1e-4
     assert (S_fast.cpu() - S_ref).abs().max().item() < 1e-4
 
+
+def test_inkling2_colmajor_pallas_nvfp4_and_mxfp8_match_reference():
+    from siphon.kernels import (
+        _situ_f32,
+        eval_inkling2_colmajor_decode_and_post_pallas,
+        eval_inkling2_colmajor_decode_pallas,
+        eval_inkling2_colmajor_prefill_pallas,
+    )
+    from siphon.quant import (
+        dequant_mxfp8_torch,
+        dequant_nvfp4_torch,
+        inkling2_expert_layout,
+        inkling2_mxfp8_expert_layout,
+        pack_inkling2_layer_mxfp8_batch,
+        pack_inkling2_layer_nvfp4_batch,
+    )
+
+    rng = np.random.default_rng(137)
+    dev = get_device(prefer_tpu=True)
+    D, I, E, T, K = 512, 256, 6, 10, 4
+    x_c = torch.from_numpy(rng.normal(0.0, 0.25, size=(T, D)).astype(np.float32))
+    slot_mat = [rng.choice(E, size=K, replace=False).tolist() for _ in range(T)]
+    w_c = torch.softmax(torch.from_numpy(rng.normal(0.0, 1.0, size=(T, K)).astype(np.float32)), dim=-1)
+    residual_c = torch.from_numpy(rng.normal(0.0, 0.3, size=(1, D)).astype(np.float32))
+    mlp_sconv_c = torch.from_numpy(rng.normal(0.0, 0.2, size=(D, 4)).astype(np.float32))
+    mlp_hist_c = torch.from_numpy(rng.normal(0.0, 0.3, size=(3, D)).astype(np.float32))
+
+    def _sconv_ref(res_t, moe_t, sw_t, hist_t):
+        ext = torch.cat([hist_t, moe_t.unsqueeze(0)], dim=0)
+        acc = ext[0] * sw_t[:, 0] + ext[1] * sw_t[:, 1] + ext[2] * sw_t[:, 2] + ext[3] * sw_t[:, 3]
+        out = res_t + (ext[3] + acc).unsqueeze(0) / math.sqrt(5.0)
+        return out, ext[1:4]
+
+    # 1. Col-major NVFP4
+    nv_lay = inkling2_expert_layout(D, I, colmajor=True)
+    w13_p = rng.integers(0, 256, size=(E, 2 * I, D // 2), dtype=np.uint8)
+    w13_s = rng.integers(0x28, 0x48, size=(E, 2 * I, D // 16), dtype=np.uint8)
+    w13_o = rng.uniform(0.03, 0.08, size=(E,)).astype(np.float32)
+    w2_p = rng.integers(0, 256, size=(E, D, I // 2), dtype=np.uint8)
+    w2_s = rng.integers(0x28, 0x48, size=(E, D, I // 16), dtype=np.uint8)
+    w2_o = rng.uniform(0.03, 0.08, size=(E,)).astype(np.float32)
+
+    nv_blobs = pack_inkling2_layer_nvfp4_batch(w13_p, w13_s, w13_o, w2_p, w2_s, w2_o, nv_lay)
+    assert nv_blobs.shape == (E, *nv_lay["slot_shape"])
+    nv_pool_c = torch.from_numpy(nv_blobs)
+
+    # Verify col-major CPU unpacking matches raw weights
+    ref_nv = torch.zeros_like(x_c)
+    for t in range(T):
+        for k in range(K):
+            sid = slot_mat[t][k]
+            b = nv_pool_c[sid]
+            hdr0 = b[0, 0].view(torch.float32)
+            hdr1 = b[1, 0].view(torch.float32)
+            p13 = b[nv_lay["w13_p_r0"] : nv_lay["w13_p_r0"] + nv_lay["w13_p_nr"], :].t().contiguous().view(torch.uint8).reshape(-1)
+            s13 = b[nv_lay["w13_s_r0"] : nv_lay["w13_s_r0"] + nv_lay["w13_s_real"], :].t().contiguous().view(torch.uint8).reshape(-1)
+            p2 = b[nv_lay["w2_p_r0"] : nv_lay["w2_p_r0"] + nv_lay["w2_p_nr"], :].t().contiguous().view(torch.uint8).reshape(-1)
+            s2 = b[nv_lay["w2_s_r0"] : nv_lay["w2_s_r0"] + nv_lay["w2_s_real"], :].t().contiguous().view(torch.uint8).reshape(-1)
+            w13 = dequant_nvfp4_torch(p13, s13, hdr0, 2 * I, D).to(torch.float32)
+            w2 = dequant_nvfp4_torch(p2, s2, hdr1, D, I).to(torch.float32)
+            gu = x_c[t : t + 1] @ w13.T
+            act = _situ_f32(gu[:, 0::2], gu[:, 1::2], 4.0, 25.0)
+            ref_nv[t] += w_c[t, k] * (act @ w2.T).squeeze(0)
+
+    if HAS_TORCH_TPU:
+        nv_pool = nv_pool_c.to(dev)
+        dec_nv = eval_inkling2_colmajor_decode_pallas(
+            nv_pool, slot_mat[0], x_c[0].to(dev), w_c[0].to(dev), nv_lay, "nvfp4", 4.0, 25.0
+        )
+        assert dec_nv is not None
+        sync_device(dev)
+        assert torch.allclose(dec_nv.cpu(), ref_nv[0], rtol=2e-2, atol=0.05)
+
+        cur_nv, hist_nv = eval_inkling2_colmajor_decode_and_post_pallas(
+            nv_pool, slot_mat[0], x_c[0].to(dev), w_c[0].to(dev),
+            residual_c.to(dev), mlp_sconv_c.to(dev), mlp_hist_c.to(dev),
+            nv_lay, "nvfp4", 4.0, 25.0,
+        )
+        sync_device(dev)
+        cur_ref, hist_ref = _sconv_ref(residual_c, ref_nv[0], mlp_sconv_c, mlp_hist_c)
+        assert torch.allclose(cur_nv.cpu(), cur_ref, rtol=2e-2, atol=0.05)
+        assert torch.allclose(hist_nv.cpu(), hist_ref, rtol=2e-2, atol=0.05)
+
+        pf_nv = eval_inkling2_colmajor_prefill_pallas(
+            nv_pool, x_c.to(dev), slot_mat, w_c.to(dev), nv_lay, "nvfp4", 4.0, 25.0
+        )
+        assert pf_nv is not None
+        sync_device(dev)
+        assert torch.allclose(pf_nv.cpu(), ref_nv, rtol=2e-2, atol=0.05)
+
+    # 2. Col-major MXFP8
+    mx8_lay = inkling2_mxfp8_expert_layout(D, I, colmajor=True)
+    m13_w = rng.integers(0, 256, size=(E, 2 * I, D), dtype=np.uint8)
+    m13_s = rng.integers(114, 119, size=(E, 2 * I, D // 32), dtype=np.uint8)
+    m2_w = rng.integers(0, 256, size=(E, D, I), dtype=np.uint8)
+    m2_s = rng.integers(114, 119, size=(E, D, I // 32), dtype=np.uint8)
+
+    mx8_blobs = pack_inkling2_layer_mxfp8_batch(m13_w, m13_s, m2_w, m2_s, mx8_lay)
+    assert mx8_blobs.shape == (E, *mx8_lay["slot_shape"])
+    mx8_pool_c = torch.from_numpy(mx8_blobs)
+
+    ref_mx8 = torch.zeros_like(x_c)
+    for t in range(T):
+        for k in range(K):
+            sid = slot_mat[t][k]
+            b = mx8_pool_c[sid]
+            w13_u = b[mx8_lay["w13_w_r0"] : mx8_lay["w13_w_r0"] + mx8_lay["w13_w_nr"], :].t().contiguous().view(torch.uint8).reshape(-1)
+            s13_u = b[mx8_lay["w13_s_r0"] : mx8_lay["w13_s_r0"] + mx8_lay["w13_s_real"], :].t().contiguous().view(torch.uint8).reshape(-1)
+            w2_u = b[mx8_lay["w2_w_r0"] : mx8_lay["w2_w_r0"] + mx8_lay["w2_w_nr"], :].t().contiguous().view(torch.uint8).reshape(-1)
+            s2_u = b[mx8_lay["w2_s_r0"] : mx8_lay["w2_s_r0"] + mx8_lay["w2_s_real"], :].t().contiguous().view(torch.uint8).reshape(-1)
+            w13 = dequant_mxfp8_torch(w13_u, s13_u, 2 * I, D).to(torch.float32)
+            w2 = dequant_mxfp8_torch(w2_u, s2_u, D, I).to(torch.float32)
+            gu = x_c[t : t + 1] @ w13.T
+            act = _situ_f32(gu[:, 0::2], gu[:, 1::2], 4.0, 25.0)
+            ref_mx8[t] += w_c[t, k] * (act @ w2.T).squeeze(0)
+
+    if HAS_TORCH_TPU:
+        mx8_pool = mx8_pool_c.to(dev)
+        dec_mx8 = eval_inkling2_colmajor_decode_pallas(
+            mx8_pool, slot_mat[0], x_c[0].to(dev), w_c[0].to(dev), mx8_lay, "mxfp8", 4.0, 25.0
+        )
+        assert dec_mx8 is not None
+        sync_device(dev)
+        assert torch.allclose(dec_mx8.cpu(), ref_mx8[0], rtol=2e-2, atol=0.05)
+
+        cur_mx8, hist_mx8 = eval_inkling2_colmajor_decode_and_post_pallas(
+            mx8_pool, slot_mat[0], x_c[0].to(dev), w_c[0].to(dev),
+            residual_c.to(dev), mlp_sconv_c.to(dev), mlp_hist_c.to(dev),
+            mx8_lay, "mxfp8", 4.0, 25.0,
+        )
+        sync_device(dev)
+        cur_ref8, hist_ref8 = _sconv_ref(residual_c, ref_mx8[0], mlp_sconv_c, mlp_hist_c)
+        assert torch.allclose(cur_mx8.cpu(), cur_ref8, rtol=2e-2, atol=0.05)
+        assert torch.allclose(hist_mx8.cpu(), hist_ref8, rtol=2e-2, atol=0.05)
+
+        pf_mx8 = eval_inkling2_colmajor_prefill_pallas(
+            mx8_pool, x_c.to(dev), slot_mat, w_c.to(dev), mx8_lay, "mxfp8", 4.0, 25.0
+        )
+        assert pf_mx8 is not None
+        sync_device(dev)
+        assert torch.allclose(pf_mx8.cpu(), ref_mx8, rtol=2e-2, atol=0.05)
+
+

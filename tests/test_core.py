@@ -143,6 +143,76 @@ def test_tpu_sync_expert_pool_lru_and_dma():
         pool.close()
 
 
+def test_tpu_sync_expert_pool_wide_colmajor_tile_dma():
+    """Verify (8, 128) physical HBM tile pre-tiling for wide slot_cols > 128 (Inkling-2-Mini colmajor)."""
+    dev = get_device()
+    slot_rows, slot_cols = 16, 256
+    pool = TpuSyncExpertPool(
+        num_layers=2,
+        num_experts_per_layer=6,
+        slot_shape=(slot_rows, slot_cols),
+        hbm_slots=4,
+        use_tpu_sync=True,
+        device=dev,
+    )
+    try:
+        base_pat = (
+            np.arange(slot_rows, dtype=np.int32)[:, None] * 1000
+            + np.arange(slot_cols, dtype=np.int32)[None, :]
+        )
+        # Populate first 6 individually and last 6 via batch
+        for gid in range(6):
+            pool.populate_expert(gid, base_pat + gid * 100000)
+        batch_arr = np.stack([base_pat + gid * 100000 for gid in range(6, 12)], axis=0)
+        pool.populate_batch(list(range(6, 12)), batch_arr)
+        pool.finalize_loading()
+
+        # Fetch cold experts (including batch-populated ones) via tpu-sync H2D DMA
+        req = [8, 9, 10, 11]
+        slots = pool.ensure_resident_batch(req)
+        for gid, s in zip(req, slots):
+            got = pool.hbm_pool[s].cpu().numpy()
+            expected = base_pat + gid * 100000
+            assert np.array_equal(got, expected), f"Tile DMA mismatch for gid={gid}"
+    finally:
+        pool.close()
+
+
+def test_tpu_sync_expert_pool_pinned_prefix_never_evicted():
+    """Verify pinned_slots prefix stays at fixed HBM slot == gid across LRU evictions."""
+    dev = get_device()
+    slot_rows, slot_cols = 8, 128
+    pool = TpuSyncExpertPool(
+        num_layers=2,
+        num_experts_per_layer=6,
+        slot_shape=(slot_rows, slot_cols),
+        hbm_slots=6,
+        pinned_slots=4,
+        use_tpu_sync=True,
+        device=dev,
+    )
+    try:
+        for gid in range(12):
+            pool.populate_expert(gid, np.full((slot_rows, slot_cols), gid + 50, dtype=np.int32))
+        pool.finalize_loading()
+
+        # Cycle through all unpinned experts 4..11 repeatedly (only 2 dynamic slots: 4, 5)
+        for pair in ([6, 7], [8, 9], [10, 11], [4, 5]):
+            slots = pool.ensure_resident_batch(pair)
+            assert all(s >= 4 for s in slots), f"Unpinned expert overwrote pinned slot: {slots}"
+
+        # Pinned prefix 0..3 must still sit untouched at exact fixed slots 0..3 with 0 misses
+        prev_misses = pool.telemetry.hbm_misses
+        pin_slots = pool.ensure_resident_batch([0, 1, 2, 3])
+        assert pin_slots == [0, 1, 2, 3]
+        assert pool.telemetry.hbm_misses == prev_misses
+        for gid in range(4):
+            val = pool.hbm_pool[gid].cpu().numpy()
+            assert int(val[0, 0]) == gid + 50
+    finally:
+        pool.close()
+
+
 def test_tpu_sync_expert_pool_3tier_ssd_overflow(tmp_path):
     dev = get_device()
     slot_rows, slot_cols = 8, 128  # 4 KiB/slot

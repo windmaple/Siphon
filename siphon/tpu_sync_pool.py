@@ -152,6 +152,7 @@ class TpuSyncExpertPool:
         on_demand_loader: Optional[Callable[[int], np.ndarray]] = None,
         ssd_loader_workers: int = 1,
         eviction_policy: str = "lru",
+        pinned_slots: int = 0,
         device: Optional[torch.device] = None,
     ):
         self.num_layers = num_layers
@@ -161,6 +162,7 @@ class TpuSyncExpertPool:
         self.slot_rows, self.slot_cols = slot_shape
         self.slot_bytes = self.slot_rows * self.slot_cols * 4
         self.hbm_slots = min(hbm_slots, self.total_experts)
+        self.pinned_slots = max(0, min(int(pinned_slots), self.hbm_slots))
         self.device = device if device is not None else get_device(prefer_tpu=use_tpu_sync)
         self.is_tpu = self.device.type == "tpu"
         self.use_tpu_sync = bool(use_tpu_sync and HAS_TPU_SYNC and self.is_tpu)
@@ -349,9 +351,30 @@ class TpuSyncExpertPool:
         assert self._host_fallback is not None
         return self._host_fallback
 
+    def _maybe_tile_for_dma(self, arr: np.ndarray) -> np.ndarray:
+        """Pre-tile `(..., R, C)` into TPU v5e `(8, 128)` HBM physical tile order when `C > 128`.
+
+        `tpu-sync-torch` DMAs raw host slab bytes directly into TPU HBM bypassing XLA layout
+        conversion. For `C == 128`, row-major is already `(8, 128)` tile-order; for `C > 128`
+        (e.g. col-major `(504, 2304)` Inkling-2-Mini slabs), pre-tiling `(R//8, C//128, 8, 128)`
+        at load time makes raw H2D DMA land in bit-exact XLA layout with zero runtime cost.
+        """
+        if self._mgr is None or self.slot_cols <= 128:
+            return arr
+        R, C = self.slot_rows, self.slot_cols
+        assert R % 8 == 0 and C % 128 == 0, f"TPU DMA pre-tiling requires (R%8==0, C%128==0), got ({R}, {C})"
+        if arr.ndim == 2:
+            return np.ascontiguousarray(
+                arr.reshape(R // 8, 8, C // 128, 128).transpose(0, 2, 1, 3)
+            ).reshape(R, C)
+        n = arr.shape[0]
+        return np.ascontiguousarray(
+            arr.reshape(n, R // 8, 8, C // 128, 128).transpose(0, 1, 3, 2, 4)
+        ).reshape(n, R, C)
+
     def populate_expert(self, global_id: int, packed_int32: np.ndarray) -> None:
-        """Write one packed expert [slot_rows, 128] int32 into Tier 3 SSD and/or Tier 2 Host."""
-        arr = np.ascontiguousarray(packed_int32, dtype=np.int32)
+        """Write one packed expert [slot_rows, slot_cols] int32 into Tier 3 SSD and/or Tier 2 Host."""
+        arr = self._maybe_tile_for_dma(np.ascontiguousarray(packed_int32, dtype=np.int32))
         if self.uses_ssd_tier:
             assert self._ssd_fd is not None
             os.pwrite(self._ssd_fd, arr.tobytes(), global_id * self.slot_bytes)
@@ -363,8 +386,8 @@ class TpuSyncExpertPool:
             self._host_view()[global_id] = arr
 
     def populate_batch(self, global_ids: Sequence[int], packed_batch: np.ndarray) -> None:
-        """Write a batch [N, slot_rows, 128] int32 into Tier 3 SSD and/or Tier 2 Host."""
-        arr = np.ascontiguousarray(packed_batch, dtype=np.int32)
+        """Write a batch [N, slot_rows, slot_cols] int32 into Tier 3 SSD and/or Tier 2 Host."""
+        arr = self._maybe_tile_for_dma(np.ascontiguousarray(packed_batch, dtype=np.int32))
         if self.uses_ssd_tier:
             assert self._ssd_fd is not None
             # Check if global_ids are contiguous for a single fast pwrite!
@@ -409,6 +432,10 @@ class TpuSyncExpertPool:
         else:
             seen = set()
             init_gids = []
+            # Pinned prefix (gid 0..pinned_slots-1) always occupies fixed HBM slots 0..pinned_slots-1
+            for g in range(self.pinned_slots):
+                seen.add(g)
+                init_gids.append(g)
             for g in warm_priority_ids:
                 ig = int(g)
                 if ig not in seen:
@@ -432,7 +459,10 @@ class TpuSyncExpertPool:
         dst_slots = []
         for g in init_gids:
             slot = self._free_slots.pop()
-            self._lru[g] = slot
+            if g < self.pinned_slots:
+                assert slot == g, f"Pinned gid {g} must map to fixed HBM slot {g}, got {slot}"
+            else:
+                self._lru[g] = slot
             dst_slots.append(slot)
 
         if self._mgr is not None:
@@ -512,6 +542,11 @@ class TpuSyncExpertPool:
 
         return [self._host_lru[int(g)] for g in global_ids]
 
+    def record_pinned_hits(self, n: int) -> None:
+        """Record zero-sync HBM hits for permanently pinned prefix slots."""
+        self.telemetry.total_lookups += n
+        self.telemetry.hbm_hits += n
+
     def ensure_resident_batch(self, global_ids: Sequence[int]) -> List[int]:
         """Ensure all `global_ids` are resident in TPU HBM and return their HBM slot indices."""
         unique_ids: List[int] = []
@@ -528,7 +563,9 @@ class TpuSyncExpertPool:
 
         for gid in unique_ids:
             self.telemetry.total_lookups += 1
-            if gid in self._lru:
+            if gid < self.pinned_slots:
+                self.telemetry.hbm_hits += 1
+            elif gid in self._lru:
                 self.telemetry.hbm_hits += 1
                 self._lru.move_to_end(gid)
             else:
@@ -575,7 +612,7 @@ class TpuSyncExpertPool:
             self.telemetry.dma_time_s += dt
             self.telemetry.dma_bytes_h2d += len(miss_gids) * self.slot_bytes
 
-        return [self._lru[int(g)] for g in global_ids]
+        return [int(g) if int(g) < self.pinned_slots else self._lru[int(g)] for g in global_ids]
 
     def prefetch_async(
         self, global_ids: Sequence[int], pinned_gids: Optional[Sequence[int]] = None

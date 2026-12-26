@@ -32,6 +32,8 @@ from siphon.quant import (
     inkling2_mxfp8_expert_layout,
     pack_inkling2_expert_mxfp8,
     pack_inkling2_expert_nvfp4,
+    pack_inkling2_layer_mxfp8_batch,
+    pack_inkling2_layer_nvfp4_batch,
     slice_blob_f32,
     slice_blob_u8,
 )
@@ -284,11 +286,15 @@ class Inkling2Cache:
     mlp_hist: List[torch.Tensor]
     slot_ids_swa: torch.Tensor
     slot_ids_full: torch.Tensor
+    pos_arange: torch.Tensor
     seq_len: int = 0
 
     @classmethod
     def create(cls, cfg: Inkling2Config, max_ctx: int = 4096, device: Optional[torch.device] = None) -> "Inkling2Cache":
+        from siphon.kernels import is_fast_mode
+
         dev = device if device is not None else get_device()
+        kv_dtype = torch.bfloat16 if (is_fast_mode() and dev.type == "tpu") else torch.float32
         is_swa = cfg.is_swa
         visit_is_swa: List[bool] = []
         for ip in range(cfg.core_start):
@@ -304,8 +310,8 @@ class Inkling2Cache:
         k_hist, v_hist, attn_hist, mlp_hist = [], [], [], []
         for swa in visit_is_swa:
             cap = cfg.sliding_window_size if swa else max_ctx
-            k_cache.append(torch.zeros((cap, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.float32, device=dev))
-            v_cache.append(torch.zeros((cap, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.float32, device=dev))
+            k_cache.append(torch.zeros((cap, cfg.num_key_value_heads, cfg.head_dim), dtype=kv_dtype, device=dev))
+            v_cache.append(torch.zeros((cap, cfg.num_key_value_heads, cfg.head_dim), dtype=kv_dtype, device=dev))
             k_hist.append(torch.zeros((3, kv_dim), dtype=torch.float32, device=dev))
             v_hist.append(torch.zeros((3, kv_dim), dtype=torch.float32, device=dev))
             attn_hist.append(torch.zeros((3, cfg.hidden_size), dtype=torch.float32, device=dev))
@@ -321,6 +327,7 @@ class Inkling2Cache:
             mlp_hist=mlp_hist,
             slot_ids_swa=torch.arange(cfg.sliding_window_size, dtype=torch.long, device=dev),
             slot_ids_full=torch.arange(max_ctx, dtype=torch.long, device=dev),
+            pos_arange=torch.arange(max_ctx + 128, dtype=torch.long, device=dev),
             seq_len=0,
         )
 
@@ -369,6 +376,41 @@ class Inkling2Model(nn.Module):
             else {ip: ("nvfp4", ip) for ip in range(cfg.num_hidden_layers)}
         )
 
+        # Pre-shaped static views to avoid eager reshape/unsqueeze ops during decode
+        n_head, hd, d_rel = cfg.num_attention_heads, cfg.head_dim, cfg.d_rel
+        for lyr in self.layers:
+            lyr.q_sc_3d = (
+                lyr.q_l2_scale.reshape(1, -1, hd)
+                if lyr.q_l2_scale.numel() == n_head * hd
+                else lyr.q_l2_scale.reshape(1, 1, hd)
+            )
+            lyr.r_sc_3d = (
+                lyr.rel_l2_scale.reshape(1, -1, d_rel)
+                if lyr.rel_l2_scale.numel() == n_head * d_rel
+                else lyr.rel_l2_scale.reshape(1, 1, d_rel)
+            )
+            lyr.mlp_sconv_f32 = (
+                lyr.mlp_sconv if lyr.mlp_sconv.dtype == torch.float32 else lyr.mlp_sconv.to(torch.float32)
+            )
+        self._attn_q_2d = [q if q.ndim == 2 else q.unsqueeze(0) for q in attn_res_attn_q]
+        self._mlp_q_2d = [q if q.ndim == 2 else q.unsqueeze(0) for q in attn_res_mlp_q]
+
+        # Pre-allocate TPU scalar base offsets for permanently pinned HBM expert layers
+        self._pinned_base_t: Dict[int, torch.Tensor] = {}
+        for ip in range(cfg.num_hidden_layers):
+            p_kind, p_lidx = self.layer_expert_route[ip]
+            p_pool = self.mxfp8_pool if p_kind == "mxfp8" else self.expert_pool
+            p_lay = self.mxfp8_layout if p_kind == "mxfp8" else self.expert_layout
+            if (
+                p_pool is not None
+                and p_lay is not None
+                and p_lay.get("colmajor", False)
+                and (p_lidx + 1) * cfg.n_routed_experts <= p_pool.pinned_slots
+            ):
+                self._pinned_base_t[ip] = torch.tensor(
+                    p_lidx * cfg.n_routed_experts, dtype=torch.int32, device=self.device
+                )
+
     def create_cache(self, max_ctx: int = 4096) -> Inkling2Cache:
         return Inkling2Cache.create(self.cfg, max_ctx=max_ctx, device=self.device)
 
@@ -391,6 +433,8 @@ class Inkling2Model(nn.Module):
         I = self.cfg.intermediate_size
 
         from siphon.kernels import (
+            eval_inkling2_colmajor_decode_pallas,
+            eval_inkling2_colmajor_prefill_pallas,
             eval_mxfp8_experts_decode_fast,
             eval_mxfp8_moe_ragged,
             eval_nvfp4_experts_decode_fast,
@@ -398,35 +442,70 @@ class Inkling2Model(nn.Module):
             is_fast_mode,
         )
 
+        is_colmajor = bool(lay.get("colmajor", False))
         if is_fast_mode() and self.device.type == "tpu":
-            if T == 1:
-                if is_mx8:
-                    return eval_mxfp8_experts_decode_fast(
+            if is_colmajor:
+                if T == 1:
+                    pal = eval_inkling2_colmajor_decode_pallas(
+                        pool.hbm_pool, slot_mat[0], x_b_all[0], top_w_f[0], lay, pool_kind,
+                        self.cfg.situ_beta, self.cfg.situ_linear_bound,
+                    )
+                    if pal is not None:
+                        return pal.unsqueeze(0)
+                else:
+                    pal_pf = eval_inkling2_colmajor_prefill_pallas(
+                        pool.hbm_pool, x_b_all, slot_mat, top_w_f, lay, pool_kind,
+                        self.cfg.situ_beta, self.cfg.situ_linear_bound,
+                    )
+                    if pal_pf is not None:
+                        return pal_pf
+            else:
+                if T == 1:
+                    if is_mx8:
+                        return eval_mxfp8_experts_decode_fast(
+                            pool.hbm_pool, slot_mat[0], x_b_all[0], top_w_f[0], lay,
+                            self.cfg.situ_beta, self.cfg.situ_linear_bound,
+                        ).unsqueeze(0)
+                    return eval_nvfp4_experts_decode_fast(
                         pool.hbm_pool, slot_mat[0], x_b_all[0], top_w_f[0], lay,
                         self.cfg.situ_beta, self.cfg.situ_linear_bound,
                     ).unsqueeze(0)
-                return eval_nvfp4_experts_decode_fast(
-                    pool.hbm_pool, slot_mat[0], x_b_all[0], top_w_f[0], lay,
-                    self.cfg.situ_beta, self.cfg.situ_linear_bound,
-                ).unsqueeze(0)
-            ragged_out = (
-                eval_mxfp8_moe_ragged(
-                    pool.hbm_pool, x_b_all, slot_mat, top_w_f, lay,
-                    self.cfg.situ_beta, self.cfg.situ_linear_bound,
+                ragged_out = (
+                    eval_mxfp8_moe_ragged(
+                        pool.hbm_pool, x_b_all, slot_mat, top_w_f, lay,
+                        self.cfg.situ_beta, self.cfg.situ_linear_bound,
+                    )
+                    if is_mx8
+                    else eval_nvfp4_moe_ragged(
+                        pool.hbm_pool, x_b_all, slot_mat, top_w_f, lay,
+                        self.cfg.situ_beta, self.cfg.situ_linear_bound,
+                    )
                 )
-                if is_mx8
-                else eval_nvfp4_moe_ragged(
-                    pool.hbm_pool, x_b_all, slot_mat, top_w_f, lay,
-                    self.cfg.situ_beta, self.cfg.situ_linear_bound,
-                )
-            )
-            if ragged_out is not None:
-                return ragged_out
+                if ragged_out is not None:
+                    return ragged_out
 
         def _run_chunk(slot_ids_k: List[int], w_kt: torch.Tensor) -> torch.Tensor:
             idx_t = torch.tensor(slot_ids_k, dtype=torch.long, device=self.device)
-            blobs = pool.hbm_pool.index_select(0, idx_t)  # [K, rows, 128]
-            if is_mx8:
+            blobs = pool.hbm_pool.index_select(0, idx_t)
+            kk = blobs.shape[0]
+            if is_colmajor:
+                if is_mx8:
+                    w13_w = blobs[:, lay["w13_w_r0"] : lay["w13_w_r0"] + lay["w13_w_nr"], :].transpose(1, 2).contiguous().view(torch.uint8).reshape(kk, -1)
+                    w13_s = blobs[:, lay["w13_s_r0"] : lay["w13_s_r0"] + lay["w13_s_real"], :].transpose(1, 2).contiguous().view(torch.uint8).reshape(kk, -1)
+                    w2_w = blobs[:, lay["w2_w_r0"] : lay["w2_w_r0"] + lay["w2_w_nr"], :].transpose(1, 2).contiguous().view(torch.uint8).reshape(kk, -1)
+                    w2_s = blobs[:, lay["w2_s_r0"] : lay["w2_s_r0"] + lay["w2_s_real"], :].transpose(1, 2).contiguous().view(torch.uint8).reshape(kk, -1)
+                    w13 = dequant_mxfp8_torch(w13_w, w13_s, 2 * I, D)
+                    w2 = dequant_mxfp8_torch(w2_w, w2_s, D, I)
+                else:
+                    hdr0 = blobs[:, 0, 0].contiguous().view(torch.float32)
+                    hdr1 = blobs[:, 1, 0].contiguous().view(torch.float32)
+                    w13_p = blobs[:, lay["w13_p_r0"] : lay["w13_p_r0"] + lay["w13_p_nr"], :].transpose(1, 2).contiguous().view(torch.uint8).reshape(kk, -1)
+                    w13_s = blobs[:, lay["w13_s_r0"] : lay["w13_s_r0"] + lay["w13_s_real"], :].transpose(1, 2).contiguous().view(torch.uint8).reshape(kk, -1)
+                    w2_p = blobs[:, lay["w2_p_r0"] : lay["w2_p_r0"] + lay["w2_p_nr"], :].transpose(1, 2).contiguous().view(torch.uint8).reshape(kk, -1)
+                    w2_s = blobs[:, lay["w2_s_r0"] : lay["w2_s_r0"] + lay["w2_s_real"], :].transpose(1, 2).contiguous().view(torch.uint8).reshape(kk, -1)
+                    w13 = dequant_nvfp4_torch(w13_p, w13_s, hdr0, 2 * I, D)
+                    w2 = dequant_nvfp4_torch(w2_p, w2_s, hdr1, D, I)
+            elif is_mx8:
                 w13 = dequant_mxfp8_torch(
                     slice_blob_u8(blobs, lay["w13_w_off"], lay["w13_w_bytes"]),
                     slice_blob_u8(blobs, lay["w13_s_off"], lay["w13_s_bytes"]),
@@ -519,8 +598,8 @@ class Inkling2Model(nn.Module):
             cache.k_hist[visit] = kh_ext[vlen : vlen + 3]
             cache.v_hist[visit] = vh_ext[vlen : vlen + 3]
             write_slots = (positions % cap) if layer.is_swa else positions
-            k_cache[write_slots] = k.to(torch.float32)
-            v_cache[write_slots] = v.to(torch.float32)
+            k_cache[write_slots] = k.to(k_cache.dtype)
+            v_cache[write_slots] = v.to(v_cache.dtype)
             slot_ids = cache.slot_ids_swa if layer.is_swa else cache.slot_ids_full
             a_sconv, ah_ext = inkling2_attn_post_fast(
                 q_scaled, k_cache, v_cache, rel_logits, sinks, gate_a,
@@ -576,8 +655,8 @@ class Inkling2Model(nn.Module):
 
         if layer.is_swa:
             write_slots = positions % cap
-            k_cache[write_slots] = k.to(torch.float32)
-            v_cache[write_slots] = v.to(torch.float32)
+            k_cache[write_slots] = k.to(k_cache.dtype)
+            v_cache[write_slots] = v.to(v_cache.dtype)
 
             slot_ids = cache.slot_ids_swa
             dist = (positions.unsqueeze(1) - slot_ids.unsqueeze(0)) % cap
@@ -585,8 +664,8 @@ class Inkling2Model(nn.Module):
             valid = (key_pos >= 0) & (dist < cap)
             rel_idx = torch.clamp(dist, 0, rel_ext)
         else:
-            k_cache[positions] = k.to(torch.float32)
-            v_cache[positions] = v.to(torch.float32)
+            k_cache[positions] = k.to(k_cache.dtype)
+            v_cache[positions] = v.to(v_cache.dtype)
 
             key_pos = cache.slot_ids_full.unsqueeze(0)
             dist = positions.unsqueeze(1) - key_pos
@@ -640,10 +719,15 @@ class Inkling2Model(nn.Module):
 
         from siphon.kernels import (
             bf16_linear_chunked_fast,
+            eval_inkling2_colmajor_decode_and_post_pallas,
             inkling2_attn_res_mix_fast,
+            inkling2_final_unembed_fast,
             inkling2_loop_ctrl_fast,
             inkling2_mlp_post_fast,
             inkling2_router_fast,
+            inkling2_unembed_fast,
+            inkling2_visit_attn_to_router_fast,
+            inkling2_visit_pinned_decode_fast,
             is_fast_mode,
             rmsnorm_fast,
         )
@@ -655,6 +739,180 @@ class Inkling2Model(nn.Module):
         raw_emb = self.embed_w[ids]
         cur = _rn(raw_emb, self.embed_norm_w, cfg.rms_norm_eps)
         record_layer("embed", cur)
+
+        use_fused_visit = (
+            use_fast
+            and cfg.core_start == cfg.n_layers_per_attn_res_block
+            and (cfg.core_end - cfg.core_start) == 2 * cfg.n_layers_per_attn_res_block
+            and cfg.num_hidden_layers <= 4 * cfg.n_layers_per_attn_res_block
+        )
+
+        if use_fused_visit:
+            positions = (
+                torch.tensor([pos_start], dtype=torch.long, device=self.device)
+                if T == 1
+                else (pos_start + torch.arange(T, dtype=torch.long, device=self.device))
+            )
+            blocks_n = torch.zeros((4, T, cfg.hidden_size), dtype=torch.float32, device=self.device)
+            n_blk = 0
+            visit = 0
+
+            def run_visit_fused(ip: int, bank_all_n: Optional[torch.Tensor]) -> torch.Tensor:
+                nonlocal cur, n_blk, visit
+                layer: Inkling2LayerTrunk = self.layers[ip]
+                is_blk_bnd = (ip % cfg.n_layers_per_attn_res_block == 0)
+                slot_ids = cache.slot_ids_swa if layer.is_swa else cache.slot_ids_full
+                pool_kind, pool_layer_idx = self.layer_expert_route[ip]
+                active_pool = self.mxfp8_pool if pool_kind == "mxfp8" else self.expert_pool
+                assert active_pool is not None
+                active_lay = self.mxfp8_layout if pool_kind == "mxfp8" else self.expert_layout
+                assert active_lay is not None
+                layer_base = pool_layer_idx * cfg.n_routed_experts
+                attn_q_i = self._attn_q_2d[ip - 1] if ip > 0 else None
+                mlp_q_i = self._mlp_q_2d[ip]
+                cp_q_i = self.cross_pass_msg_q[ip] if bank_all_n is not None else None
+
+                # Zero-D2H-sync whole-visit decode graph for permanently pinned HBM layers (all 36 Core visits!)
+                base_off_t = self._pinned_base_t.get(ip) if T == 1 else None
+                if base_off_t is not None:
+                    pin_res = inkling2_visit_pinned_decode_fast(
+                        cur, blocks_n, n_blk, layer,
+                        attn_q_i, mlp_q_i, bank_all_n, cp_q_i,
+                        cache.k_hist[visit], cache.v_hist[visit], cache.attn_hist[visit], cache.mlp_hist[visit],
+                        cache.k_cache[visit], cache.v_cache[visit],
+                        positions, slot_ids,
+                        active_pool.hbm_pool, base_off_t,
+                        active_lay, pool_kind,
+                        is_blk_bnd=is_blk_bnd,
+                        cfg=cfg,
+                    )
+                    if pin_res is not None:
+                        cur, kh_n, vh_n, ah_n, mh_n, cur_n = pin_res
+                        cache.k_hist[visit] = kh_n
+                        cache.v_hist[visit] = vh_n
+                        cache.attn_hist[visit] = ah_n
+                        cache.mlp_hist[visit] = mh_n
+                        if is_blk_bnd:
+                            blocks_n[n_blk] = cur_n
+                            n_blk += 1
+                        active_pool.record_pinned_hits(cfg.num_experts_per_tok)
+                        record_layer(f"visit.{visit:02d}.layer.{ip:02d}", cur)
+                        visit += 1
+                        return cur
+
+                cur_mid, mlp_in, top_idx, top_w, kh_ext, vh_ext, ah_ext, cur_n = (
+                    inkling2_visit_attn_to_router_fast(
+                        cur, blocks_n, n_blk, layer,
+                        attn_q_i, mlp_q_i, bank_all_n, cp_q_i,
+                        cache.k_hist[visit], cache.v_hist[visit], cache.attn_hist[visit],
+                        cache.k_cache[visit], cache.v_cache[visit],
+                        positions, slot_ids,
+                        is_blk_bnd=is_blk_bnd,
+                        cfg=cfg,
+                    )
+                )
+                if T == 1:
+                    cache.k_hist[visit] = kh_ext
+                    cache.v_hist[visit] = vh_ext
+                    cache.attn_hist[visit] = ah_ext
+                else:
+                    cache.k_hist[visit] = kh_ext[vlen : vlen + 3].clone()
+                    cache.v_hist[visit] = vh_ext[vlen : vlen + 3].clone()
+                    cache.attn_hist[visit] = ah_ext[vlen : vlen + 3].clone()
+                if is_blk_bnd:
+                    blocks_n[n_blk] = cur_n
+                    n_blk += 1
+
+                if T == 1 and active_lay.get("colmajor", False):
+                    eids = top_idx[0].tolist()
+                    flat_slots = active_pool.ensure_resident_batch([layer_base + int(e) for e in eids])
+                    fused_res = eval_inkling2_colmajor_decode_and_post_pallas(
+                        active_pool.hbm_pool, flat_slots, mlp_in[0], top_w[0],
+                        cur_mid, layer.mlp_sconv_f32, cache.mlp_hist[visit],
+                        active_lay, pool_kind, cfg.situ_beta, cfg.situ_linear_bound,
+                    )
+                    if fused_res is not None:
+                        cur, cache.mlp_hist[visit] = fused_res
+                        record_layer(f"visit.{visit:02d}.layer.{ip:02d}", cur)
+                        visit += 1
+                        return cur
+
+                top_idx_np = top_idx[:vlen].cpu().numpy()
+                if ip in self._pinned_base_t:
+                    slot_mat = [[layer_base + int(e) for e in row] for row in top_idx_np]
+                    active_pool.record_pinned_hits(vlen * cfg.num_experts_per_tok)
+                    moe_out = self._eval_moe_tokens(mlp_in[:vlen], active_pool, slot_mat, top_w[:vlen], pool_kind)
+                else:
+                    moe_parts = []
+                    dyn_slots = max(cfg.num_experts_per_tok, active_pool.hbm_slots - active_pool.pinned_slots)
+                    step_t = max(1, min(vlen, max(1, dyn_slots // cfg.num_experts_per_tok)))
+                    for t0 in range(0, vlen, step_t):
+                        t1 = min(vlen, t0 + step_t)
+                        sub_idx = top_idx_np[t0:t1]
+                        flat_gids = [layer_base + int(e) for e in sub_idx.reshape(-1)]
+                        flat_slots = active_pool.ensure_resident_batch(flat_gids)
+                        slot_mat = [
+                            flat_slots[r * cfg.num_experts_per_tok : (r + 1) * cfg.num_experts_per_tok]
+                            for r in range(t1 - t0)
+                        ]
+                        moe_parts.append(
+                            self._eval_moe_tokens(mlp_in[t0:t1], active_pool, slot_mat, top_w[t0:t1], pool_kind)
+                        )
+                    moe_out = moe_parts[0] if len(moe_parts) == 1 else torch.cat(moe_parts, dim=0)
+                if vlen < T:
+                    pad_z = torch.zeros((T - vlen, cfg.hidden_size), dtype=moe_out.dtype, device=self.device)
+                    moe_out = torch.cat([moe_out, pad_z], dim=0)
+                cur, mh_ext = inkling2_mlp_post_fast(cur_mid, moe_out, layer.mlp_sconv, cache.mlp_hist[visit])
+                cache.mlp_hist[visit] = mh_ext[vlen : vlen + 3].clone()
+                record_layer(f"visit.{visit:02d}.layer.{ip:02d}", cur)
+                visit += 1
+                return cur
+
+            # Prelude: L0..5
+            for ip in range(cfg.core_start):
+                run_visit_fused(ip, None)
+
+            # Looped Core: L6..17 x 3 passes
+            prelude = cur
+            prelude_n_blk = n_blk
+            for p_idx in range(cfg.num_passes):
+                bank_all_n = None
+                if p_idx > 0:
+                    bank_out_n = cur * torch.rsqrt(torch.mean(cur * cur, dim=-1, keepdim=True) + cfg.rms_norm_eps)
+                    bank_all_n = torch.stack([blocks_n[prelude_n_blk + 1], bank_out_n], dim=0)
+                    cur = prelude
+                    n_blk = prelude_n_blk
+                for ip in range(cfg.core_start, cfg.core_end):
+                    run_visit_fused(ip, bank_all_n)
+
+            # Coda: L18..23
+            for ip in range(cfg.core_end, cfg.num_hidden_layers):
+                run_visit_fused(ip, None)
+
+            cache.seq_len += vlen
+            if T == 1:
+                return inkling2_final_unembed_fast(
+                    cur, blocks_n, n_blk, self.attn_res_out_q, self.final_norm_w, self.unembed_w,
+                    out_limit=cfg.unpadded_vocab_size, eps=cfg.rms_norm_eps, softcap=cfg.logit_softcap,
+                )
+            if return_last_only:
+                return inkling2_final_unembed_fast(
+                    cur[vlen - 1 : vlen].clone(),
+                    blocks_n[:, vlen - 1 : vlen, :].clone(),
+                    n_blk, self.attn_res_out_q, self.final_norm_w, self.unembed_w,
+                    out_limit=cfg.unpadded_vocab_size, eps=cfg.rms_norm_eps, softcap=cfg.logit_softcap,
+                )
+            cur_f_n = cur * torch.rsqrt(torch.mean(cur * cur, dim=-1, keepdim=True) + cfg.rms_norm_eps)
+            all_out_n = torch.cat([blocks_n[:n_blk], cur_f_n.unsqueeze(0)], dim=0).permute(1, 0, 2)
+            q_out = self.attn_res_out_q.to(torch.float32)
+            if q_out.ndim == 2:
+                q_out = q_out[0]
+            sc_out = (all_out_n * q_out.unsqueeze(0).unsqueeze(0)).sum(dim=-1) / math.sqrt(cfg.hidden_size)
+            h_out = (torch.softmax(sc_out, dim=-1).unsqueeze(-1) * all_out_n).sum(dim=1)
+            return inkling2_unembed_fast(
+                h_out[:vlen].clone(), self.final_norm_w, self.unembed_w,
+                out_limit=cfg.unpadded_vocab_size, eps=cfg.rms_norm_eps, softcap=cfg.logit_softcap,
+            )
 
         blocks: List[torch.Tensor] = []
         visit = 0
@@ -830,7 +1088,7 @@ class Inkling2Model(nn.Module):
         cls,
         model_dir: str | Path,
         *,
-        hbm_expert_gb: float = 5.5,
+        hbm_expert_gb: float = 11.0,
         use_tpu_sync: bool = True,
         enable_shm: bool = False,
         device: Optional[torch.device] = None,
@@ -839,7 +1097,12 @@ class Inkling2Model(nn.Module):
         dev = device if device is not None else get_device(prefer_tpu=use_tpu_sync)
         reader = SafetensorsModelReader(model_dir)
         cfg = Inkling2Config.from_hf_config(reader.config)
-        layout = inkling2_expert_layout(cfg.hidden_size, cfg.intermediate_size)
+        use_colmajor = (
+            2 * cfg.intermediate_size == cfg.hidden_size
+            and cfg.hidden_size % 256 == 0
+            and cfg.intermediate_size % 128 == 0
+        )
+        layout = inkling2_expert_layout(cfg.hidden_size, cfg.intermediate_size, colmajor=use_colmajor)
         slot_rows, slot_cols = layout["slot_shape"]
         slot_bytes = slot_rows * slot_cols * 4
         total_experts = cfg.num_hidden_layers * cfg.n_routed_experts
@@ -847,7 +1110,7 @@ class Inkling2Model(nn.Module):
 
         print(
             f"[siphon/torch] Loading Inkling-2-Mini from {model_dir} on {dev} "
-            f"(slot={slot_bytes/1e6:.2f} MB, HBM pool={min(hbm_slots, total_experts)} / {total_experts} experts)"
+            f"(slot={slot_bytes/1e6:.2f} MB, colmajor={use_colmajor}, HBM budget={hbm_expert_gb:.1f} GiB)"
         )
 
         def load_bf16(name: str) -> torch.Tensor:
@@ -924,20 +1187,28 @@ class Inkling2Model(nn.Module):
                     d[f"ctrl_{cname}_forget"] = load_bf16(f"{cp}.forget_weight")
             layers.append(Inkling2LayerTrunk(d, is_swa=swa, has_controllers=has_ctrl))
 
-        nvfp4_layers: List[int] = []
+        nvfp4_core: List[int] = []
+        nvfp4_other: List[int] = []
         mxfp8_layers: List[int] = []
-        layer_expert_route: Dict[int, Tuple[str, int]] = {}
         for ip in range(cfg.num_hidden_layers):
             ep = f"model.llm.layers.{ip}.mlp.experts"
             if reader.has_tensor(f"{ep}.w13_weight_amax"):
-                layer_expert_route[ip] = ("nvfp4", len(nvfp4_layers))
-                nvfp4_layers.append(ip)
+                if cfg.core_start <= ip < cfg.core_end:
+                    nvfp4_core.append(ip)
+                else:
+                    nvfp4_other.append(ip)
             else:
-                layer_expert_route[ip] = ("mxfp8", len(mxfp8_layers))
                 mxfp8_layers.append(ip)
+        # Place 3x-looped Core layers first so they occupy contiguous pinned HBM prefix [0..1535]
+        nvfp4_layers = nvfp4_core + nvfp4_other
+        layer_expert_route: Dict[int, Tuple[str, int]] = {}
+        for local_i, ip in enumerate(nvfp4_layers):
+            layer_expert_route[ip] = ("nvfp4", local_i)
+        for local_i, ip in enumerate(mxfp8_layers):
+            layer_expert_route[ip] = ("mxfp8", local_i)
 
         mx_layout = (
-            inkling2_mxfp8_expert_layout(cfg.hidden_size, cfg.intermediate_size)
+            inkling2_mxfp8_expert_layout(cfg.hidden_size, cfg.intermediate_size, colmajor=use_colmajor)
             if mxfp8_layers
             else None
         )
@@ -950,22 +1221,29 @@ class Inkling2Model(nn.Module):
         if mxfp8_layers:
             nv_total = len(nvfp4_layers) * cfg.n_routed_experts * slot_bytes
             mx_total = len(mxfp8_layers) * cfg.n_routed_experts * mx_slot_bytes
-            nv_hbm_bytes = int(total_hbm_bytes * (nv_total / max(1, nv_total + mx_total)))
-            mx_hbm_bytes = max(cfg.num_experts_per_tok * 2 * mx_slot_bytes, total_hbm_bytes - nv_hbm_bytes)
+            # Weight HBM split by visit frequency: NVFP4 serves 44/48 visits (91.7%, including
+            # the 3x looped core L6..17 = 1536 experts) vs MXFP8 4/48 visits (8.3%).
+            mx_hbm_bytes = min(mx_total, max(cfg.num_experts_per_tok * 4 * mx_slot_bytes, int(total_hbm_bytes * 0.14)))
+            nv_hbm_bytes = min(nv_total, max(cfg.num_experts_per_tok * 4 * slot_bytes, total_hbm_bytes - mx_hbm_bytes))
             nv_hbm_slots = max(cfg.num_experts_per_tok * 2, nv_hbm_bytes // slot_bytes)
             mx_hbm_slots = max(cfg.num_experts_per_tok * 2, mx_hbm_bytes // mx_slot_bytes)
         else:
             nv_hbm_slots = hbm_slots
             mx_hbm_slots = 0
 
+        # Pin all 3x-looped Core experts in HBM prefix when enough dynamic LRU headroom remains
+        n_core_nv = len(nvfp4_core) * cfg.n_routed_experts
+        nv_pinned = n_core_nv if (use_colmajor and nv_hbm_slots >= n_core_nv + cfg.num_experts_per_tok * 8) else 0
+        uid_sfx = "_cm_pin" if nv_pinned > 0 else ("_cm" if use_colmajor else "")
         pool = TpuSyncExpertPool(
             num_layers=len(nvfp4_layers),
             num_experts_per_layer=cfg.n_routed_experts,
             slot_shape=(slot_rows, slot_cols),
             hbm_slots=nv_hbm_slots,
+            pinned_slots=nv_pinned,
             use_tpu_sync=use_tpu_sync,
             enable_shm=enable_shm,
-            model_uid="inkling2_mini_nvfp4",
+            model_uid=f"inkling2_mini_nvfp4{uid_sfx}",
             device=dev,
         )
 
@@ -978,7 +1256,7 @@ class Inkling2Model(nn.Module):
                 hbm_slots=mx_hbm_slots,
                 use_tpu_sync=use_tpu_sync,
                 enable_shm=enable_shm,
-                model_uid="inkling2_mini_mxfp8",
+                model_uid=f"inkling2_mini_mxfp8{uid_sfx}",
                 device=dev,
             )
 
@@ -994,21 +1272,17 @@ class Inkling2Model(nn.Module):
                 w2_amax = reader.get_f32(f"{ep}.w2_weight_amax")
                 w2_den = float(reader.get_f32(f"{ep}.w2_weight_outer_scale_denominator").reshape(-1)[0])
 
-                packed_layer = np.empty((cfg.n_routed_experts, slot_rows, slot_cols), dtype=np.int32)
-                gids = []
-                for e in range(cfg.n_routed_experts):
-                    w13_outer = float(w13_amax[e]) / w13_den if w13_den != 0.0 else 1.0
-                    w2_outer = float(w2_amax[e]) / w2_den if w2_den != 0.0 else 1.0
-                    packed_layer[e] = pack_inkling2_expert_nvfp4(
-                        w13_p[e], w13_s[e], w13_outer, w2_p[e], w2_s[e], w2_outer, layout
-                    )
-                    gids.append(pool.global_id(local_i, e))
+                w13_outer_arr = (w13_amax / w13_den) if w13_den != 0.0 else np.ones_like(w13_amax)
+                w2_outer_arr = (w2_amax / w2_den) if w2_den != 0.0 else np.ones_like(w2_amax)
+                packed_layer = pack_inkling2_layer_nvfp4_batch(
+                    w13_p, w13_s, w13_outer_arr, w2_p, w2_s, w2_outer_arr, layout
+                )
+                gids = [pool.global_id(local_i, e) for e in range(cfg.n_routed_experts)]
                 pool.populate_batch(gids, packed_layer)
                 if (local_i + 1) % 5 == 0 or local_i == len(nvfp4_layers) - 1:
                     print(f"[siphon/torch]   packed Inkling-2-Mini NVFP4 experts {local_i+1}/{len(nvfp4_layers)}", flush=True)
 
         if mxfp8_pool is not None and mx_layout is not None and not mxfp8_pool.warm_booted:
-            mx_rows, mx_cols = mx_layout["slot_shape"]
             for local_i, ip in enumerate(mxfp8_layers):
                 ep = f"model.llm.layers.{ip}.mlp.experts"
                 w13_w = reader.get_raw_u8_or_np(f"{ep}.w13_weight")
@@ -1016,13 +1290,8 @@ class Inkling2Model(nn.Module):
                 w2_w = reader.get_raw_u8_or_np(f"{ep}.w2_weight")
                 w2_s = reader.get_raw_u8_or_np(f"{ep}.w2_weight_scale")
 
-                packed_layer = np.empty((cfg.n_routed_experts, mx_rows, mx_cols), dtype=np.int32)
-                gids = []
-                for e in range(cfg.n_routed_experts):
-                    packed_layer[e] = pack_inkling2_expert_mxfp8(
-                        w13_w[e], w13_s[e], w2_w[e], w2_s[e], mx_layout
-                    )
-                    gids.append(mxfp8_pool.global_id(local_i, e))
+                packed_layer = pack_inkling2_layer_mxfp8_batch(w13_w, w13_s, w2_w, w2_s, mx_layout)
+                gids = [mxfp8_pool.global_id(local_i, e) for e in range(cfg.n_routed_experts)]
                 mxfp8_pool.populate_batch(gids, packed_layer)
             print(f"[siphon/torch]   packed Inkling-2-Mini MXFP8 experts {len(mxfp8_layers)}/{len(mxfp8_layers)}", flush=True)
 
@@ -1042,9 +1311,10 @@ class Inkling2Model(nn.Module):
             if mxfp8_pool is not None
             else ""
         )
+        pin_info = f", pinned={pool.pinned_slots}" if pool.pinned_slots > 0 else ""
         print(
             f"[siphon/torch] Inkling-2-Mini ready in {time.perf_counter()-t0:.1f}s "
-            f"(NVFP4 backend={pool.backend_name} [{pool.hbm_slots}/{pool.total_experts} HBM]{mx_info})",
+            f"(NVFP4 backend={pool.backend_name} [{pool.hbm_slots}/{pool.total_experts} HBM{pin_info}]{mx_info})",
             flush=True,
         )
         return cls(
