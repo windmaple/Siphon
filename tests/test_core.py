@@ -188,3 +188,29 @@ def test_tpu_sync_kv_offloader_roundtrip():
     off.restore_h2d([2, 3], [0, 1])
     assert abs(float(kv0[0, 0, 0].to(torch.float32).cpu().item()) - 3.5) < 1e-2
     assert abs(float(kv0[1, 0, 0].to(torch.float32).cpu().item()) - (-2.25)) < 1e-2
+
+
+def test_chat_prompt_thinking_and_strip():
+    from siphon.engine import format_chat_prompt, strip_thinking_trace
+
+    msgs = [{"role": "user", "content": "2+2?"}]
+    q_off = format_chat_prompt("qwen35moe", msgs, reasoning_effort=0.0)
+    q_on = format_chat_prompt("qwen35moe", msgs, reasoning_effort=1.0)
+    assert q_off.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    assert q_on.endswith("<|im_start|>assistant\n<think>\n")
+
+    g_off = format_chat_prompt("gemma4", msgs, reasoning_effort=0.0)
+    g_on = format_chat_prompt("gemma4", msgs, reasoning_effort=1.0)
+    assert g_off.endswith("<|turn>model\n<|channel>thought\n<channel|>")
+    assert "<|turn>system\n<|think|>\n<turn|>\n" in g_on
+    assert g_on.endswith("<|turn>model\n")
+
+    g_sys = format_chat_prompt(
+        "gemma4",
+        [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "2+2?"}],
+        reasoning_effort=1.0,
+    )
+    assert "<|turn>system\n<|think|>\nBe brief.<turn|>\n" in g_sys
+
+    assert strip_thinking_trace("2 + 2 = 4\n</think>\n\n4<|im_end|>") == "4"
+    assert strip_thinking_trace("<|channel>thought\n2+2=4\n<channel|>4<turn|>") == "4"

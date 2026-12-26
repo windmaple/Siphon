@@ -82,7 +82,10 @@ def format_chat_prompt(
             role = msg.get("role", "user")
             content = msg.get("content", "")
             parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
-        parts.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+        if reasoning_effort > 0.0:
+            parts.append("<|im_start|>assistant\n<think>\n")
+        else:
+            parts.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
         return "".join(parts)
     if model_type == "inkling2_loop":
         role_tok = {
@@ -194,13 +197,25 @@ def format_chat_prompt(
         return "".join(parts)
     if model_type in ("gemma4", "gemma4_text"):
         parts = ["<bos>"]
-        for msg in messages:
+        loop_msgs = list(messages)
+        if reasoning_effort > 0.0 or (loop_msgs and loop_msgs[0].get("role") in ("system", "developer")):
+            parts.append("<|turn>system\n")
+            if reasoning_effort > 0.0:
+                parts.append("<|think|>\n")
+            if loop_msgs and loop_msgs[0].get("role") in ("system", "developer"):
+                parts.append(loop_msgs[0].get("content", "").strip())
+                loop_msgs = loop_msgs[1:]
+            parts.append("<turn|>\n")
+        for msg in loop_msgs:
             role = msg.get("role", "user")
             if role == "assistant":
                 role = "model"
             content = msg.get("content", "")
             parts.append(f"<|turn>{role}\n{content}<turn|>\n")
-        parts.append("<|turn>model\n<|channel>thought\n<channel|>")
+        if reasoning_effort > 0.0:
+            parts.append("<|turn>model\n")
+        else:
+            parts.append("<|turn>model\n<|channel>thought\n<channel|>")
         return "".join(parts)
     if model_type in ("glm_loop", "glm-loop", "glm_dsa", "glm-dsa"):
         if reasoning_effort <= 0.35:
@@ -227,6 +242,18 @@ def format_chat_prompt(
             parts.append("<|assistant|><think>")
         return "".join(parts)
     return "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages) + "\nassistant:"
+
+
+def strip_thinking_trace(raw_text: str) -> str:
+    """Extract the final visible answer after `</think>` or `<channel|>` thinking blocks."""
+    s = raw_text
+    for marker in ("</think>", "<channel|>", "[/THINK]", "</think:opensource>"):
+        idx = s.rfind(marker)
+        if idx != -1:
+            s = s[idx + len(marker) :]
+    for tok in ("<|im_end|>", "<turn|>", "<eos>", "<|endoftext|>", "<|end_message|>", "<|eot|>"):
+        s = s.replace(tok, "")
+    return s.strip()
 
 
 def _sample_next_token(
@@ -515,9 +542,9 @@ class SiphonEngine:
             enc = self.tokenizer.encode(text)
         return list(enc.ids)
 
-    def decode(self, token_ids: Sequence[int]) -> str:
+    def decode(self, token_ids: Sequence[int], *, skip_special_tokens: bool = True) -> str:
         try:
-            return self.tokenizer.decode(list(token_ids), skip_special_tokens=True)
+            return self.tokenizer.decode(list(token_ids), skip_special_tokens=skip_special_tokens)
         except TypeError:
             return self.tokenizer.decode(list(token_ids))
 
@@ -531,13 +558,19 @@ class SiphonEngine:
         top_p: float = 0.95,
         prefill_chunk: int = 64,
         use_chat_template: bool = True,
+        system_prompt: Optional[str] = None,
+        reasoning_effort: float = 0.0,
+        strip_thinking: bool = False,
         seed: int = 42,
     ) -> Tuple[str, List[int], GenerationStats]:
-        text_in = (
-            format_chat_prompt(self.model_type, [{"role": "user", "content": prompt}])
-            if use_chat_template
-            else prompt
-        )
+        if use_chat_template:
+            msgs: List[Dict[str, str]] = []
+            if system_prompt:
+                msgs.append({"role": "system", "content": system_prompt})
+            msgs.append({"role": "user", "content": prompt})
+            text_in = format_chat_prompt(self.model_type, msgs, reasoning_effort=reasoning_effort)
+        else:
+            text_in = prompt
         prompt_ids = self.encode(text_in)
         if not prompt_ids:
             raise ValueError("Prompt tokenized to 0 tokens")
@@ -615,7 +648,10 @@ class SiphonEngine:
         t_dec = time.perf_counter() - t_dec0
 
         out_ids = [t for t in generated if t not in self.eos_ids]
-        out_text = self.decode(out_ids)
+        if strip_thinking:
+            out_text = strip_thinking_trace(self.decode(out_ids, skip_special_tokens=False))
+        else:
+            out_text = self.decode(out_ids)
         telemetry_str = self.model.expert_pool.telemetry.summary()
         mxfp8_pool = getattr(self.model, "mxfp8_pool", None)
         if mxfp8_pool is not None:

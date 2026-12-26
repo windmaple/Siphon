@@ -103,6 +103,9 @@ def _cmd_eval50(args: argparse.Namespace) -> None:
             engine,
             model_label=label,
             output_json=args.output_json,
+            reasoning_effort=args.reasoning_effort,
+            thinking_max_tokens=args.thinking_max_tokens,
+            system_prompt=args.system_prompt,
             verbose=True,
         )
     finally:
@@ -277,6 +280,23 @@ def main(argv: list[str] | None = None) -> None:
     add_common(p_eval)
     p_eval.add_argument("--label", default=None, help="Display label for the model")
     p_eval.add_argument("--output-json", default=None, help="Path to write full JSON results")
+    p_eval.add_argument(
+        "--reasoning-effort",
+        type=float,
+        default=0.0,
+        help="Enable native model thinking channel when > 0.0 (e.g. 1.0 for full chain-of-thought)",
+    )
+    p_eval.add_argument(
+        "--thinking-max-tokens",
+        type=int,
+        default=1024,
+        help="Max tokens per prompt when --reasoning-effort > 0.0 (default: 1024)",
+    )
+    p_eval.add_argument(
+        "--system-prompt",
+        default=None,
+        help="Optional system prompt (defaults to concise thinking prompt when --reasoning-effort > 0.0; pass '' to disable)",
+    )
     p_eval.set_defaults(func=_cmd_eval50)
 
     p_par = sub.add_parser(

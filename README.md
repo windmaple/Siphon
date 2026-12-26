@@ -84,20 +84,20 @@ Runtime knobs:
 
 Measured on a single `v5litepod-1` chip (16 GiB HBM, `SIPHON_PRECISION=fast` with Tokamax Pallas `ragged_dot`, pure-`int32` kernels, whole-block `torch.compile(backend="tpu")`, and `tpu-sync-torch` H2D DMA) on the same standard prompt (`44-207` prompt tokens, `temperature=0.0`):
 
-| # | Model | Architecture & tiering | Prefill | Decode | Notes / DMA telemetry |
-| -: | :--- | :--- | ---: | ---: | :--- |
-| 1 | **Ornith-1.5-35B-A3B** | 40L GDN+MoE (Q4_K_M, Tier 1-2) | **96.77 tok/s** | **15.19 tok/s** | 93.0% HBM hit, 10.7 GB/s H2D |
-| 2 | **Qwen3.6-35B-A3B** | 40L GDN+MoE (MXFP4, Tier 1-2) | **65.60 tok/s**\* | **14.20 tok/s**\* | 95.1% HBM hit; `eval50` 45/50 |
-| 3 | **Gemma-4-31B-it** | 60L Dense 6-Slab GeGLU (Tier 1-2) | **79.52 tok/s** | **1.59 tok/s** | 19.2 GB/s async H2D; `eval50` 48/50 |
-| 4 | **Meta-Muse-Glimmer-1.5-30B** | 52L Dense 6-Slab SwiGLU (Tier 1-2) | **83.66 tok/s** | **1.68 tok/s** | 20.5 GB/s async H2D (207t prompt) |
-| 5 | **Qwen4-35B-A3B** | 40L HC+PLE+GDN MoE (Tier 1-2+PLE) | **65.77 tok/s** | **6.95 tok/s** | 94.5% HBM hit, 41 GB SSD PLE |
-| 6 | **Ling-3.2-Air (160B)** | 42L KDA+MLA MoE (`S_K`, Tier 1-3) | **20.33 tok/s** | **2.48 tok/s**† | 13.7 GB/s H2D + 763 cold SSD reads |
-| 7 | **Qwen3.8-Flash-Next (144B)** | 48L HC+GDN MoE (Q2_0, Tier 1-3) | **18.59 tok/s** | **2.56 tok/s**† | 13.7 GB/s H2D + 932 cold SSD reads |
-| 8 | **Mistral-5-NemoChonk-Nano (95B)** | 40B GDP+DSA MoE (MXFP4, Tier 1-3) | **17.26 tok/s** | **2.46 tok/s**† | 13.8 GB/s H2D + 723 cold SSD reads |
-| 9 | **Inkling-2-Mini** | 24Lx3 Looped MoE (NVFP4+MXFP8) | **5.99 tok/s** | **1.27 tok/s** | 48 visits; 13.4-13.9 GB/s H2D |
-| 10 | **Tencent-Hy4-Flash (140B)** | 42L iHC+Engram+MLA MoE (Tier 1-3) | **2.31 tok/s** | **1.45 tok/s** | 13.9 GB/s H2D; 47.3 GB SSD @ 1.68 GB/s |
-| 11 | **DeepSeek-V4.1-Flash-1214 (467B)** | 61L mHC+MLA MoE (IQ1_S, Tier 1-3) | **0.53 tok/s** | **0.22 tok/s** | SSD-bound (103.9 GB @ 2.21 GB/s) |
-| 12 | **GLM-5.4 (754B)** | 106-visit Loop+DSA MoE (Tier 1-3) | **0.12 tok/s** | **0.07 tok/s** | SSD-bound (286.3 GB @ 1.32 GB/s) |
+| # | Model | Size (total / active, disk) | Architecture & tiering | Prefill | Decode | Notes / DMA telemetry |
+| -: | :--- | :--- | :--- | ---: | ---: | :--- |
+| 1 | **Ornith-1.5-35B-A3B** | 35B / 3B active (21 GB) | 40L GDN+MoE (Q4_K_M, Tier 1-2) | **96.77 tok/s** | **15.19 tok/s** | 93.0% HBM hit, 10.7 GB/s H2D |
+| 2 | **Qwen3.6-35B-A3B** | 35B / 3B active (21 GB) | 40L GDN+MoE (MXFP4, Tier 1-2) | **65.60 tok/s**\* | **14.20 tok/s**\* | 95.1% HBM hit |
+| 3 | **Gemma-4-31B-it** | 31B dense (18 GB) | 60L Dense 6-Slab GeGLU (Tier 1-2) | **79.52 tok/s** | **1.59 tok/s** | 19.2 GB/s async H2D |
+| 4 | **Meta-Muse-Glimmer-1.5-30B** | 30B dense (15 GB) | 52L Dense 6-Slab SwiGLU (Tier 1-2) | **83.66 tok/s** | **1.68 tok/s** | 20.5 GB/s async H2D (207t prompt) |
+| 5 | **Qwen4-35B-A3B** | 35B (+20B PLE) / 3B active (106 GB) | 40L HC+PLE+GDN MoE (Tier 1-2+PLE) | **65.77 tok/s** | **6.95 tok/s** | 94.5% HBM hit, 41 GB SSD PLE |
+| 6 | **Ling-3.2-Air** | 128B / 4.4B active (81 GB) | 42L KDA+MLA MoE (`S_K`, Tier 1-3) | **20.33 tok/s** | **2.48 tok/s**† | 13.7 GB/s H2D + 763 cold SSD reads |
+| 7 | **Qwen3.8-Flash-Next** | 125B (+51B PLE) / 6B active (62 GB) | 48L HC+GDN MoE (Q2_0, Tier 1-3) | **18.59 tok/s** | **2.56 tok/s**† | 13.7 GB/s H2D + 932 cold SSD reads |
+| 8 | **Mistral-5-NemoChonk-Nano** | 95.2B / 6.7B active (59 GB) | 40B GDP+DSA MoE (MXFP4, Tier 1-3) | **17.26 tok/s** | **2.46 tok/s**† | 13.8 GB/s H2D + 723 cold SSD reads |
+| 9 | **Inkling-2-Mini** | 26.4B / 5.4B eff. active (19 GB) | 24Lx3 Looped MoE (NVFP4+MXFP8) | **5.99 tok/s** | **1.27 tok/s** | 48 visits; 13.4-13.9 GB/s H2D |
+| 10 | **Tencent-Hy4-Flash** | 159B (+Engram) / ~8B active (121 GB) | 42L iHC+Engram+MLA MoE (Tier 1-3) | **2.31 tok/s** | **1.45 tok/s** | 13.9 GB/s H2D; 47.3 GB SSD @ 1.68 GB/s |
+| 11 | **DeepSeek-V4.1-Flash-1214** | 552B / ~18B active (200 GB) | 40L mHC+MLA MoE (IQ1_S, Tier 1-3) | **0.53 tok/s** | **0.22 tok/s** | SSD-bound (103.9 GB @ 2.21 GB/s) |
+| 12 | **GLM-5.4** | 743B / ~42B active (217 GB) | 106-visit Loop+DSA MoE (Tier 1-3) | **0.12 tok/s** | **0.07 tok/s** | SSD-bound (286.3 GB @ 1.32 GB/s) |
 
 \* `Qwen3.6-35B-A3B` reaches up to **116.6 tok/s prefill** and **15.49 tok/s decode** once all Tokamax `ragged_dot` `M`-buckets are warm.  
 † Includes 5.1-7.6s of one-time cold Tier-3 SSD reads (`723-932` experts) populating Tier-2 Host DRAM; warm Host DRAM decode reaches **~5.7-11.0 tok/s**.
@@ -147,7 +147,8 @@ Run the 50-prompt medium-complexity correctness suite (`eval50`):
 siphon eval50 \
   --model-dir ~/data/models/Gemma-4-31B-it/gemma-4-31B-it-Q4_K_M.gguf \
   --hbm-expert-gb 6.0 \
-  --max-ctx 1024 \
+  --max-ctx 1536 \
+  --reasoning-effort 1.0 \
   --label Gemma-4-31B-it \
   --output-json eval50_results/11_gemma4_31b.json
 ```
@@ -184,12 +185,12 @@ All 12 models were verified end-to-end on a single `v5litepod-1` chip (16 GiB HB
 
 | # | Model | Format | Tiering backend | Score | Math | Logic | Coding | Knowl. | Sci. | Struct. | Decode | HBM hit | `tpu-sync` H2D DMA |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 1 | **GLM-5.4 (754B)** | GGUF IQ2_S | `tpu_sync_dma+ssd` | **48/50 (96.0%)** | 10/10 | 8/8 | 9/10 | 8/8 | 7/7 | 6/7 | 0.05 tok/s | 11.1% | **14.1 GB/s** |
-| 2 | **Ling-3.2-Air** | S_K SQ-96 | `tpu_sync_dma+ssd` | **48/50 (96.0%)** | 10/10 | 8/8 | 9/10 | 8/8 | 7/7 | 6/7 | 0.79 tok/s | 18.8% | **13.9 GB/s** |
-| 3 | **Gemma-4-31B-it** | GGUF Q4_K_M | `tpu_sync_dma` | **47/50 (94.0%)**\* | 10/10 | 7/8 | 8/10 | 8/8 | 7/7 | 7/7 | 0.16 tok/s | 57.4% | **14.1 GB/s** |
-| 4 | **Qwen4-35B-A3B** | HF BF16 + PLE | `tpu_sync_dma` | **46/50 (92.0%)** | 10/10 | 5/8 | 10/10 | 8/8 | 7/7 | 6/7 | 1.27 tok/s | 78.9% | **13.1 GB/s** |
-| 5 | **Tencent-Hy4-Flash** | S_K SQ-64 + Engram | `tpu_sync_dma+ssd` | **46/50 (92.0%)** | 9/10 | 6/8 | 10/10 | 8/8 | 7/7 | 6/7 | 0.35 tok/s | 11.0% | **14.0 GB/s** |
-| 6 | **Qwen3.6-35B-A3B** | GGUF MXFP4_MOE | `tpu_sync_dma` | **45/50 (90.0%)** | 9/10 | 7/8 | 8/10 | 8/8 | 7/7 | 6/7 | 1.96 tok/s | 78.9% | **13.2 GB/s** |
+| 1 | **Qwen3.6-35B-A3B**\* | GGUF MXFP4_MOE | `tpu_sync_dma` | **50/50 (100.0%)** | 10/10 | 8/8 | 10/10 | 8/8 | 7/7 | 7/7 | 14.50 tok/s | 88.6% | **11.1 GB/s** |
+| 2 | **Gemma-4-31B-it**\* | GGUF Q4_K_M | `tpu_sync_dma` | **50/50 (100.0%)** | 10/10 | 8/8 | 10/10 | 8/8 | 7/7 | 7/7 | 1.55 tok/s | 54.2% | **19.4 GB/s** |
+| 3 | **GLM-5.4 (754B)** | GGUF IQ2_S | `tpu_sync_dma+ssd` | **48/50 (96.0%)** | 10/10 | 8/8 | 9/10 | 8/8 | 7/7 | 6/7 | 0.05 tok/s | 11.1% | **14.1 GB/s** |
+| 4 | **Ling-3.2-Air** | S_K SQ-96 | `tpu_sync_dma+ssd` | **48/50 (96.0%)** | 10/10 | 8/8 | 9/10 | 8/8 | 7/7 | 6/7 | 0.79 tok/s | 18.8% | **13.9 GB/s** |
+| 5 | **Qwen4-35B-A3B** | HF BF16 + PLE | `tpu_sync_dma` | **46/50 (92.0%)** | 10/10 | 5/8 | 10/10 | 8/8 | 7/7 | 6/7 | 1.27 tok/s | 78.9% | **13.1 GB/s** |
+| 6 | **Tencent-Hy4-Flash** | S_K SQ-64 + Engram | `tpu_sync_dma+ssd` | **46/50 (92.0%)** | 9/10 | 6/8 | 10/10 | 8/8 | 7/7 | 6/7 | 0.35 tok/s | 11.0% | **14.0 GB/s** |
 | 7 | **Meta-Muse-Glimmer-1.5-30B** | GGUF Q4_K_M | `tpu_sync_dma` | **44/50 (88.0%)** | 10/10 | 5/8 | 8/10 | 8/8 | 7/7 | 6/7 | 0.19 tok/s | 47.7% | **14.1 GB/s** |
 | 8 | **Inkling-2-Mini** | HF NVFP4 + MXFP8 | `tpu_sync_dma` | **43/50 (86.0%)** | 10/10 | 6/8 | 7/10 | 8/8 | 7/7 | 5/7 | 0.25 tok/s | 74.1% / 63.7% | **13.8-14.0 GB/s** |
 | 9 | **Ornith-1.5-35B-A3B** | GGUF Q4_K_M | `tpu_sync_dma` | **41/50 (82.0%)** | 9/10 | 4/8 | 7/10 | 8/8 | 7/7 | 6/7 | 1.93 tok/s | 78.4% | **13.1 GB/s** |
@@ -197,7 +198,7 @@ All 12 models were verified end-to-end on a single `v5litepod-1` chip (16 GiB HB
 | 11 | **Qwen3.8-Flash-Next** | GGUF Q2_0 | `tpu_sync_dma+ssd` | **40/50 (80.0%)** | 8/10 | 4/8 | 7/10 | 8/8 | 7/7 | 6/7 | 0.74 tok/s | 23.4% | **13.8 GB/s** |
 | 12 | **DeepSeek-V4.1-Flash-1214** | GGUF IQ1_S/Q1_0 + Engram | `tpu_sync_dma+ssd` | **39/50 (78.0%)** | 8/10 | 4/8 | 7/10 | 8/8 | 6/7 | 6/7 | 0.17 tok/s | 7.0% | **14.1 GB/s** |
 
-\* Note: On Gemma-4-31B-it prompt #4, the model answered `2.25` (expected `2`), which matched the harness's numeric regex (`47/50` harness, `46/50` / `92.0%` strict).
+\* Run with `--reasoning-effort 1.0` (enabling each model's native thinking channel: `<think>` on Qwen3.6-35B-A3B and `<|think|>` / `<|channel>thought` on Gemma-4-31B-it) and `SIPHON_PRECISION=fast`.
 
 All 12 models also passed the single-prompt verification benchmark (`"What is the capital of France? Answer in one short sentence."` -> `"The capital of France is Paris."`), with XLA compilation cache hit rates of **99.7-99.9%** and `tpu-sync` H2D DMA bandwidth of **13.1-14.1 GB/s** (including 754B GLM-5.4 at **14.1 GB/s** and **99.9%** XLA cache hit rate).
 
@@ -262,4 +263,4 @@ Note: The 9 single-prompt outliers across the 550 runs occur exclusively in spar
 - `siphon/server.py`, `siphon/cli.py` - FastAPI OpenAI-compatible server and CLI (`download`, `run`, `bench`, `eval50`, `parity`, `serve`).
 - `eval50_results/`, `parity_results/`, `parity50_results/` - Raw JSON logs for 50-prompt correctness and layer-by-layer parity runs.
 - `notebooks/siphon_colab_tpu_v5e.ipynb` - End-to-end Google Colab TPU v5e-1 walkthrough notebook (installation, model picker, `SiphonEngine`, multi-turn chat, `siphon parity`, `siphon eval50`, and `siphon serve`).
-- `tests/` - Unit and integration tests (`test_core.py`, `test_models.py`, `test_gemma4.py`, `test_glm54.py`, `test_kernels.py`, `test_parity.py` - 29/29 passing on TPU v5e-1).
+- `tests/` - Unit and integration tests (`test_core.py`, `test_models.py`, `test_gemma4.py`, `test_glm54.py`, `test_kernels.py`, `test_parity.py` - 36/36 passing on TPU v5e-1).

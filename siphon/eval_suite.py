@@ -474,12 +474,20 @@ EVAL_SUITE_50: List[EvalItem] = [
 ]
 
 
+CONCISE_THINKING_SYSTEM_PROMPT = (
+    "Think very briefly, then output only the requested final answer."
+)
+
+
 def run_eval_suite(
     engine: Any,
     *,
     model_label: str,
     items: Optional[List[EvalItem]] = None,
     output_json: Optional[str] = None,
+    reasoning_effort: float = 0.0,
+    thinking_max_tokens: int = 1024,
+    system_prompt: Optional[str] = None,
     verbose: bool = True,
 ) -> Dict[str, Any]:
     """Run the 50-prompt correctness suite on a loaded SiphonEngine."""
@@ -498,12 +506,22 @@ def run_eval_suite(
     total_prefill_s = 0.0
     total_decode_s = 0.0
 
+    use_think = reasoning_effort > 0.0
+    eff_system_prompt = (
+        (CONCISE_THINKING_SYSTEM_PROMPT if system_prompt is None else (system_prompt or None))
+        if use_think
+        else system_prompt
+    )
+
     for item in suite:
         text, _, st = engine.generate(
             item.prompt,
-            max_new_tokens=item.max_tokens,
+            max_new_tokens=max(item.max_tokens, thinking_max_tokens) if use_think else item.max_tokens,
             temperature=0.0,
             use_chat_template=True,
+            system_prompt=eff_system_prompt,
+            reasoning_effort=reasoning_effort,
+            strip_thinking=use_think,
         )
         ok = bool(item.check(text))
         if ok:
@@ -563,6 +581,7 @@ def run_eval_suite(
     summary = {
         "model": model_label,
         "backend": engine.model.expert_pool.backend_name,
+        "reasoning_effort": reasoning_effort,
         "passed": passed_total,
         "total": len(suite),
         "accuracy_pct": round(100.0 * passed_total / max(1, len(suite)), 1),
