@@ -80,28 +80,27 @@ Runtime knobs:
 - `SIPHON_RAGGED_DOT=auto|tokamax|torch|off` (default `auto` -> Tokamax Pallas `ragged_dot` first, then `torch.tpu.ops.ragged_dot`).
 - `SIPHON_COMPILE=1|0` (default `1` in `fast` mode).
 
-### Verified all-12-model before vs after benchmarks on Cloud TPU v5e-1
+### Verified benchmarks on Cloud TPU v5e-1 (all 12 models)
 
-Measured on a single `v5litepod-1` chip (16 GiB HBM) comparing unoptimized eager FP32 (`SIPHON_PRECISION=parity`) vs optimized Siphon (`SIPHON_PRECISION=fast` with Tokamax Pallas `ragged_dot`, pure-`int32` kernels, whole-block `torch.compile(backend="tpu")`, and `tpu-sync-torch` H2D DMA) on the same standard prompt (`44-207` prompt tokens, `temperature=0.0`):
+Measured on a single `v5litepod-1` chip (16 GiB HBM, `SIPHON_PRECISION=fast` with Tokamax Pallas `ragged_dot`, pure-`int32` kernels, whole-block `torch.compile(backend="tpu")`, and `tpu-sync-torch` H2D DMA) on the same standard prompt (`44-207` prompt tokens, `temperature=0.0`):
 
-| # | Model | Architecture & tiering | Prefill before | Prefill after | Prefill speedup | Decode before | Decode after | Decode speedup | Notes / DMA telemetry |
-| -: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| 1 | **Ornith-1.5-35B-A3B** | 40L GDN+MoE (Q4_K_M, Tier 1-2) | 4.09 tok/s | **96.77 tok/s** | **23.7x** | 1.81 tok/s | **15.19 tok/s** | **8.4x** | 93.0% HBM hit, 10.7 GB/s H2D |
-| 2 | **Qwen3.6-35B-A3B** | 40L GDN+MoE (MXFP4, Tier 1-2) | 4.12 tok/s | **65.60 tok/s**\* | **15.9x**\* | 1.82 tok/s | **14.20 tok/s**\* | **7.8x**\* | 95.1% HBM hit; `eval50` 45/50 |
-| 3 | **Gemma-4-31B-it** | 60L Dense 6-Slab GeGLU (Tier 1-2) | 1.39 tok/s | **79.52 tok/s** | **57.0x** | 0.15 tok/s | **1.59 tok/s** | **10.8x** | 19.2 GB/s async H2D; `eval50` 48/50 |
-| 4 | **Meta-Muse-Glimmer-1.5-30B** | 52L Dense 6-Slab SwiGLU (Tier 1-2) | 3.12 tok/s | **83.66 tok/s** | **26.8x** | 0.17 tok/s | **1.68 tok/s** | **9.9x** | 20.5 GB/s async H2D (207t prompt) |
-| 5 | **Qwen4-35B-A3B** | 40L HC+PLE+GDN MoE (Tier 1-2+PLE) | 3.58 tok/s | **65.77 tok/s** | **18.4x** | 1.21 tok/s | **6.95 tok/s** | **5.7x** | 94.5% HBM hit, 41 GB SSD PLE |
-| 6 | **Ling-3.2-Air (160B)** | 42L KDA+MLA MoE (`S_K`, Tier 1-3) | 2.02 tok/s | **20.33 tok/s** | **10.1x** | 1.10 tok/s | **2.48 tok/s**† | **2.3x**† | 13.7 GB/s H2D + 763 cold SSD reads |
-| 7 | **Qwen3.8-Flash-Next (144B)** | 48L HC+GDN MoE (Q2_0, Tier 1-3) | 2.00 tok/s | **18.59 tok/s** | **9.3x** | 0.91 tok/s | **2.56 tok/s**† | **2.8x**† | 13.7 GB/s H2D + 932 cold SSD reads |
-| 8 | **Mistral-5-NemoChonk-Nano (95B)** | 40B GDP+DSA MoE (MXFP4, Tier 1-3) | 1.75 tok/s | **17.26 tok/s** | **9.9x** | 0.90 tok/s | **2.46 tok/s**† | **2.8x**† | 13.8 GB/s H2D + 723 cold SSD reads |
-| 9 | **Inkling-2-Mini** | 24Lx3 Looped MoE (NVFP4+MXFP8) | 0.81 tok/s | **5.99 tok/s** | **7.4x** | 0.25 tok/s | **1.27 tok/s** | **5.1x** | 48 visits; 13.4-13.9 GB/s H2D |
-| 10 | **Tencent-Hy4-Flash (140B)** | 42L iHC+Engram+MLA MoE (Tier 1-3) | 0.79 tok/s | **2.31 tok/s** | **2.9x** | 0.30 tok/s | **1.45 tok/s** | **4.9x** | 13.9 GB/s H2D; 47.3 GB SSD @ 1.68 GB/s |
-| 11 | **DeepSeek-V4.1-Flash-1214 (467B)** | 61L mHC+MLA MoE (IQ1_S, Tier 1-3) | 0.35 tok/s | **0.53 tok/s** | **1.5x** (~3.3x compute) | 0.04 tok/s‡ | **0.22 tok/s** | **5.5x** | SSD-bound (103.9 GB @ 2.21 GB/s) |
-| 12 | **GLM-5.4 (754B)** | 106-visit Loop+DSA MoE (Tier 1-3) | 0.07 tok/s (370.2s) | **0.12 tok/s** (214.2s) | **1.7x** (~5.4x compute) | 0.025 tok/s‡ | **0.07 tok/s** | **2.8x** | SSD-bound (286.3 GB @ 1.32 GB/s) |
+| # | Model | Architecture & tiering | Prefill | Decode | Notes / DMA telemetry |
+| -: | :--- | :--- | ---: | ---: | :--- |
+| 1 | **Ornith-1.5-35B-A3B** | 40L GDN+MoE (Q4_K_M, Tier 1-2) | **96.77 tok/s** | **15.19 tok/s** | 93.0% HBM hit, 10.7 GB/s H2D |
+| 2 | **Qwen3.6-35B-A3B** | 40L GDN+MoE (MXFP4, Tier 1-2) | **65.60 tok/s**\* | **14.20 tok/s**\* | 95.1% HBM hit; `eval50` 45/50 |
+| 3 | **Gemma-4-31B-it** | 60L Dense 6-Slab GeGLU (Tier 1-2) | **79.52 tok/s** | **1.59 tok/s** | 19.2 GB/s async H2D; `eval50` 48/50 |
+| 4 | **Meta-Muse-Glimmer-1.5-30B** | 52L Dense 6-Slab SwiGLU (Tier 1-2) | **83.66 tok/s** | **1.68 tok/s** | 20.5 GB/s async H2D (207t prompt) |
+| 5 | **Qwen4-35B-A3B** | 40L HC+PLE+GDN MoE (Tier 1-2+PLE) | **65.77 tok/s** | **6.95 tok/s** | 94.5% HBM hit, 41 GB SSD PLE |
+| 6 | **Ling-3.2-Air (160B)** | 42L KDA+MLA MoE (`S_K`, Tier 1-3) | **20.33 tok/s** | **2.48 tok/s**† | 13.7 GB/s H2D + 763 cold SSD reads |
+| 7 | **Qwen3.8-Flash-Next (144B)** | 48L HC+GDN MoE (Q2_0, Tier 1-3) | **18.59 tok/s** | **2.56 tok/s**† | 13.7 GB/s H2D + 932 cold SSD reads |
+| 8 | **Mistral-5-NemoChonk-Nano (95B)** | 40B GDP+DSA MoE (MXFP4, Tier 1-3) | **17.26 tok/s** | **2.46 tok/s**† | 13.8 GB/s H2D + 723 cold SSD reads |
+| 9 | **Inkling-2-Mini** | 24Lx3 Looped MoE (NVFP4+MXFP8) | **5.99 tok/s** | **1.27 tok/s** | 48 visits; 13.4-13.9 GB/s H2D |
+| 10 | **Tencent-Hy4-Flash (140B)** | 42L iHC+Engram+MLA MoE (Tier 1-3) | **2.31 tok/s** | **1.45 tok/s** | 13.9 GB/s H2D; 47.3 GB SSD @ 1.68 GB/s |
+| 11 | **DeepSeek-V4.1-Flash-1214 (467B)** | 61L mHC+MLA MoE (IQ1_S, Tier 1-3) | **0.53 tok/s** | **0.22 tok/s** | SSD-bound (103.9 GB @ 2.21 GB/s) |
+| 12 | **GLM-5.4 (754B)** | 106-visit Loop+DSA MoE (Tier 1-3) | **0.12 tok/s** | **0.07 tok/s** | SSD-bound (286.3 GB @ 1.32 GB/s) |
 
-\* `Qwen3.6-35B-A3B` reaches up to **116.6 tok/s prefill (38.9x)** and **15.49 tok/s decode (9.4x)** once all Tokamax `ragged_dot` `M`-buckets are warm.  
-† On 3-tier SSD-overflow models (#6-#8), `fast` ran first and paid 5.1-7.6s of one-time cold Tier-3 SSD reads (`723-932` experts) to populate Tier-2 Host DRAM while the subsequent `parity` baseline hit warm Host DRAM (`1-9` SSD reads); excluding cold SSD fetches, warm DRAM decode reaches **~5.7-11.0 tok/s**.  
-‡ Original single-worker Tier-3 SSD baseline; total runtime on 467B/754B models is dominated by reading 104-286 GB of cold experts from SSD across 8 parallel workers.
+\* `Qwen3.6-35B-A3B` reaches up to **116.6 tok/s prefill** and **15.49 tok/s decode** once all Tokamax `ragged_dot` `M`-buckets are warm.  
+† Includes 5.1-7.6s of one-time cold Tier-3 SSD reads (`723-932` experts) populating Tier-2 Host DRAM; warm Host DRAM decode reaches **~5.7-11.0 tok/s**.
 
 ## Usage
 
