@@ -423,10 +423,7 @@ def pair_int4_g64_layout(
         ks1, ks2 = m1_cols // 128, m2_cols // 128
 
         def _pick_tw(kw: int) -> int:
-            for cand in (256, 128, 64, 32, 16):
-                if kw % cand == 0 and cand * C * 4 <= 2 * 1024 * 1024:
-                    return cand
-            for cand in (112, 96, 80, 48, 32, 16):
+            for cand in (256, 208, 192, 160, 128, 112, 96, 80, 64, 48, 32, 16):
                 if kw % cand == 0 and cand * C * 4 <= 2 * 1024 * 1024:
                     return cand
             return 16
@@ -602,6 +599,36 @@ def pack_qwen4_layer_int4_g64_batch(
     buf[:, layout["dn_p_off"] : layout["dn_p_off"] + layout["dn_p_bytes"]] = dn_p.reshape(E, -1)
     buf[:, layout["dn_s_off"] : layout["dn_s_off"] + layout["dn_s_bytes"]] = dn_s.view(np.uint8).reshape(E, -1)
     return buf.view(np.int32).reshape(E, slot_rows, slot_cols)
+
+
+def pack_int4_g64_colmajor_matrix(
+    p_u8: np.ndarray,
+    s_u16: np.ndarray,
+    out_dim: int,
+    in_dim: int,
+    pad_out_mult: int = 128,
+) -> Tuple[np.ndarray, np.ndarray, int]:
+    """Pack row-major INT4-g64 `(p_u8 [out, in//2], s_u16 [out, in//64])` into TPU col-major int32.
+
+    Returns `(p_cm [in//8, out_pad], s_cm [ks_pad, out_pad], out_pad)` where `ks_pad = align_up(in//128, 8)`.
+    """
+    assert in_dim % 128 == 0, f"in_dim={in_dim} must be divisible by 128"
+    out_pad = align_up(out_dim, pad_out_mult)
+    kw = in_dim // 8
+    ks = in_dim // 128
+    ks_pad = align_up(ks, 8)
+    p_i32 = np.ascontiguousarray(p_u8).view(np.int32).reshape(out_dim, kw)
+    s_i32 = np.ascontiguousarray(s_u16).view(np.int32).reshape(out_dim, ks)
+    if out_pad == out_dim:
+        p_cm = np.ascontiguousarray(p_i32.T)
+        s_cm = np.zeros((ks_pad, out_pad), dtype=np.int32)
+        s_cm[:ks, :] = s_i32.T
+    else:
+        p_cm = np.zeros((kw, out_pad), dtype=np.int32)
+        p_cm[:, :out_dim] = p_i32.T
+        s_cm = np.zeros((ks_pad, out_pad), dtype=np.int32)
+        s_cm[:ks, :out_dim] = s_i32.T
+    return p_cm, s_cm, out_pad
 
 
 def dequant_int4_g64_torch(

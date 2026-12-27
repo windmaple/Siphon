@@ -686,6 +686,161 @@ class TpuSyncExpertPool:
         self.telemetry.dma_time_s += dt
         self.telemetry.dma_bytes_h2d += n_misses * self.slot_bytes
 
+    def prefetch_direct_async(
+        self, global_ids: Sequence[int], dst_hbm_slots: Sequence[int]
+    ) -> Optional[Tuple[object, int]]:
+        """Direct zero-LRU-overhead H2D DMA from `global_ids` into explicit `dst_hbm_slots`.
+
+        Used by interleaved static ping-pong dense-slab schedules (e.g. Gemma-4) where
+        pinned layers occupy fixed HBM slots and evenly spaced streaming layers alternate
+        between two dedicated scratch buffers.
+        """
+        n = len(global_ids)
+        if n == 0:
+            return None
+        self.telemetry.total_lookups += n
+        self.telemetry.hbm_misses += n
+        self.telemetry.evictions += n
+        host_slots = self._ensure_in_host_tier(global_ids, record_telemetry=True)
+        if self._mgr is not None:
+            src_offs, dst_offs, sizes = _coalesce_spans(host_slots, dst_hbm_slots)
+            fut = self._mgr.h2d(src_offs, dst_offs, sizes)
+            return (fut, n)
+        t0 = time.perf_counter()
+        host_v = self._host_view()
+        idx_t = torch.tensor(list(dst_hbm_slots), dtype=torch.long, device=self.device)
+        vals_t = torch.from_numpy(np.ascontiguousarray(host_v[host_slots])).to(self.device)
+        self.hbm_pool.index_copy_(0, idx_t, vals_t)
+        sync_device(self.device)
+        self.telemetry.dma_time_s += time.perf_counter() - t0
+        self.telemetry.dma_bytes_h2d += n * self.slot_bytes
+        return None
+
+
+def build_interleaved_slab_schedule(
+    num_layers: int,
+    ffn_slices: int,
+    hbm_slots: int,
+    device: torch.device,
+    ring_size: int = 3,
+) -> Optional[Dict[str, object]]:
+    """Build a deterministic minimum-scratch ring-buffered slab-granularity HBM schedule.
+
+    When `hbm_slots >= num_layers * ffn_slices`, 100% of slabs are permanently pinned
+    in HBM (zero H2D DMA). Otherwise, selects the minimum ring buffer width `buf_k`
+    in `1..ffn_slices` with `ring_size` (`R=3` default, falling back to `R=2`) scratch
+    slots (`R * buf_k` total at the end of `hbm_pool`). With `R >= 3`, decode runs
+    lock-free without per-layer `sync_device()` stalls because each ring slot is not
+    overwritten until `R - 1 >= 2` full DMA await cycles later.
+    """
+    total_slots = num_layers * ffn_slices
+    if hbm_slots >= total_slots:
+        warm_ids = list(range(total_slots))
+        layer_slots = [list(range(il * ffn_slices, (il + 1) * ffn_slices)) for il in range(num_layers)]
+        layer_slots_t = [
+            torch.arange(il * ffn_slices, (il + 1) * ffn_slices, dtype=torch.int32, device=device)
+            for il in range(num_layers)
+        ]
+        return {
+            "all_pinned": True,
+            "buf_k": 0,
+            "ring_size": 0,
+            "total_stream_slabs": 0,
+            "warm_priority_ids": warm_ids,
+            "stream_layers": [],
+            "stream_pos": {},
+            "stream_gids": {},
+            "stream_dst_slots": {},
+            "pinned_per_layer": [ffn_slices] * num_layers,
+            "layer_slots": layer_slots,
+            "layer_slots_t": layer_slots_t,
+        }
+
+    # Find minimal ring width buf_k in 1..ffn_slices with R=ring_size (fallback R=2):
+    #   n_missing = total_slots - (hbm_slots - R * buf_k) <= num_layers * buf_k
+    buf_k = 0
+    chosen_r = 0
+    for r_cand in (ring_size, 2) if ring_size > 2 else (2,):
+        for cand in range(1, ffn_slices + 1):
+            scratch = r_cand * cand
+            if hbm_slots > scratch and (total_slots - (hbm_slots - scratch)) <= num_layers * cand:
+                buf_k = cand
+                chosen_r = r_cand
+                break
+        if buf_k > 0:
+            break
+    if buf_k == 0:
+        return None
+
+    scratch = chosen_r * buf_k
+    n_pinned = hbm_slots - scratch
+    n_missing = total_slots - n_pinned
+    bufs = [
+        list(range(hbm_slots - scratch + r * buf_k, hbm_slots - scratch + (r + 1) * buf_k))
+        for r in range(chosen_r)
+    ]
+
+    n_stream_layers = (n_missing + buf_k - 1) // buf_k
+    stream_set: set[int] = set()
+    for k in range(n_stream_layers):
+        idx = int(round((k + 0.5) * num_layers / n_stream_layers))
+        idx = max(0, min(num_layers - 1, idx))
+        while idx in stream_set:
+            idx = (idx + 1) % num_layers
+        stream_set.add(idx)
+    stream_layers = sorted(stream_set)
+    stream_pos = {il: k for k, il in enumerate(stream_layers)}
+
+    base_m = n_missing // n_stream_layers
+    extra_m = n_missing % n_stream_layers
+    stream_counts: Dict[int, int] = {
+        il: base_m + (1 if k < extra_m else 0) for k, il in enumerate(stream_layers)
+    }
+
+    warm_ids: List[int] = []
+    layer_slots: List[List[int]] = [[] for _ in range(num_layers)]
+    layer_slots_t: List[torch.Tensor] = []
+    stream_gids: Dict[int, List[int]] = {}
+    stream_dst_slots: Dict[int, List[int]] = {}
+    pinned_per_layer: List[int] = [ffn_slices] * num_layers
+
+    next_pin_slot = 0
+    for il in range(num_layers):
+        m = stream_counts.get(il, 0)
+        p_cnt = ffn_slices - m
+        pinned_per_layer[il] = p_cnt
+        s_list: List[int] = []
+        for s in range(p_cnt):
+            warm_ids.append(il * ffn_slices + s)
+            s_list.append(next_pin_slot)
+            next_pin_slot += 1
+        if m > 0:
+            k = stream_pos[il]
+            dst = bufs[k % chosen_r][:m]
+            s_gids = [il * ffn_slices + s for s in range(p_cnt, ffn_slices)]
+            stream_gids[il] = s_gids
+            stream_dst_slots[il] = dst
+            s_list.extend(dst)
+        layer_slots[il] = s_list
+        layer_slots_t.append(torch.tensor(s_list, dtype=torch.int32, device=device))
+
+    assert next_pin_slot == n_pinned, f"pinned slot mismatch: {next_pin_slot} != {n_pinned}"
+
+    return {
+        "all_pinned": False,
+        "buf_k": buf_k,
+        "ring_size": chosen_r,
+        "total_stream_slabs": n_missing,
+        "warm_priority_ids": warm_ids,
+        "stream_layers": stream_layers,
+        "stream_pos": stream_pos,
+        "stream_gids": stream_gids,
+        "stream_dst_slots": stream_dst_slots,
+        "pinned_per_layer": pinned_per_layer,
+        "layer_slots": layer_slots,
+        "layer_slots_t": layer_slots_t,
+    }
+
 
 class TpuSyncKVOffloader:
     """Paged KV Cache Host Offloader powered by google/tpu-sync-torch KVCacheManager."""

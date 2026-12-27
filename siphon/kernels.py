@@ -1133,7 +1133,7 @@ def _make_gemma4_attn_qkv_fn(n_head: int, n_kv: int, hd: int, has_wv: bool, eps:
 def gemma4_attn_qkv_rope_fast(
     x: torch.Tensor, layer: Any, positions: torch.Tensor, inv_f: torch.Tensor, *, n_head: int, eps: float
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    has_wv = layer.wv is not None
+    has_wv = bool(getattr(layer, "has_wv", layer.wv is not None))
     key = f"g4_qkv_{n_head}_{layer.n_kv}_{layer.head_dim}_{int(has_wv)}_{eps:.2g}"
     fn = _get_compiled(key, _make_gemma4_attn_qkv_fn(n_head, layer.n_kv, layer.head_dim, has_wv, eps), x.device)
     if has_wv:
@@ -2959,6 +2959,61 @@ def inkling2_unembed_fast(
     return fn(h_sel, final_norm_w, unembed_w)
 
 
+def _make_inkling2_final_unembed_int8_fn(
+    out_limit: int, eps: float, softcap: float, gemv_op: Optional[Callable]
+) -> Callable:
+    def _fn(
+        cur: torch.Tensor,
+        blocks_n: torch.Tensor,
+        blk_mask: torch.Tensor,
+        out_q: torch.Tensor,
+        final_norm_w: torch.Tensor,
+        unembed_cm: torch.Tensor,
+        unembed_scale: torch.Tensor,
+    ) -> torch.Tensor:
+        cf = cur.to(torch.float32)
+        D = cf.shape[-1]
+        cur_n = cf * torch.rsqrt(torch.mean(cf * cf, dim=-1, keepdim=True) + eps)
+        all_n = torch.cat([blocks_n, cur_n.unsqueeze(0)], dim=0).permute(1, 0, 2)  # [T, 5, D]
+        vm = torch.cat([blk_mask, torch.ones((1,), dtype=torch.bool, device=cur.device)], dim=0)
+        sc = (all_n * out_q.to(torch.float32).unsqueeze(0).unsqueeze(0)).sum(dim=-1) / math.sqrt(D)
+        sc = torch.where(vm.unsqueeze(0), sc, torch.full_like(sc, -1e30))
+        h_out = (torch.softmax(sc, dim=-1).unsqueeze(-1) * all_n).sum(dim=1)  # [T, D]
+        hn = h_out * torch.rsqrt(torch.mean(h_out * h_out, dim=-1, keepdim=True) + eps) * final_norm_w.to(torch.float32)
+        if gemv_op is not None:
+            z = gemv_op(hn[0], unembed_cm, unembed_scale.to(torch.float32))
+        else:
+            z = torch.matmul(hn.to(torch.bfloat16), unembed_cm[:, :out_limit].to(torch.bfloat16)).to(torch.float32) * unembed_scale.to(torch.float32)
+        return softcap * torch.tanh(z / softcap)
+
+    return _fn
+
+
+def inkling2_final_unembed_int8_fast(
+    cur: torch.Tensor,
+    blocks_n: torch.Tensor,
+    n_blk: int,
+    out_q: torch.Tensor,
+    final_norm_w: torch.Tensor,
+    unembed_cm: torch.Tensor,
+    unembed_scale: torch.Tensor,
+    *,
+    out_limit: int,
+    eps: float,
+    softcap: float,
+) -> torch.Tensor:
+    """Single-graph final AttnRes mix + final_norm + Pallas VMEM col-major INT8 unembed + softcap."""
+    dev = cur.device
+    is_decode = int(cur.shape[0]) == 1
+    in_dim, out_pad = int(unembed_cm.shape[0]), int(unembed_cm.shape[1])
+    gemv_op = _get_pallas_int8_colmajor_gemv_op(out_limit, out_pad, in_dim) if is_decode else None
+    q1 = out_q[0] if out_q.ndim == 2 else out_q
+    blk_mask = _get_ink2_blk_mask(dev, n_blk)
+    key = f"ink2_funemb_i8_{out_limit}_{out_pad}_{in_dim}_{softcap:.3g}_{int(gemv_op is not None)}"
+    fn = _get_compiled(key, _make_inkling2_final_unembed_int8_fn(out_limit, eps, softcap, gemv_op), dev)
+    return fn(cur, blocks_n, blk_mask, q1, final_norm_w, unembed_cm, unembed_scale)
+
+
 # ---------------------------------------------------------------------------
 # 15. Whole-block compiled Qwen4-35B-A3B Kernels (HC + GDN + Router/Shared)
 # ---------------------------------------------------------------------------
@@ -3330,7 +3385,10 @@ def _get_int4_g64_colmajor_pallas_ops(
                 sxd_copy.start()
                 pltpu.make_async_copy(pool_hbm.at[slot, pl.ds(p_r0, tw), :], w_bufs.at[0], sem_w.at[0]).start()
                 s_copy.wait()
-                s_all = s_vmem[...]
+                s_raw = s_vmem[...]
+                s_lo_all = jax.lax.bitcast_convert_type((s_raw & 0xFFFF) << 16, jnp.float32).astype(jnp.bfloat16)
+                s_hi_all = jax.lax.bitcast_convert_type(s_raw & jnp.int32(-65536), jnp.float32).astype(jnp.bfloat16)
+                s_bf16 = jnp.stack([s_lo_all, s_hi_all], axis=1).reshape(2 * s_nr, C)
                 x_all = x_ref[0, :, :, :]
 
                 for is_ in range(st):
@@ -3350,20 +3408,16 @@ def _get_int4_g64_colmajor_pallas_ops(
                         pltpu.make_async_copy(
                             pool_hbm.at[slot, pl.ds(cur_off, tw), :], w_bufs.at[cur_b], sem_w.at[cur_b]
                         ).wait()
-                        w_i32 = w_bufs[cur_b, :, :]
-                        sr0 = is_ * ks + ik * n_s_rows
-                        s_list = []
-                        for r_i in range(n_s_rows):
-                            row = s_all[sr0 + r_i : sr0 + r_i + 1, :]
-                            s_lo = jax.lax.bitcast_convert_type((row & 0xFFFF) << 16, jnp.float32).astype(jnp.bfloat16)
-                            s_hi = jax.lax.bitcast_convert_type(row & jnp.int32(-65536), jnp.float32).astype(jnp.bfloat16)
-                            s_list.extend([s_lo, s_hi])
+                        w_xor = jnp.bitwise_xor(w_bufs[cur_b, :, :], jnp.int32(-2004318072))
+                        g0 = (is_ * ks + ik * n_s_rows) * 2
                         s_rep = jnp.broadcast_to(
-                            jnp.concatenate(s_list, axis=0).reshape(n_grp, 1, C), (n_grp, 8, C)
+                            s_bf16[g0 : g0 + n_grp, :].reshape(n_grp, 1, C), (n_grp, 8, C)
                         ).reshape(tw, C)
                         x_blk = x_all[ik, :, :]
                         for b in range(8):
-                            q = (((w_i32 >> (4 * b)) & 0xF).astype(jnp.bfloat16) - jnp.bfloat16(8.0)) * s_rep
+                            sh_l = 28 - 4 * b
+                            q_i = (w_xor << sh_l) >> 28 if sh_l > 0 else (w_xor >> 28)
+                            q = q_i.astype(jnp.bfloat16) * s_rep
                             acc = acc + jax.lax.dot_general(
                                 x_blk[:, b * tw : (b + 1) * tw], q, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
                             )
@@ -3413,7 +3467,10 @@ def _get_int4_g64_colmajor_pallas_ops(
             s_copy.start()
             pltpu.make_async_copy(pool_hbm.at[slot, pl.ds(p_r0, tw), :], w_bufs.at[0], sem_w.at[0]).start()
             s_copy.wait()
-            s_all = s_vmem[...]
+            s_raw = s_vmem[...]
+            s_lo_all = jax.lax.bitcast_convert_type((s_raw & 0xFFFF) << 16, jnp.float32).astype(jnp.bfloat16)
+            s_hi_all = jax.lax.bitcast_convert_type(s_raw & jnp.int32(-65536), jnp.float32).astype(jnp.bfloat16)
+            s_bf16 = jnp.stack([s_lo_all, s_hi_all], axis=1).reshape(2 * s_nr, C)
             x_all = x_ref[0, :, :, :]
 
             for is_ in range(st):
@@ -3433,20 +3490,16 @@ def _get_int4_g64_colmajor_pallas_ops(
                     pltpu.make_async_copy(
                         pool_hbm.at[slot, pl.ds(cur_off, tw), :], w_bufs.at[cur_b], sem_w.at[cur_b]
                     ).wait()
-                    w_i32 = w_bufs[cur_b, :, :]
-                    sr0 = is_ * ks + ik * n_s_rows
-                    s_list = []
-                    for r_i in range(n_s_rows):
-                        row = s_all[sr0 + r_i : sr0 + r_i + 1, :]
-                        s_lo = jax.lax.bitcast_convert_type((row & 0xFFFF) << 16, jnp.float32).astype(jnp.bfloat16)
-                        s_hi = jax.lax.bitcast_convert_type(row & jnp.int32(-65536), jnp.float32).astype(jnp.bfloat16)
-                        s_list.extend([s_lo, s_hi])
+                    w_xor = jnp.bitwise_xor(w_bufs[cur_b, :, :], jnp.int32(-2004318072))
+                    g0 = (is_ * ks + ik * n_s_rows) * 2
                     s_rep = jnp.broadcast_to(
-                        jnp.concatenate(s_list, axis=0).reshape(n_grp, 1, C), (n_grp, 8, C)
+                        s_bf16[g0 : g0 + n_grp, :].reshape(n_grp, 1, C), (n_grp, 8, C)
                     ).reshape(tw, C)
                     x_blk = x_all[ik, :, :]
                     for b in range(8):
-                        q = (((w_i32 >> (4 * b)) & 0xF).astype(jnp.bfloat16) - jnp.bfloat16(8.0)) * s_rep
+                        sh_l = 28 - 4 * b
+                        q_i = (w_xor << sh_l) >> 28 if sh_l > 0 else (w_xor >> 28)
+                        q = q_i.astype(jnp.bfloat16) * s_rep
                         acc = acc + jax.lax.dot_general(
                             x_blk[:, b * tw : (b + 1) * tw], q, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
                         )
@@ -3542,10 +3595,23 @@ def _get_int4_g64_colmajor_pallas_ops(
             dense_ops[B] = jax_op(f"siphon::i4cm_dense_{tag}_b{B}", _dense_b)
         return dense_ops[B]
 
+    def _dense_dec_impl(p, sl, x_1d):
+        S = sl.shape[0]
+        x_b = jnp.broadcast_to(x_1d.astype(jnp.bfloat16)[None, :, :], (S, 8, D_in))
+        if with_sxd:
+            gu, inv_sxd = gu8(p, sl, x_b)
+            a = _act(gu) * inv_sxd[:, None, :]
+        else:
+            a = _act(gu8(p, sl, x_b))
+        return jnp.sum(dn8(p, sl, a.astype(jnp.bfloat16))[:, 0:1, :], axis=0)
+
+    _dense_dec_impl.__annotations__ = {"p": jax.Array, "sl": jax.Array, "x_1d": jax.Array, "return": jax.Array}
+
     ops = {
         "dec": jax_op(f"siphon::i4cm_dec_{tag}", _dec_impl),
         "dec_add": jax_op(f"siphon::i4cm_dec_add_{tag}", _dec_add_impl),
         "pf": jax_op(f"siphon::i4cm_pf_{tag}", _pf_impl),
+        "dense_dec": jax_op(f"siphon::i4cm_ddec_{tag}", _dense_dec_impl),
         "get_dense": _get_dense_op,
     }
     _PALLAS_INT4_G64_CACHE[key] = ops
@@ -3696,20 +3762,22 @@ def eval_int4_g64_colmajor_dense_slabs_pallas(
         else torch.tensor(list(slot_ids), dtype=torch.int32, device=dev)
     )
     T, D = int(h_ffn.shape[0]), int(h_ffn.shape[1])
+    if T == 1:
+        return ops["dense_dec"](hbm_pool, idx_t, h_ffn.to(torch.bfloat16))
     x_b = h_ffn.to(torch.bfloat16)
 
     def _run_chunk(xc: torch.Tensor) -> torch.Tensor:
         tc = int(xc.shape[0])
-        b_pad = 8 if tc <= 8 else 64
+        b_pad = 8 if tc <= 8 else 16
         if tc < b_pad:
             pad = torch.zeros((b_pad - tc, D), dtype=torch.bfloat16, device=dev)
             xc = torch.cat([xc, pad], dim=0)
         y = ops["get_dense"](b_pad)(hbm_pool, idx_t, xc)
         return y[:tc] if tc < b_pad else y
 
-    if T <= 64:
+    if T <= 16:
         return _run_chunk(x_b)
-    parts = [_run_chunk(x_b[t0 : t0 + 64]) for t0 in range(0, T, 64)]
+    parts = [_run_chunk(x_b[t0 : t0 + 16]) for t0 in range(0, T, 16)]
     return torch.cat(parts, dim=0)
 
 
@@ -3746,7 +3814,7 @@ def _get_pallas_int8_colmajor_gemv_op(out_dim: int, out_pad: int, in_dim: int) -
         return None
 
     C_o = next((c for c in (2048, 1024, 512, 256, 128) if out_pad % c == 0), 128)
-    C_k = next((c for c in (1024, 512, 256, 128) if in_dim % c == 0 and c * C_o <= 2 * 1024 * 1024), 128)
+    C_k = next((c for c in (1024, 768, 512, 384, 256, 128) if in_dim % c == 0 and c * C_o <= 2 * 1024 * 1024), 128)
     n_o = out_pad // C_o
     n_k = in_dim // C_k
 
@@ -3804,11 +3872,14 @@ def pallas_int8_colmajor_gemv_fast(
     return op(x[0].to(torch.float32), w_cm_i8, w_scale.to(torch.float32))
 
 
-def _get_pallas_int4_g64_colmajor_gemv_op(out_dim: int, in_dim: int, ks_pad: int) -> Optional[Any]:
-    key = f"i4g64cm_gemv_{out_dim}_{in_dim}_{ks_pad}"
+def _get_pallas_int4_g64_colmajor_linear_op(
+    out_dim: int, out_pad: int, in_dim: int, ks_pad: int, B: int = 1
+) -> Optional[Any]:
+    """Build & cache pipelined Mosaic TPU Pallas VMEM col-major INT4-g64 linear op (signed XOR+shift)."""
+    key = f"i4g64cm_lin_{out_dim}_{out_pad}_{in_dim}_{ks_pad}_b{B}"
     if key in _PALLAS_I4_GEMV_CACHE:
         return _PALLAS_I4_GEMV_CACHE[key]
-    if out_dim % 128 != 0 or in_dim % 128 != 0:
+    if out_pad % 128 != 0 or in_dim % 128 != 0:
         _PALLAS_I4_GEMV_CACHE[key] = None
         return None
     kw = in_dim // 8
@@ -3825,22 +3896,33 @@ def _get_pallas_int4_g64_colmajor_gemv_op(out_dim: int, in_dim: int, ks_pad: int
         _PALLAS_I4_GEMV_CACHE[key] = None
         return None
 
-    C_o = next((c for c in (2048, 1024, 768, 512, 256, 128) if out_dim % c == 0), 128)
+    B_pad = 8 if B <= 8 else B
+    C_o = next(
+        (c for c in (2048, 1792, 1664, 1536, 1280, 1024, 768, 512, 256, 128) if out_pad % c == 0),
+        128,
+    )
     tw = next(
-        (c for c in (256, 128, 112, 96, 64, 48, 32, 16) if kw % c == 0 and c * C_o * 4 <= 2 * 1024 * 1024),
+        (
+            c
+            for c in (256, 208, 192, 160, 128, 112, 96, 80, 64, 48, 32, 16)
+            if kw % c == 0 and c * C_o * 4 <= 2 * 1024 * 1024
+        ),
         16,
     )
-    n_o = out_dim // C_o
+    n_o = out_pad // C_o
     nkt = kw // tw
     n_s_rows = tw // 16
     n_grp = tw // 8
 
     def _kernel(p_hbm, s_vmem_in, x_ref, out_ref, w_bufs, sem_w):
         io = pl.program_id(0)
-        s_all = s_vmem_in[...]
+        s_raw = s_vmem_in[...]
+        s_lo_all = jax.lax.bitcast_convert_type((s_raw & 0xFFFF) << 16, jnp.float32).astype(jnp.bfloat16)
+        s_hi_all = jax.lax.bitcast_convert_type(s_raw & jnp.int32(-65536), jnp.float32).astype(jnp.bfloat16)
+        s_bf16 = jnp.stack([s_lo_all, s_hi_all], axis=1).reshape(2 * ks_pad, C_o)
         x_all = x_ref[...]
         pltpu.make_async_copy(p_hbm.at[pl.ds(0, tw), pl.ds(io * C_o, C_o)], w_bufs.at[0], sem_w.at[0]).start()
-        acc = jnp.zeros((8, C_o), dtype=jnp.float32)
+        acc = jnp.zeros((B_pad, C_o), dtype=jnp.float32)
         for ik in range(nkt):
             cur_b = ik & 1
             if ik + 1 < nkt:
@@ -3851,48 +3933,68 @@ def _get_pallas_int4_g64_colmajor_gemv_op(out_dim: int, in_dim: int, ks_pad: int
             pltpu.make_async_copy(
                 p_hbm.at[pl.ds(ik * tw, tw), pl.ds(io * C_o, C_o)], w_bufs.at[cur_b], sem_w.at[cur_b]
             ).wait()
-            w_i32 = w_bufs[cur_b, :, :]
-            sr0 = ik * n_s_rows
-            s_list = []
-            for r_i in range(n_s_rows):
-                row = s_all[sr0 + r_i : sr0 + r_i + 1, :]
-                s_lo = jax.lax.bitcast_convert_type((row & 0xFFFF) << 16, jnp.float32).astype(jnp.bfloat16)
-                s_hi = jax.lax.bitcast_convert_type(row & jnp.int32(-65536), jnp.float32).astype(jnp.bfloat16)
-                s_list.extend([s_lo, s_hi])
+            w_xor = jnp.bitwise_xor(w_bufs[cur_b, :, :], jnp.int32(-2004318072))
+            g0 = (ik * n_s_rows) * 2
             s_rep = jnp.broadcast_to(
-                jnp.concatenate(s_list, axis=0).reshape(n_grp, 1, C_o), (n_grp, 8, C_o)
+                s_bf16[g0 : g0 + n_grp, :].reshape(n_grp, 1, C_o), (n_grp, 8, C_o)
             ).reshape(tw, C_o)
             x_blk = x_all[ik, :, :]
             for b in range(8):
-                q = (((w_i32 >> (4 * b)) & 0xF).astype(jnp.bfloat16) - jnp.bfloat16(8.0)) * s_rep
+                sh_l = 28 - 4 * b
+                q_i = (w_xor << sh_l) >> 28 if sh_l > 0 else (w_xor >> 28)
+                q = q_i.astype(jnp.bfloat16) * s_rep
                 acc = acc + jax.lax.dot_general(
                     x_blk[:, b * tw : (b + 1) * tw], q, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
                 )
         out_ref[...] = acc
 
-    def _impl(x_f32, p_cm, s_cm):
-        x_t = jnp.broadcast_to(x_f32.astype(jnp.bfloat16)[None, :], (8, in_dim))
-        x_t = x_t.reshape(8, nkt, tw, 8).transpose(1, 0, 3, 2).reshape(nkt, 8, 8 * tw)
-        y8 = pl.pallas_call(
-            _kernel,
-            out_shape=jax.ShapeDtypeStruct((8, out_dim), jnp.float32),
-            grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=0,
-                grid=(n_o,),
-                in_specs=[
-                    pl.BlockSpec(memory_space=pltpu.HBM),
-                    pl.BlockSpec((ks_pad, C_o), lambda io: (0, io)),
-                    pl.BlockSpec((nkt, 8, 8 * tw), lambda io: (0, 0, 0)),
-                ],
-                out_specs=pl.BlockSpec((8, C_o), lambda io: (0, io)),
-                scratch_shapes=[
-                    pltpu.VMEM((2, tw, C_o), jnp.int32),
-                    pltpu.SemaphoreType.DMA((2,)),
-                ],
-            ),
-            compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
-        )(p_cm, s_cm, x_t)
-        return y8[0:1]
+    if B == 1:
+        def _impl(x_f32, p_cm, s_cm):
+            x_t = jnp.broadcast_to(x_f32.astype(jnp.bfloat16)[None, :], (8, in_dim))
+            x_t = x_t.reshape(8, nkt, tw, 8).transpose(1, 0, 3, 2).reshape(nkt, 8, 8 * tw)
+            y8 = pl.pallas_call(
+                _kernel,
+                out_shape=jax.ShapeDtypeStruct((8, out_pad), jnp.float32),
+                grid_spec=pltpu.PrefetchScalarGridSpec(
+                    num_scalar_prefetch=0,
+                    grid=(n_o,),
+                    in_specs=[
+                        pl.BlockSpec(memory_space=pltpu.HBM),
+                        pl.BlockSpec((ks_pad, C_o), lambda io: (0, io)),
+                        pl.BlockSpec((nkt, 8, 8 * tw), lambda io: (0, 0, 0)),
+                    ],
+                    out_specs=pl.BlockSpec((8, C_o), lambda io: (0, io)),
+                    scratch_shapes=[
+                        pltpu.VMEM((2, tw, C_o), jnp.int32),
+                        pltpu.SemaphoreType.DMA((2,)),
+                    ],
+                ),
+                compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+            )(p_cm, s_cm, x_t)
+            return y8[0:1, :out_dim] if out_pad > out_dim else y8[0:1]
+    else:
+        def _impl(x_f32, p_cm, s_cm):
+            x_t = x_f32.astype(jnp.bfloat16).reshape(B_pad, nkt, tw, 8).transpose(1, 0, 3, 2).reshape(nkt, B_pad, 8 * tw)
+            y = pl.pallas_call(
+                _kernel,
+                out_shape=jax.ShapeDtypeStruct((B_pad, out_pad), jnp.float32),
+                grid_spec=pltpu.PrefetchScalarGridSpec(
+                    num_scalar_prefetch=0,
+                    grid=(n_o,),
+                    in_specs=[
+                        pl.BlockSpec(memory_space=pltpu.HBM),
+                        pl.BlockSpec((ks_pad, C_o), lambda io: (0, io)),
+                        pl.BlockSpec((nkt, B_pad, 8 * tw), lambda io: (0, 0, 0)),
+                    ],
+                    out_specs=pl.BlockSpec((B_pad, C_o), lambda io: (0, io)),
+                    scratch_shapes=[
+                        pltpu.VMEM((2, tw, C_o), jnp.int32),
+                        pltpu.SemaphoreType.DMA((2,)),
+                    ],
+                ),
+                compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+            )(p_cm, s_cm, x_t)
+            return y[:, :out_dim] if out_pad > out_dim else y
 
     _impl.__annotations__ = {"x_f32": jax.Array, "p_cm": jax.Array, "s_cm": jax.Array, "return": jax.Array}
     op = jax_op(f"siphon::{key}", _impl)
@@ -3903,13 +4005,53 @@ def _get_pallas_int4_g64_colmajor_gemv_op(out_dim: int, in_dim: int, ks_pad: int
 def pallas_int4_g64_colmajor_gemv_fast(
     x: torch.Tensor, p_cm: torch.Tensor, s_cm: torch.Tensor, out_dim: int, in_dim: int
 ) -> Optional[torch.Tensor]:
-    """Custom Mosaic TPU Pallas VMEM col-major INT4-g64 GEMV (Gemma-4 lm_head 3.0x faster, wq/wo 1.3-1.7x)."""
+    """Custom Mosaic TPU Pallas VMEM col-major INT4-g64 GEMV for T=1 decode."""
     if x.device.type != "tpu" or int(x.shape[0]) != 1:
         return None
-    op = _get_pallas_int4_g64_colmajor_gemv_op(out_dim, in_dim, int(s_cm.shape[0]))
+    out_pad = int(p_cm.shape[1])
+    op = _get_pallas_int4_g64_colmajor_linear_op(out_dim, out_pad, in_dim, int(s_cm.shape[0]), B=1)
     if op is None:
         return None
     return op(x[0].to(torch.float32), p_cm, s_cm)
+
+
+def pallas_int4_g64_colmajor_linear_fast(
+    x: torch.Tensor, p_cm: torch.Tensor, s_cm: torch.Tensor, out_dim: int, in_dim: int
+) -> Optional[torch.Tensor]:
+    """Mosaic TPU Pallas VMEM col-major INT4-g64 linear for both T=1 decode and T>1 prefill."""
+    if x.device.type != "tpu":
+        return None
+    T = int(x.shape[0])
+    out_pad = int(p_cm.shape[1])
+    ks_pad = int(s_cm.shape[0])
+    if T == 1:
+        op = _get_pallas_int4_g64_colmajor_linear_op(out_dim, out_pad, in_dim, ks_pad, B=1)
+        return None if op is None else op(x[0].to(torch.float32), p_cm, s_cm)
+
+    max_b = 16 if in_dim > 8192 else 32
+
+    def _run_chunk(xc: torch.Tensor) -> Optional[torch.Tensor]:
+        tc = int(xc.shape[0])
+        b_pad = 8 if tc <= 8 else max_b
+        op = _get_pallas_int4_g64_colmajor_linear_op(out_dim, out_pad, in_dim, ks_pad, B=b_pad)
+        if op is None:
+            return None
+        xf = xc.to(torch.float32)
+        if tc < b_pad:
+            pad = torch.zeros((b_pad - tc, in_dim), dtype=torch.float32, device=x.device)
+            xf = torch.cat([xf, pad], dim=0)
+        y = op(xf, p_cm, s_cm)
+        return y[:tc] if tc < b_pad else y
+
+    if T <= max_b:
+        return _run_chunk(x)
+    parts = []
+    for t0 in range(0, T, max_b):
+        yc = _run_chunk(x[t0 : t0 + max_b])
+        if yc is None:
+            return None
+        parts.append(yc)
+    return torch.cat(parts, dim=0)
 
 
 def _make_qwen36_gdn_to_router_fn(hk: int, hv: int, S: int, top_k: int, eps: float, is_decode: bool) -> Callable:
@@ -4275,5 +4417,925 @@ def qwen4_gdn_pinned_decode_fast(
     )
 
 
+def _make_qwen4_full_post_to_router_fn(
+    hc: int, D: int, n_head: int, n_kv: int, hd: int, top_k: int, norm_topk: bool, eps: float
+) -> Callable:
+    sdpa_fn = _make_sdpa_gqa_cached_fn(n_head, n_kv, hd, False, 1.0 / math.sqrt(hd))
+    post_fn = _make_qwen4_full_attn_post_fn(hc, n_head, hd)
+    rsh_fn = _make_qwen4_router_shared_fn(hc, D, top_k, norm_topk, eps)
+
+    def _fn(
+        h: torch.Tensor, q: torch.Tensor, gate_a: torch.Tensor, raw_attn: torch.Tensor,
+        k_cache: torch.Tensor, v_cache: torch.Tensor,
+        positions: torch.Tensor, slot_ids: torch.Tensor,
+        o_q: torch.Tensor, o_s: torch.Tensor,
+        hcm_norm: torch.Tensor, hcm_d_q: torch.Tensor, hcm_d_s: torch.Tensor,
+        hcm_u_q: torch.Tensor, hcm_u_s: torch.Tensor, hcm_i_q: torch.Tensor, hcm_i_s: torch.Tensor,
+        router_w: torch.Tensor,
+        sh_gate_q: torch.Tensor, sh_gate_s: torch.Tensor,
+        sh_up_q: torch.Tensor, sh_up_s: torch.Tensor,
+        sh_down_q: torch.Tensor, sh_down_s: torch.Tensor,
+        sh_gate_w: torch.Tensor,
+    ):
+        T = q.shape[0]
+        attn_out = sdpa_fn(q, k_cache, v_cache, positions, slot_ids).reshape(T, n_head, hd)
+        h_mid = post_fn(h, attn_out, gate_a, raw_attn, o_q, o_s)
+        x_moe, raw_moe, top_w, top_idx, sh_out = rsh_fn(
+            h_mid, hcm_norm, hcm_d_q, hcm_d_s, hcm_u_q, hcm_u_s, hcm_i_q, hcm_i_s,
+            router_w, sh_gate_q, sh_gate_s, sh_up_q, sh_up_s, sh_down_q, sh_down_s, sh_gate_w,
+        )
+        return h_mid, x_moe, raw_moe, top_w, top_idx, sh_out
+
+    return _fn
 
 
+def qwen4_full_post_to_router_fast(
+    h: torch.Tensor, q: torch.Tensor, gate_a: torch.Tensor, raw_attn: torch.Tensor,
+    k_cache: torch.Tensor, v_cache: torch.Tensor, positions: torch.Tensor, slot_ids: torch.Tensor,
+    layer: Any, cfg: Any,
+):
+    """Fused single-graph Qwen4 SDPA + o_proj + HC inject + HC MLP read + Router + Shared Expert."""
+    key = (
+        f"q4_fa_post_rtr_{cfg.hc_count}_{cfg.hidden_size}_{cfg.num_attention_heads}_"
+        f"{cfg.num_key_value_heads}_{cfg.head_dim}_{cfg.num_experts_per_tok}_{int(cfg.norm_topk_prob)}_{k_cache.shape[0]}"
+    )
+    fn = _get_compiled(
+        key,
+        _make_qwen4_full_post_to_router_fn(
+            cfg.hc_count, cfg.hidden_size, cfg.num_attention_heads, cfg.num_key_value_heads,
+            cfg.head_dim, cfg.num_experts_per_tok, cfg.norm_topk_prob, cfg.rms_norm_eps,
+        ),
+        h.device,
+    )
+    hcm = layer.hc_mlp
+    return fn(
+        h, q, gate_a, raw_attn, k_cache, v_cache, positions, slot_ids,
+        layer.o_proj.q, layer.o_proj.scale,
+        hcm.hc_norm, hcm.down.q, hcm.down.scale, hcm.up.q, hcm.up.scale, hcm.inject.q, hcm.inject.scale,
+        layer.router_w, layer.sh_gate.q, layer.sh_gate.scale, layer.sh_up.q, layer.sh_up.scale,
+        layer.sh_down.q, layer.sh_down.scale, layer.sh_gate_w,
+    )
+
+
+def _make_qwen4_full_post_pinned_decode_fn(
+    hc: int, D: int, n_head: int, n_kv: int, hd: int, top_k: int, norm_topk: bool, eps: float, dec_op: Callable
+) -> Callable:
+    base_fn = _make_qwen4_full_post_to_router_fn(hc, D, n_head, n_kv, hd, top_k, norm_topk, eps)
+    inv_hc = 1.0 / float(hc)
+
+    def _fn(
+        h: torch.Tensor, q: torch.Tensor, gate_a: torch.Tensor, raw_attn: torch.Tensor,
+        k_cache: torch.Tensor, v_cache: torch.Tensor,
+        positions: torch.Tensor, slot_ids: torch.Tensor,
+        o_q: torch.Tensor, o_s: torch.Tensor,
+        hcm_norm: torch.Tensor, hcm_d_q: torch.Tensor, hcm_d_s: torch.Tensor,
+        hcm_u_q: torch.Tensor, hcm_u_s: torch.Tensor, hcm_i_q: torch.Tensor, hcm_i_s: torch.Tensor,
+        router_w: torch.Tensor,
+        sh_gate_q: torch.Tensor, sh_gate_s: torch.Tensor,
+        sh_up_q: torch.Tensor, sh_up_s: torch.Tensor,
+        sh_down_q: torch.Tensor, sh_down_s: torch.Tensor,
+        sh_gate_w: torch.Tensor,
+        hbm_pool: torch.Tensor, base_off: torch.Tensor,
+    ) -> torch.Tensor:
+        h_mid, x_moe, raw_moe, top_w, top_idx, sh_out = base_fn(
+            h, q, gate_a, raw_attn, k_cache, v_cache, positions, slot_ids, o_q, o_s,
+            hcm_norm, hcm_d_q, hcm_d_s, hcm_u_q, hcm_u_s, hcm_i_q, hcm_i_s,
+            router_w, sh_gate_q, sh_gate_s, sh_up_q, sh_up_s, sh_down_q, sh_down_s, sh_gate_w,
+        )
+        slots = base_off + top_idx[0].to(torch.int32)
+        routed = dec_op(hbm_pool, slots, x_moe[0], top_w[0]).unsqueeze(0)
+        wgt = 2.0 * torch.sigmoid(raw_moe * inv_hc)
+        return h_mid + (routed + sh_out).unsqueeze(1) * wgt.unsqueeze(-1)
+
+    return _fn
+
+
+def qwen4_full_post_pinned_decode_fast(
+    h: torch.Tensor, q: torch.Tensor, gate_a: torch.Tensor, raw_attn: torch.Tensor,
+    k_cache: torch.Tensor, v_cache: torch.Tensor, positions: torch.Tensor, slot_ids: torch.Tensor,
+    layer: Any, hbm_pool: torch.Tensor, base_off: torch.Tensor, layout: dict, cfg: Any,
+) -> Optional[torch.Tensor]:
+    """Zero-D2H-sync single-graph Qwen4 SDPA + HC + Router + Shared + Pallas MoE + HC inject."""
+    ops = _get_int4_g64_colmajor_pallas_ops(layout, "silu", 0.0)
+    if ops is None:
+        return None
+    C = int(layout["C"])
+    key = (
+        f"q4_fa_pin_{cfg.hc_count}_{cfg.hidden_size}_{cfg.num_attention_heads}_"
+        f"{cfg.num_key_value_heads}_{cfg.head_dim}_{cfg.num_experts_per_tok}_{int(cfg.norm_topk_prob)}_{k_cache.shape[0]}_{C}"
+    )
+    fn = _get_compiled(
+        key,
+        _make_qwen4_full_post_pinned_decode_fn(
+            cfg.hc_count, cfg.hidden_size, cfg.num_attention_heads, cfg.num_key_value_heads,
+            cfg.head_dim, cfg.num_experts_per_tok, cfg.norm_topk_prob, cfg.rms_norm_eps, ops["dec"],
+        ),
+        h.device,
+    )
+    hcm = layer.hc_mlp
+    return fn(
+        h, q, gate_a, raw_attn, k_cache, v_cache, positions, slot_ids,
+        layer.o_proj.q, layer.o_proj.scale,
+        hcm.hc_norm, hcm.down.q, hcm.down.scale, hcm.up.q, hcm.up.scale, hcm.inject.q, hcm.inject.scale,
+        layer.router_w, layer.sh_gate.q, layer.sh_gate.scale, layer.sh_up.q, layer.sh_up.scale,
+        layer.sh_down.q, layer.sh_down.scale, layer.sh_gate_w,
+        hbm_pool, base_off,
+    )
+
+
+def _make_qwen4_moe_decode_hc_fn(hc: int, dec_op: Callable) -> Callable:
+    inv_hc = 1.0 / float(hc)
+
+    def _fn(
+        h_mid: torch.Tensor, hbm_pool: torch.Tensor, slots: torch.Tensor,
+        x_moe0: torch.Tensor, top_w0: torch.Tensor, sh_out: torch.Tensor, raw_moe: torch.Tensor,
+    ) -> torch.Tensor:
+        routed = dec_op(hbm_pool, slots, x_moe0, top_w0).unsqueeze(0)
+        wgt = 2.0 * torch.sigmoid(raw_moe * inv_hc)
+        return h_mid + (routed + sh_out).unsqueeze(1) * wgt.unsqueeze(-1)
+
+    return _fn
+
+
+def qwen4_moe_decode_and_hc_inject_fast(
+    h_mid: torch.Tensor, hbm_pool: torch.Tensor, slot_ids: list[int] | torch.Tensor,
+    x_moe0: torch.Tensor, top_w0: torch.Tensor, sh_out: torch.Tensor, raw_moe: torch.Tensor,
+    layout: dict, hc: int,
+) -> Optional[torch.Tensor]:
+    """Single-graph Pallas INT4-g64 MoE decode + shared expert add + HC inject for unpinned Qwen4 layers."""
+    ops = _get_int4_g64_colmajor_pallas_ops(layout, "silu", 0.0)
+    if ops is None:
+        return None
+    dev = hbm_pool.device
+    slots = (
+        slot_ids.to(device=dev, dtype=torch.int32)
+        if isinstance(slot_ids, torch.Tensor)
+        else torch.tensor(slot_ids, dtype=torch.int32, device=dev)
+    )
+    key = f"q4_moe_hc_{hc}_{int(layout['m1_rows'])}_{int(layout['m1_cols'])}_{int(layout['C'])}"
+    fn = _get_compiled(key, _make_qwen4_moe_decode_hc_fn(hc, ops["dec"]), dev)
+    return fn(h_mid, hbm_pool, slots, x_moe0.to(torch.float32), top_w0.to(torch.float32), sh_out, raw_moe)
+
+
+
+
+
+# ---------------------------------------------------------------------------
+# 20. Whole-Layer Single-Graph Fused Decode & Col-Major Pallas Attention
+#     for Gemma-4-31B-it and Meta-Muse-Glimmer-1.5-30B
+# ---------------------------------------------------------------------------
+
+
+def _make_gemma4_decode_attn_fn(
+    n_head: int,
+    n_kv: int,
+    hd: int,
+    is_swa: bool,
+    has_wv: bool,
+    int8_kv: bool,
+    eps: float,
+    wqkv_op: Callable,
+    wo_op: Callable,
+) -> Callable:
+    n_rep = n_head // n_kv
+    half = hd // 2
+    q_dim = n_head * hd
+    kv_dim = n_kv * hd
+
+    def _rms(v: torch.Tensor, w: Optional[torch.Tensor]) -> torch.Tensor:
+        vf = v.to(torch.float32)
+        y = vf * torch.rsqrt(torch.mean(vf * vf, dim=-1, keepdim=True) + eps)
+        return y * w.to(torch.float32) if w is not None else y
+
+    def _rope_half(v: torch.Tensor, positions: torch.Tensor, inv_f: torch.Tensor) -> torch.Tensor:
+        freqs = positions.to(torch.float32).unsqueeze(-1) * inv_f.unsqueeze(0)
+        emb = torch.cat([freqs, freqs], dim=-1)
+        cos = torch.cos(emb).unsqueeze(1)
+        sin = torch.sin(emb).unsqueeze(1)
+        rot_h = torch.cat([-v[..., half:], v[..., :half]], dim=-1)
+        return (v * cos) + (rot_h * sin)
+
+    def _fn(
+        x: torch.Tensor,
+        in_ln: torch.Tensor,
+        wqkv_p: torch.Tensor,
+        wqkv_s: torch.Tensor,
+        wo_p: torch.Tensor,
+        wo_s: torch.Tensor,
+        q_norm: torch.Tensor,
+        k_norm: torch.Tensor,
+        post_attn_ln: torch.Tensor,
+        pre_ffn_ln: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        k_scale: torch.Tensor,
+        v_scale: torch.Tensor,
+        positions: torch.Tensor,
+        slot_ids: torch.Tensor,
+        inv_f: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        hb = _rms(x, in_ln)
+        qkv = wqkv_op(hb[0], wqkv_p, wqkv_s)  # [1, q_dim + (2 if has_wv else 1)*kv_dim]
+        q_raw = qkv[:, :q_dim].reshape(1, n_head, hd)
+        k_raw = qkv[:, q_dim : q_dim + kv_dim].reshape(1, n_kv, hd)
+        v_raw = qkv[:, q_dim + kv_dim : q_dim + 2 * kv_dim].reshape(1, n_kv, hd) if has_wv else k_raw
+
+        q = _rope_half(_rms(q_raw, q_norm.reshape(1, 1, hd)), positions, inv_f)
+        k = _rope_half(_rms(k_raw, k_norm.reshape(1, 1, hd)), positions, inv_f)
+        v = _rms(v_raw, None)
+
+        cap = k_cache.shape[0]
+        if is_swa:
+            write_slots = positions % cap
+            dist = (positions.unsqueeze(1) - slot_ids.unsqueeze(0)) % cap
+            key_pos = positions.unsqueeze(1) - dist
+            valid = (key_pos >= 0) & (dist < cap)
+        else:
+            write_slots = positions
+            valid = slot_ids.unsqueeze(0) <= positions.unsqueeze(1)
+
+        if int8_kv:
+            ks = (k.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6) / 127.0).to(torch.bfloat16)
+            kq = torch.clamp(torch.round(k / ks.to(torch.float32)), -127.0, 127.0).to(torch.int8)
+            vs = (v.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6) / 127.0).to(torch.bfloat16)
+            vq = torch.clamp(torch.round(v / vs.to(torch.float32)), -127.0, 127.0).to(torch.int8)
+            k_cache[write_slots] = kq
+            k_scale[write_slots] = ks
+            v_cache[write_slots] = vq
+            v_scale[write_slots] = vs
+
+            q_g = q.reshape(1, n_kv, n_rep, hd).to(torch.bfloat16)
+            scores_raw = torch.einsum("tgrd,sgd->tgrs", q_g, k_cache.to(torch.bfloat16)).to(torch.float32)
+            ks_t = k_scale.squeeze(-1).transpose(0, 1).unsqueeze(0).unsqueeze(2).to(torch.float32)
+            scores = (scores_raw * ks_t).reshape(1, n_head, cap)
+            scores = torch.where(valid.unsqueeze(1), scores, torch.full_like(scores, -1e30))
+            probs = torch.softmax(scores, dim=-1).reshape(1, n_kv, n_rep, cap)
+            vs_t = v_scale.squeeze(-1).transpose(0, 1).unsqueeze(0).unsqueeze(2).to(torch.float32)
+            probs_s = (probs * vs_t).to(torch.bfloat16)
+            attn_out = torch.einsum("tgrs,sgd->tgrd", probs_s, v_cache.to(torch.bfloat16)).to(torch.float32).reshape(1, q_dim)
+        else:
+            k_cache[write_slots] = k.to(k_cache.dtype)
+            v_cache[write_slots] = v.to(v_cache.dtype)
+            q_g = q.reshape(1, n_kv, n_rep, hd).to(torch.bfloat16)
+            scores = torch.einsum("tgrd,sgd->tgrs", q_g, k_cache.to(torch.bfloat16)).to(torch.float32).reshape(1, n_head, cap)
+            scores = torch.where(valid.unsqueeze(1), scores, torch.full_like(scores, -1e30))
+            probs = torch.softmax(scores, dim=-1).to(torch.bfloat16)
+            attn_out = torch.einsum("tgrs,sgd->tgrd", probs.reshape(1, n_kv, n_rep, cap), v_cache.to(torch.bfloat16)).to(torch.float32).reshape(1, q_dim)
+
+        proj = wo_op(attn_out[0], wo_p, wo_s)
+        x_mid = x + _rms(proj, post_attn_ln)
+        h_ffn = _rms(x_mid, pre_ffn_ln)
+        return x_mid, h_ffn
+
+    return _fn
+
+
+def _make_gemma4_decode_ffn_fn(eps: float, dense_dec_op: Callable) -> Callable:
+    def _fn(
+        x_mid: torch.Tensor,
+        h_ffn: torch.Tensor,
+        hbm_pool: torch.Tensor,
+        slots_t: torch.Tensor,
+        post_ffn_ln: torch.Tensor,
+        layer_scalar: torch.Tensor,
+    ) -> torch.Tensor:
+        ffn_acc = dense_dec_op(hbm_pool, slots_t, h_ffn.to(torch.bfloat16))
+        vf = ffn_acc.to(torch.float32)
+        nrm = vf * torch.rsqrt(torch.mean(vf * vf, dim=-1, keepdim=True) + eps) * post_ffn_ln.to(torch.float32)
+        return (x_mid + nrm) * layer_scalar
+
+    return _fn
+
+
+def _make_gemma4_decode_layer_fn(
+    n_head: int,
+    n_kv: int,
+    hd: int,
+    is_swa: bool,
+    has_wv: bool,
+    int8_kv: bool,
+    eps: float,
+    wqkv_op: Callable,
+    wo_op: Callable,
+    dense_dec_op: Callable,
+) -> Callable:
+    attn_fn = _make_gemma4_decode_attn_fn(n_head, n_kv, hd, is_swa, has_wv, int8_kv, eps, wqkv_op, wo_op)
+    ffn_fn = _make_gemma4_decode_ffn_fn(eps, dense_dec_op)
+
+    def _fn(
+        x: torch.Tensor,
+        in_ln: torch.Tensor,
+        wqkv_p: torch.Tensor,
+        wqkv_s: torch.Tensor,
+        wo_p: torch.Tensor,
+        wo_s: torch.Tensor,
+        q_norm: torch.Tensor,
+        k_norm: torch.Tensor,
+        post_attn_ln: torch.Tensor,
+        pre_ffn_ln: torch.Tensor,
+        post_ffn_ln: torch.Tensor,
+        layer_scalar: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        k_scale: torch.Tensor,
+        v_scale: torch.Tensor,
+        positions: torch.Tensor,
+        slot_ids: torch.Tensor,
+        inv_f: torch.Tensor,
+        hbm_pool: torch.Tensor,
+        slots_t: torch.Tensor,
+    ) -> torch.Tensor:
+        x_mid, h_ffn = attn_fn(
+            x, in_ln, wqkv_p, wqkv_s, wo_p, wo_s, q_norm, k_norm, post_attn_ln, pre_ffn_ln,
+            k_cache, v_cache, k_scale, v_scale, positions, slot_ids, inv_f,
+        )
+        return ffn_fn(x_mid, h_ffn, hbm_pool, slots_t, post_ffn_ln, layer_scalar)
+
+    return _fn
+
+
+def _gemma4_pallas_attn_ops(layer: Any, cfg: Any) -> Optional[Tuple[Any, Any]]:
+    if getattr(layer, "wqkv_p_cm", None) is None or getattr(layer, "wo_p_cm", None) is None:
+        return None
+    n_head, n_kv, hd = cfg.num_attention_heads, layer.n_kv, layer.head_dim
+    has_wv = bool(getattr(layer, "has_wv", layer.wv is not None))
+    qkv_out = n_head * hd + (2 if has_wv else 1) * n_kv * hd
+    wqkv_op = _get_pallas_int4_g64_colmajor_linear_op(
+        qkv_out, int(layer.wqkv_p_cm.shape[1]), cfg.hidden_size, int(layer.wqkv_s_cm.shape[0]), B=1
+    )
+    wo_op = _get_pallas_int4_g64_colmajor_linear_op(
+        cfg.hidden_size, int(layer.wo_p_cm.shape[1]), n_head * hd, int(layer.wo_s_cm.shape[0]), B=1
+    )
+    if wqkv_op is None or wo_op is None:
+        return None
+    return wqkv_op, wo_op
+
+
+def gemma4_decode_layer_fast(
+    x: torch.Tensor,
+    layer: Any,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    k_scale: torch.Tensor,
+    v_scale: torch.Tensor,
+    positions: torch.Tensor,
+    slot_ids: torch.Tensor,
+    inv_f: torch.Tensor,
+    hbm_pool: torch.Tensor,
+    slots_t: torch.Tensor,
+    layout: dict,
+    cfg: Any,
+) -> Optional[torch.Tensor]:
+    """Single-graph fused Gemma-4 whole-layer decode (Attn + KV + SDPA + Pallas FFN + Scalar)."""
+    attn_ops = _gemma4_pallas_attn_ops(layer, cfg)
+    ffn_ops = _get_int4_g64_colmajor_pallas_ops(layout, "gelu_tanh", 0.0)
+    if attn_ops is None or ffn_ops is None:
+        return None
+    wqkv_op, wo_op = attn_ops
+    int8_kv = k_cache.dtype == torch.int8
+    has_wv = bool(getattr(layer, "has_wv", layer.wv is not None))
+    key = (
+        f"g4_declayer_{cfg.num_attention_heads}_{layer.n_kv}_{layer.head_dim}_"
+        f"{int(layer.is_swa)}_{int(has_wv)}_{int(int8_kv)}_{k_cache.shape[0]}_{layout['C']}"
+    )
+    fn = _get_compiled(
+        key,
+        _make_gemma4_decode_layer_fn(
+            cfg.num_attention_heads, layer.n_kv, layer.head_dim,
+            layer.is_swa, has_wv, int8_kv, cfg.rms_norm_eps,
+            wqkv_op, wo_op, ffn_ops["dense_dec"],
+        ),
+        x.device,
+    )
+    return fn(
+        x, layer.input_layernorm,
+        layer.wqkv_p_cm, layer.wqkv_s_cm, layer.wo_p_cm, layer.wo_s_cm,
+        layer.q_norm, layer.k_norm, layer.post_attention_layernorm,
+        layer.pre_feedforward_layernorm, layer.post_feedforward_layernorm, layer.layer_scalar,
+        k_cache, v_cache, k_scale, v_scale, positions, slot_ids, inv_f, hbm_pool, slots_t,
+    )
+
+
+def gemma4_decode_attn_fast(
+    x: torch.Tensor,
+    layer: Any,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    k_scale: torch.Tensor,
+    v_scale: torch.Tensor,
+    positions: torch.Tensor,
+    slot_ids: torch.Tensor,
+    inv_f: torch.Tensor,
+    cfg: Any,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """Single-graph fused Gemma-4 decode attention (used on streaming layers before DMA await)."""
+    attn_ops = _gemma4_pallas_attn_ops(layer, cfg)
+    if attn_ops is None:
+        return None
+    wqkv_op, wo_op = attn_ops
+    int8_kv = k_cache.dtype == torch.int8
+    has_wv = bool(getattr(layer, "has_wv", layer.wv is not None))
+    key = (
+        f"g4_decattn_{cfg.num_attention_heads}_{layer.n_kv}_{layer.head_dim}_"
+        f"{int(layer.is_swa)}_{int(has_wv)}_{int(int8_kv)}_{k_cache.shape[0]}"
+    )
+    fn = _get_compiled(
+        key,
+        _make_gemma4_decode_attn_fn(
+            cfg.num_attention_heads, layer.n_kv, layer.head_dim,
+            layer.is_swa, has_wv, int8_kv, cfg.rms_norm_eps, wqkv_op, wo_op,
+        ),
+        x.device,
+    )
+    return fn(
+        x, layer.input_layernorm,
+        layer.wqkv_p_cm, layer.wqkv_s_cm, layer.wo_p_cm, layer.wo_s_cm,
+        layer.q_norm, layer.k_norm, layer.post_attention_layernorm, layer.pre_feedforward_layernorm,
+        k_cache, v_cache, k_scale, v_scale, positions, slot_ids, inv_f,
+    )
+
+
+def gemma4_decode_ffn_fast(
+    x_mid: torch.Tensor,
+    h_ffn: torch.Tensor,
+    layer: Any,
+    hbm_pool: torch.Tensor,
+    slots_t: torch.Tensor,
+    layout: dict,
+    cfg: Any,
+) -> Optional[torch.Tensor]:
+    """Single-graph fused Gemma-4 decode Pallas FFN + post-norm + layer scalar."""
+    ffn_ops = _get_int4_g64_colmajor_pallas_ops(layout, "gelu_tanh", 0.0)
+    if ffn_ops is None:
+        return None
+    key = f"g4_decffn_{layout['C']}_{layout['m1_rows']}_{layout['m2_rows']}_{cfg.rms_norm_eps:.2g}"
+    fn = _get_compiled(key, _make_gemma4_decode_ffn_fn(cfg.rms_norm_eps, ffn_ops["dense_dec"]), x_mid.device)
+    return fn(x_mid, h_ffn, hbm_pool, slots_t, layer.post_feedforward_layernorm, layer.layer_scalar)
+
+
+def _make_gemma4_prefill_kv_sdpa_fn(
+    n_head: int, n_kv: int, hd: int, is_swa: bool, int8_kv: bool, eps: float
+) -> Callable:
+    n_rep = n_head // n_kv
+    half = hd // 2
+
+    def _rms(v: torch.Tensor, w: Optional[torch.Tensor]) -> torch.Tensor:
+        vf = v.to(torch.float32)
+        y = vf * torch.rsqrt(torch.mean(vf * vf, dim=-1, keepdim=True) + eps)
+        return y * w.to(torch.float32) if w is not None else y
+
+    def _rope_half(v: torch.Tensor, positions: torch.Tensor, inv_f: torch.Tensor) -> torch.Tensor:
+        freqs = positions.to(torch.float32).unsqueeze(-1) * inv_f.unsqueeze(0)
+        emb = torch.cat([freqs, freqs], dim=-1)
+        cos = torch.cos(emb).unsqueeze(1)
+        sin = torch.sin(emb).unsqueeze(1)
+        rot_h = torch.cat([-v[..., half:], v[..., :half]], dim=-1)
+        return (v * cos) + (rot_h * sin)
+
+    def _fn(
+        q_raw: torch.Tensor,
+        k_raw: torch.Tensor,
+        v_raw: torch.Tensor,
+        q_norm: torch.Tensor,
+        k_norm: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        k_scale: torch.Tensor,
+        v_scale: torch.Tensor,
+        positions: torch.Tensor,
+        slot_ids: torch.Tensor,
+        inv_f: torch.Tensor,
+    ) -> torch.Tensor:
+        T = q_raw.shape[0]
+        q = _rope_half(_rms(q_raw, q_norm.reshape(1, 1, hd)), positions, inv_f)
+        k = _rope_half(_rms(k_raw, k_norm.reshape(1, 1, hd)), positions, inv_f)
+        v = _rms(v_raw, None)
+
+        cap = k_cache.shape[0]
+        if is_swa:
+            write_slots = positions % cap
+            dist = (positions.unsqueeze(1) - slot_ids.unsqueeze(0)) % cap
+            key_pos = positions.unsqueeze(1) - dist
+            valid = (key_pos >= 0) & (dist < cap)
+        else:
+            write_slots = positions
+            valid = slot_ids.unsqueeze(0) <= positions.unsqueeze(1)
+
+        if int8_kv:
+            ks = (k.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6) / 127.0).to(torch.bfloat16)
+            kq = torch.clamp(torch.round(k / ks.to(torch.float32)), -127.0, 127.0).to(torch.int8)
+            vs = (v.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6) / 127.0).to(torch.bfloat16)
+            vq = torch.clamp(torch.round(v / vs.to(torch.float32)), -127.0, 127.0).to(torch.int8)
+            k_cache[write_slots] = kq
+            k_scale[write_slots] = ks
+            v_cache[write_slots] = vq
+            v_scale[write_slots] = vs
+
+            q_g = q.reshape(T, n_kv, n_rep, hd).to(torch.bfloat16)
+            scores_raw = torch.einsum("tgrd,sgd->tgrs", q_g, k_cache.to(torch.bfloat16)).to(torch.float32)
+            ks_t = k_scale.squeeze(-1).transpose(0, 1).unsqueeze(0).unsqueeze(2).to(torch.float32)
+            scores = (scores_raw * ks_t).reshape(T, n_head, cap)
+            scores = torch.where(valid.unsqueeze(1), scores, torch.full_like(scores, -1e30))
+            probs = torch.softmax(scores, dim=-1).reshape(T, n_kv, n_rep, cap)
+            vs_t = v_scale.squeeze(-1).transpose(0, 1).unsqueeze(0).unsqueeze(2).to(torch.float32)
+            probs_s = (probs * vs_t).to(torch.bfloat16)
+            return torch.einsum("tgrs,sgd->tgrd", probs_s, v_cache.to(torch.bfloat16)).to(torch.float32).reshape(T, n_head * hd)
+
+        k_cache[write_slots] = k.to(k_cache.dtype)
+        v_cache[write_slots] = v.to(v_cache.dtype)
+        q_g = q.reshape(T, n_kv, n_rep, hd).to(torch.bfloat16)
+        scores = torch.einsum("tgrd,sgd->tgrs", q_g, k_cache.to(torch.bfloat16)).to(torch.float32).reshape(T, n_head, cap)
+        scores = torch.where(valid.unsqueeze(1), scores, torch.full_like(scores, -1e30))
+        probs = torch.softmax(scores, dim=-1).to(torch.bfloat16)
+        return torch.einsum("tgrs,sgd->tgrd", probs.reshape(T, n_kv, n_rep, cap), v_cache.to(torch.bfloat16)).to(torch.float32).reshape(T, n_head * hd)
+
+    return _fn
+
+
+def gemma4_prefill_attn_cm_fast(
+    x: torch.Tensor,
+    layer: Any,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    k_scale: torch.Tensor,
+    v_scale: torch.Tensor,
+    positions: torch.Tensor,
+    slot_ids: torch.Tensor,
+    inv_f: torch.Tensor,
+    cfg: Any,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Col-major Pallas INT4-g64 prefill attention + INT8/BF16 KV update for Gemma-4."""
+    T = int(x.shape[0])
+    n_head, n_kv, hd = cfg.num_attention_heads, layer.n_kv, layer.head_dim
+    has_wv = bool(getattr(layer, "has_wv", layer.wv is not None))
+    q_dim, kv_dim = n_head * hd, n_kv * hd
+    eps = cfg.rms_norm_eps
+
+    xf = x.to(torch.float32)
+    hb = xf * torch.rsqrt(torch.mean(xf * xf, dim=-1, keepdim=True) + eps) * layer.input_layernorm.to(torch.float32)
+    qkv = pallas_int4_g64_colmajor_linear_fast(
+        hb, layer.wqkv_p_cm, layer.wqkv_s_cm, q_dim + (2 if has_wv else 1) * kv_dim, cfg.hidden_size
+    )
+    assert qkv is not None
+    q_raw = qkv[:, :q_dim].reshape(T, n_head, hd)
+    k_raw = qkv[:, q_dim : q_dim + kv_dim].reshape(T, n_kv, hd)
+    v_raw = qkv[:, q_dim + kv_dim : q_dim + 2 * kv_dim].reshape(T, n_kv, hd) if has_wv else k_raw
+
+    int8_kv = k_cache.dtype == torch.int8
+    key = f"g4_pfkv_{n_head}_{n_kv}_{hd}_{int(layer.is_swa)}_{int(int8_kv)}_{k_cache.shape[0]}"
+    kv_fn = _get_compiled(key, _make_gemma4_prefill_kv_sdpa_fn(n_head, n_kv, hd, layer.is_swa, int8_kv, eps), x.device)
+    attn_out = kv_fn(q_raw, k_raw, v_raw, layer.q_norm, layer.k_norm, k_cache, v_cache, k_scale, v_scale, positions, slot_ids, inv_f)
+
+    proj = pallas_int4_g64_colmajor_linear_fast(attn_out, layer.wo_p_cm, layer.wo_s_cm, cfg.hidden_size, q_dim)
+    assert proj is not None
+    pf = proj.to(torch.float32)
+    x_mid = xf + pf * torch.rsqrt(torch.mean(pf * pf, dim=-1, keepdim=True) + eps) * layer.post_attention_layernorm.to(torch.float32)
+    h_ffn = x_mid * torch.rsqrt(torch.mean(x_mid * x_mid, dim=-1, keepdim=True) + eps) * layer.pre_feedforward_layernorm.to(torch.float32)
+    return x_mid, h_ffn
+
+
+# --- Meta-Muse-Glimmer-1.5-30B whole-layer fused Pallas INT4-g64 decode ---
+
+
+def _make_glimmer_decode_attn_fn(
+    n_head: int,
+    n_kv: int,
+    hd: int,
+    is_swa: bool,
+    rope_base: float,
+    rms_eps: float,
+    post_eps: float,
+    wqkvg_op: Callable,
+    wo_op: Callable,
+) -> Callable:
+    n_rep = n_head // n_kv
+    q_dim = n_head * hd
+    kv_dim = n_kv * hd
+    scale = 1.0 / math.sqrt(float(hd))
+
+    def _rms(v: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
+        vf = v.to(torch.float32)
+        return vf * torch.rsqrt(torch.mean(vf * vf, dim=-1, keepdim=True) + eps) * w.to(torch.float32)
+
+    def _rope_interleaved(v: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        idx = torch.arange(0, hd, 2, dtype=torch.float32, device=v.device)
+        freqs = 1.0 / (rope_base ** (idx / float(hd)))
+        ang = positions.to(torch.float32).unsqueeze(-1) * freqs.unsqueeze(0)
+        cos = torch.cos(ang).unsqueeze(1)
+        sin = torch.sin(ang).unsqueeze(1)
+        ev, od = v[..., 0::2], v[..., 1::2]
+        return torch.stack([ev * cos - od * sin, ev * sin + od * cos], dim=-1).reshape_as(v)
+
+    def _fn(
+        res: torch.Tensor,
+        attn_norm: torch.Tensor,
+        wqkvg_p: torch.Tensor,
+        wqkvg_s: torch.Tensor,
+        wo_p: torch.Tensor,
+        wo_s: torch.Tensor,
+        q_norm: torch.Tensor,
+        k_norm: torch.Tensor,
+        post_attn_norm: torch.Tensor,
+        ffn_norm: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        positions: torch.Tensor,
+        slot_ids: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        hb = _rms(res, attn_norm, rms_eps)
+        qkvg = wqkvg_op(hb[0], wqkvg_p, wqkvg_s)
+        q_raw = qkvg[:, :q_dim].reshape(1, n_head, hd)
+        k_raw = qkvg[:, q_dim : q_dim + kv_dim].reshape(1, n_kv, hd)
+        v_raw = qkvg[:, q_dim + kv_dim : q_dim + 2 * kv_dim].reshape(1, n_kv, hd)
+        gate_a = qkvg[:, q_dim + 2 * kv_dim : 2 * q_dim + 2 * kv_dim]
+
+        q = _rms(q_raw, q_norm.reshape(1, 1, hd), rms_eps)
+        k = _rms(k_raw, k_norm.reshape(1, 1, hd), rms_eps)
+        if is_swa:
+            q = _rope_interleaved(q, positions)
+            k = _rope_interleaved(k, positions)
+
+        cap = k_cache.shape[0]
+        if is_swa:
+            write_slots = positions % cap
+            dist = (positions.unsqueeze(1) - slot_ids.unsqueeze(0)) % cap
+            key_pos = positions.unsqueeze(1) - dist
+            valid = (key_pos >= 0) & (dist < cap)
+        else:
+            write_slots = positions
+            valid = slot_ids.unsqueeze(0) <= positions.unsqueeze(1)
+
+        k_cache[write_slots] = k.to(k_cache.dtype)
+        v_cache[write_slots] = v_raw.to(v_cache.dtype)
+
+        q_g = q.reshape(1, n_kv, n_rep, hd).to(torch.bfloat16)
+        scores = torch.einsum("tgrd,sgd->tgrs", q_g, k_cache.to(torch.bfloat16)).to(torch.float32).reshape(1, n_head, cap) * scale
+        scores = torch.where(valid.unsqueeze(1), scores, torch.full_like(scores, -1e30))
+        probs = torch.softmax(scores, dim=-1).to(torch.bfloat16)
+        attn_out = torch.einsum("tgrs,sgd->tgrd", probs.reshape(1, n_kv, n_rep, cap), v_cache.to(torch.bfloat16)).to(torch.float32).reshape(1, q_dim)
+
+        gated = attn_out * torch.sigmoid(gate_a)
+        branch = wo_op(gated[0], wo_p, wo_s)
+        res_mid = res + _rms(branch, post_attn_norm, post_eps)
+        h_ffn = _rms(res_mid, ffn_norm, rms_eps)
+        return res_mid, h_ffn
+
+    return _fn
+
+
+def _make_glimmer_decode_ffn_fn(post_eps: float, dense_dec_op: Callable) -> Callable:
+    def _fn(
+        res_mid: torch.Tensor,
+        h_ffn: torch.Tensor,
+        hbm_pool: torch.Tensor,
+        slots_t: torch.Tensor,
+        post_ffw_norm: torch.Tensor,
+    ) -> torch.Tensor:
+        ffn_acc = dense_dec_op(hbm_pool, slots_t, h_ffn.to(torch.bfloat16))
+        vf = ffn_acc.to(torch.float32)
+        return res_mid + vf * torch.rsqrt(torch.mean(vf * vf, dim=-1, keepdim=True) + post_eps) * post_ffw_norm.to(torch.float32)
+
+    return _fn
+
+
+def _make_glimmer_decode_layer_fn(
+    n_head: int,
+    n_kv: int,
+    hd: int,
+    is_swa: bool,
+    rope_base: float,
+    rms_eps: float,
+    post_eps: float,
+    wqkvg_op: Callable,
+    wo_op: Callable,
+    dense_dec_op: Callable,
+) -> Callable:
+    attn_fn = _make_glimmer_decode_attn_fn(n_head, n_kv, hd, is_swa, rope_base, rms_eps, post_eps, wqkvg_op, wo_op)
+    ffn_fn = _make_glimmer_decode_ffn_fn(post_eps, dense_dec_op)
+
+    def _fn(
+        res: torch.Tensor,
+        attn_norm: torch.Tensor,
+        wqkvg_p: torch.Tensor,
+        wqkvg_s: torch.Tensor,
+        wo_p: torch.Tensor,
+        wo_s: torch.Tensor,
+        q_norm: torch.Tensor,
+        k_norm: torch.Tensor,
+        post_attn_norm: torch.Tensor,
+        ffn_norm: torch.Tensor,
+        post_ffw_norm: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        positions: torch.Tensor,
+        slot_ids: torch.Tensor,
+        hbm_pool: torch.Tensor,
+        slots_t: torch.Tensor,
+    ) -> torch.Tensor:
+        res_mid, h_ffn = attn_fn(
+            res, attn_norm, wqkvg_p, wqkvg_s, wo_p, wo_s, q_norm, k_norm,
+            post_attn_norm, ffn_norm, k_cache, v_cache, positions, slot_ids,
+        )
+        return ffn_fn(res_mid, h_ffn, hbm_pool, slots_t, post_ffw_norm)
+
+    return _fn
+
+
+def _glimmer_pallas_attn_ops(layer: Any, cfg: Any) -> Optional[Tuple[Any, Any]]:
+    if getattr(layer, "wqkvg_p_cm", None) is None or getattr(layer, "wo_p_cm", None) is None:
+        return None
+    q_dim = cfg.num_attention_heads * cfg.head_dim
+    kv_dim = cfg.num_key_value_heads * cfg.head_dim
+    qkvg_out = 2 * q_dim + 2 * kv_dim
+    wqkvg_op = _get_pallas_int4_g64_colmajor_linear_op(
+        qkvg_out, int(layer.wqkvg_p_cm.shape[1]), cfg.hidden_size, int(layer.wqkvg_s_cm.shape[0]), B=1
+    )
+    wo_op = _get_pallas_int4_g64_colmajor_linear_op(
+        cfg.hidden_size, int(layer.wo_p_cm.shape[1]), q_dim, int(layer.wo_s_cm.shape[0]), B=1
+    )
+    if wqkvg_op is None or wo_op is None:
+        return None
+    return wqkvg_op, wo_op
+
+
+def glimmer_decode_layer_fast(
+    res: torch.Tensor,
+    layer: Any,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    positions: torch.Tensor,
+    slot_ids: torch.Tensor,
+    hbm_pool: torch.Tensor,
+    slots_t: torch.Tensor,
+    layout: dict,
+    cfg: Any,
+) -> Optional[torch.Tensor]:
+    """Single-graph fused Meta-Muse-Glimmer whole-layer decode (Attn + KV + SDPA + Pallas FFN)."""
+    attn_ops = _glimmer_pallas_attn_ops(layer, cfg)
+    ffn_ops = _get_int4_g64_colmajor_pallas_ops(layout, "silu", 0.0)
+    if attn_ops is None or ffn_ops is None:
+        return None
+    wqkvg_op, wo_op = attn_ops
+    key = (
+        f"glim_declayer_{cfg.num_attention_heads}_{cfg.num_key_value_heads}_{cfg.head_dim}_"
+        f"{int(layer.is_swa)}_{k_cache.shape[0]}_{layout['C']}"
+    )
+    fn = _get_compiled(
+        key,
+        _make_glimmer_decode_layer_fn(
+            cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
+            layer.is_swa, cfg.rope_base, cfg.rms_eps, cfg.post_norm_eps,
+            wqkvg_op, wo_op, ffn_ops["dense_dec"],
+        ),
+        res.device,
+    )
+    return fn(
+        res, layer.attn_norm,
+        layer.wqkvg_p_cm, layer.wqkvg_s_cm, layer.wo_p_cm, layer.wo_s_cm,
+        layer.q_norm, layer.k_norm, layer.post_attn_norm, layer.ffn_norm, layer.post_ffw_norm,
+        k_cache, v_cache, positions, slot_ids, hbm_pool, slots_t,
+    )
+
+
+def glimmer_decode_attn_fast(
+    res: torch.Tensor,
+    layer: Any,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    positions: torch.Tensor,
+    slot_ids: torch.Tensor,
+    cfg: Any,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """Single-graph fused Glimmer decode attention (used on streaming layers before DMA await)."""
+    attn_ops = _glimmer_pallas_attn_ops(layer, cfg)
+    if attn_ops is None:
+        return None
+    wqkvg_op, wo_op = attn_ops
+    key = f"glim_decattn_{cfg.num_attention_heads}_{cfg.num_key_value_heads}_{cfg.head_dim}_{int(layer.is_swa)}_{k_cache.shape[0]}"
+    fn = _get_compiled(
+        key,
+        _make_glimmer_decode_attn_fn(
+            cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
+            layer.is_swa, cfg.rope_base, cfg.rms_eps, cfg.post_norm_eps, wqkvg_op, wo_op,
+        ),
+        res.device,
+    )
+    return fn(
+        res, layer.attn_norm,
+        layer.wqkvg_p_cm, layer.wqkvg_s_cm, layer.wo_p_cm, layer.wo_s_cm,
+        layer.q_norm, layer.k_norm, layer.post_attn_norm, layer.ffn_norm,
+        k_cache, v_cache, positions, slot_ids,
+    )
+
+
+def glimmer_decode_ffn_fast(
+    res_mid: torch.Tensor,
+    h_ffn: torch.Tensor,
+    layer: Any,
+    hbm_pool: torch.Tensor,
+    slots_t: torch.Tensor,
+    layout: dict,
+    cfg: Any,
+) -> Optional[torch.Tensor]:
+    """Single-graph fused Glimmer decode Pallas FFN + post-norm."""
+    ffn_ops = _get_int4_g64_colmajor_pallas_ops(layout, "silu", 0.0)
+    if ffn_ops is None:
+        return None
+    key = f"glim_decffn_{layout['C']}_{layout['m1_rows']}_{layout['m2_rows']}_{cfg.post_norm_eps:.2g}"
+    fn = _get_compiled(key, _make_glimmer_decode_ffn_fn(cfg.post_norm_eps, ffn_ops["dense_dec"]), res_mid.device)
+    return fn(res_mid, h_ffn, hbm_pool, slots_t, layer.post_ffw_norm)
+
+
+def _make_glimmer_prefill_kv_sdpa_fn(
+    n_head: int, n_kv: int, hd: int, is_swa: bool, rope_base: float, rms_eps: float
+) -> Callable:
+    n_rep = n_head // n_kv
+    scale = 1.0 / math.sqrt(float(hd))
+
+    def _rms(v: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        vf = v.to(torch.float32)
+        return vf * torch.rsqrt(torch.mean(vf * vf, dim=-1, keepdim=True) + rms_eps) * w.to(torch.float32)
+
+    def _rope_interleaved(v: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        idx = torch.arange(0, hd, 2, dtype=torch.float32, device=v.device)
+        freqs = 1.0 / (rope_base ** (idx / float(hd)))
+        ang = positions.to(torch.float32).unsqueeze(-1) * freqs.unsqueeze(0)
+        cos = torch.cos(ang).unsqueeze(1)
+        sin = torch.sin(ang).unsqueeze(1)
+        ev, od = v[..., 0::2], v[..., 1::2]
+        return torch.stack([ev * cos - od * sin, ev * sin + od * cos], dim=-1).reshape_as(v)
+
+    def _fn(
+        q_raw: torch.Tensor,
+        k_raw: torch.Tensor,
+        v_raw: torch.Tensor,
+        gate_a: torch.Tensor,
+        q_norm: torch.Tensor,
+        k_norm: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        positions: torch.Tensor,
+        slot_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        T = q_raw.shape[0]
+        q = _rms(q_raw, q_norm.reshape(1, 1, hd))
+        k = _rms(k_raw, k_norm.reshape(1, 1, hd))
+        if is_swa:
+            q = _rope_interleaved(q, positions)
+            k = _rope_interleaved(k, positions)
+        cap = k_cache.shape[0]
+        if is_swa:
+            write_slots = positions % cap
+            dist = (positions.unsqueeze(1) - slot_ids.unsqueeze(0)) % cap
+            key_pos = positions.unsqueeze(1) - dist
+            valid = (key_pos >= 0) & (dist < cap)
+        else:
+            write_slots = positions
+            valid = slot_ids.unsqueeze(0) <= positions.unsqueeze(1)
+        k_cache[write_slots] = k.to(k_cache.dtype)
+        v_cache[write_slots] = v_raw.to(v_cache.dtype)
+        q_g = q.reshape(T, n_kv, n_rep, hd).to(torch.bfloat16)
+        scores = torch.einsum("tgrd,sgd->tgrs", q_g, k_cache.to(torch.bfloat16)).to(torch.float32).reshape(T, n_head, cap) * scale
+        scores = torch.where(valid.unsqueeze(1), scores, torch.full_like(scores, -1e30))
+        probs = torch.softmax(scores, dim=-1).to(torch.bfloat16)
+        attn_out = torch.einsum("tgrs,sgd->tgrd", probs.reshape(T, n_kv, n_rep, cap), v_cache.to(torch.bfloat16)).to(torch.float32).reshape(T, n_head * hd)
+        return attn_out * torch.sigmoid(gate_a)
+
+    return _fn
+
+
+def glimmer_prefill_attn_cm_fast(
+    res: torch.Tensor,
+    layer: Any,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    positions: torch.Tensor,
+    slot_ids: torch.Tensor,
+    cfg: Any,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Col-major Pallas INT4-g64 prefill attention for Meta-Muse-Glimmer."""
+    T = int(res.shape[0])
+    n_head, n_kv, hd = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim
+    q_dim, kv_dim = n_head * hd, n_kv * hd
+    rf = res.to(torch.float32)
+    hb = rf * torch.rsqrt(torch.mean(rf * rf, dim=-1, keepdim=True) + cfg.rms_eps) * layer.attn_norm.to(torch.float32)
+    qkvg = pallas_int4_g64_colmajor_linear_fast(
+        hb, layer.wqkvg_p_cm, layer.wqkvg_s_cm, 2 * q_dim + 2 * kv_dim, cfg.hidden_size
+    )
+    assert qkvg is not None
+    q_raw = qkvg[:, :q_dim].reshape(T, n_head, hd)
+    k_raw = qkvg[:, q_dim : q_dim + kv_dim].reshape(T, n_kv, hd)
+    v_raw = qkvg[:, q_dim + kv_dim : q_dim + 2 * kv_dim].reshape(T, n_kv, hd)
+    gate_a = qkvg[:, q_dim + 2 * kv_dim : 2 * q_dim + 2 * kv_dim]
+
+    key = f"glim_pfkv_{n_head}_{n_kv}_{hd}_{int(layer.is_swa)}_{k_cache.shape[0]}"
+    kv_fn = _get_compiled(
+        key, _make_glimmer_prefill_kv_sdpa_fn(n_head, n_kv, hd, layer.is_swa, cfg.rope_base, cfg.rms_eps), res.device
+    )
+    gated = kv_fn(q_raw, k_raw, v_raw, gate_a, layer.q_norm, layer.k_norm, k_cache, v_cache, positions, slot_ids)
+    branch = pallas_int4_g64_colmajor_linear_fast(gated, layer.wo_p_cm, layer.wo_s_cm, cfg.hidden_size, q_dim)
+    assert branch is not None
+    bf = branch.to(torch.float32)
+    res_mid = rf + bf * torch.rsqrt(torch.mean(bf * bf, dim=-1, keepdim=True) + cfg.post_norm_eps) * layer.post_attn_norm.to(torch.float32)
+    h_ffn = res_mid * torch.rsqrt(torch.mean(res_mid * res_mid, dim=-1, keepdim=True) + cfg.rms_eps) * layer.ffn_norm.to(torch.float32)
+    return res_mid, h_ffn

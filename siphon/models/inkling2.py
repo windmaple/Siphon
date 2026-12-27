@@ -34,6 +34,7 @@ from siphon.quant import (
     pack_inkling2_expert_nvfp4,
     pack_inkling2_layer_mxfp8_batch,
     pack_inkling2_layer_nvfp4_batch,
+    quantize_int8_rowwise_np,
     slice_blob_f32,
     slice_blob_u8,
 )
@@ -352,14 +353,29 @@ class Inkling2Model(nn.Module):
         mxfp8_pool: Optional[TpuSyncExpertPool] = None,
         mxfp8_layout: Optional[dict] = None,
         layer_expert_route: Optional[Dict[int, Tuple[str, int]]] = None,
+        unembed_cm: Optional[torch.Tensor] = None,
+        unembed_scale: Optional[torch.Tensor] = None,
         device: Optional[torch.device] = None,
     ):
         super().__init__()
         self.cfg = cfg
-        self.device = device if device is not None else embed_w.device
-        self.register_buffer("embed_w", embed_w, persistent=False)
+        self.device = device if device is not None else final_norm_w.device
+        self.embed_on_cpu = embed_w.device.type == "cpu" and self.device.type != "cpu"
+        if self.embed_on_cpu:
+            # Keep 0.86 GiB BF16 embedding table on host CPU to free TPU HBM for pinned experts
+            self._embed_w_cpu = embed_w
+            self.embed_w = None
+        else:
+            self._embed_w_cpu = None
+            self.register_buffer("embed_w", embed_w, persistent=False)
         self.register_buffer("embed_norm_w", embed_norm_w, persistent=False)
         self.register_buffer("unembed_w", unembed_w, persistent=False)
+        if unembed_cm is not None and unembed_scale is not None:
+            self.register_buffer("unembed_cm", unembed_cm, persistent=False)
+            self.register_buffer("unembed_scale", unembed_scale, persistent=False)
+        else:
+            self.unembed_cm = None
+            self.unembed_scale = None
         self.register_buffer("final_norm_w", final_norm_w, persistent=False)
         self.attn_res_attn_q = attn_res_attn_q
         self.attn_res_mlp_q = attn_res_mlp_q
@@ -711,8 +727,8 @@ class Inkling2Model(nn.Module):
         return_last_only: bool = True,
         valid_len: Optional[int] = None,
     ) -> torch.Tensor:
-        ids = torch.tensor([int(t) for t in token_ids], dtype=torch.long, device=self.device)
-        T = int(ids.shape[0])
+        id_list = [int(t) for t in token_ids]
+        T = len(id_list)
         vlen = T if valid_len is None else int(valid_len)
         pos_start = cache.seq_len
         cfg = self.cfg
@@ -722,6 +738,7 @@ class Inkling2Model(nn.Module):
             eval_inkling2_colmajor_decode_and_post_pallas,
             inkling2_attn_res_mix_fast,
             inkling2_final_unembed_fast,
+            inkling2_final_unembed_int8_fast,
             inkling2_loop_ctrl_fast,
             inkling2_mlp_post_fast,
             inkling2_router_fast,
@@ -736,7 +753,12 @@ class Inkling2Model(nn.Module):
         _mix = inkling2_attn_res_mix_fast if use_fast else _attn_res_mix
         _rn = rmsnorm_fast if use_fast else _rms_norm
 
-        raw_emb = self.embed_w[ids]
+        if self.embed_on_cpu:
+            ids_cpu = torch.tensor(id_list, dtype=torch.long)
+            raw_emb = self._embed_w_cpu[ids_cpu].to(device=self.device, dtype=torch.bfloat16)
+        else:
+            ids = torch.tensor(id_list, dtype=torch.long, device=self.device)
+            raw_emb = self.embed_w[ids]
         cur = _rn(raw_emb, self.embed_norm_w, cfg.rms_norm_eps)
         record_layer("embed", cur)
 
@@ -891,11 +913,25 @@ class Inkling2Model(nn.Module):
 
             cache.seq_len += vlen
             if T == 1:
+                if self.unembed_cm is not None and self.unembed_scale is not None:
+                    return inkling2_final_unembed_int8_fast(
+                        cur, blocks_n, n_blk, self.attn_res_out_q, self.final_norm_w,
+                        self.unembed_cm, self.unembed_scale,
+                        out_limit=cfg.unpadded_vocab_size, eps=cfg.rms_norm_eps, softcap=cfg.logit_softcap,
+                    )
                 return inkling2_final_unembed_fast(
                     cur, blocks_n, n_blk, self.attn_res_out_q, self.final_norm_w, self.unembed_w,
                     out_limit=cfg.unpadded_vocab_size, eps=cfg.rms_norm_eps, softcap=cfg.logit_softcap,
                 )
             if return_last_only:
+                if self.unembed_cm is not None and self.unembed_scale is not None:
+                    return inkling2_final_unembed_int8_fast(
+                        cur[vlen - 1 : vlen].clone(),
+                        blocks_n[:, vlen - 1 : vlen, :].clone(),
+                        n_blk, self.attn_res_out_q, self.final_norm_w,
+                        self.unembed_cm, self.unembed_scale,
+                        out_limit=cfg.unpadded_vocab_size, eps=cfg.rms_norm_eps, softcap=cfg.logit_softcap,
+                    )
                 return inkling2_final_unembed_fast(
                     cur[vlen - 1 : vlen].clone(),
                     blocks_n[:, vlen - 1 : vlen, :].clone(),
@@ -909,6 +945,11 @@ class Inkling2Model(nn.Module):
                 q_out = q_out[0]
             sc_out = (all_out_n * q_out.unsqueeze(0).unsqueeze(0)).sum(dim=-1) / math.sqrt(cfg.hidden_size)
             h_out = (torch.softmax(sc_out, dim=-1).unsqueeze(-1) * all_out_n).sum(dim=1)
+            if self.unembed_cm is not None and self.unembed_scale is not None:
+                hf = h_out[:vlen].to(torch.float32)
+                hn = (hf * torch.rsqrt(torch.mean(hf * hf, dim=-1, keepdim=True) + cfg.rms_norm_eps) * self.final_norm_w.to(torch.float32)).to(torch.bfloat16)
+                z = torch.matmul(hn, self.unembed_cm[:, : cfg.unpadded_vocab_size].to(torch.bfloat16)).to(torch.float32) * self.unembed_scale.to(torch.float32)
+                return cfg.logit_softcap * torch.tanh(z / cfg.logit_softcap)
             return inkling2_unembed_fast(
                 h_out[:vlen].clone(), self.final_norm_w, self.unembed_w,
                 out_limit=cfg.unpadded_vocab_size, eps=cfg.rms_norm_eps, softcap=cfg.logit_softcap,
@@ -1119,9 +1160,32 @@ class Inkling2Model(nn.Module):
         def load_f32(name: str) -> torch.Tensor:
             return torch.from_numpy(reader.get_f32(name)).to(device=dev, dtype=torch.float32)
 
-        embed_w = load_bf16("model.llm.embed.weight")
+        from siphon.kernels import is_fast_mode, pallas_int8_colmajor_pad_out
+
+        fast_tpu = is_fast_mode() and dev.type == "tpu"
+        if fast_tpu:
+            # Keep 0.86 GiB BF16 embedding table on host CPU to free TPU HBM for pinned experts
+            embed_w = torch.from_numpy(reader.get_f32("model.llm.embed.weight")).to(dtype=torch.bfloat16)
+        else:
+            embed_w = load_bf16("model.llm.embed.weight")
         embed_norm_w = load_f32("model.llm.embed_norm.weight")
-        unembed_w = load_bf16("model.llm.unembed.weight")
+
+        unembed_cm = None
+        unembed_scale = None
+        if fast_tpu and (cfg.hidden_size % 128 == 0):
+            # Quantize 0.86 GiB BF16 unembed -> 0.43 GiB col-major INT8 for Pallas VMEM GEMV (~580 GB/s)
+            u_f32 = reader.get_f32("model.llm.unembed.weight")[: cfg.unpadded_vocab_size]
+            uq_np, us_np = quantize_int8_rowwise_np(u_f32)
+            del u_f32
+            o_pad = pallas_int8_colmajor_pad_out(cfg.unpadded_vocab_size)
+            cm_np = np.zeros((cfg.hidden_size, o_pad), dtype=np.int8)
+            cm_np[:, : cfg.unpadded_vocab_size] = uq_np.T
+            unembed_cm = torch.from_numpy(cm_np).to(device=dev, dtype=torch.int8)
+            unembed_scale = torch.from_numpy(us_np).to(device=dev, dtype=torch.float32)
+            del uq_np, us_np, cm_np
+            unembed_w = torch.empty((0, cfg.hidden_size), dtype=torch.bfloat16, device=dev)
+        else:
+            unembed_w = load_bf16("model.llm.unembed.weight")
         final_norm_w = load_f32("model.llm.norm.weight")
 
         attn_res_attn_q = [
@@ -1221,19 +1285,30 @@ class Inkling2Model(nn.Module):
         if mxfp8_layers:
             nv_total = len(nvfp4_layers) * cfg.n_routed_experts * slot_bytes
             mx_total = len(mxfp8_layers) * cfg.n_routed_experts * mx_slot_bytes
-            # Weight HBM split by visit frequency: NVFP4 serves 44/48 visits (91.7%, including
-            # the 3x looped core L6..17 = 1536 experts) vs MXFP8 4/48 visits (8.3%).
-            mx_hbm_bytes = min(mx_total, max(cfg.num_experts_per_tok * 4 * mx_slot_bytes, int(total_hbm_bytes * 0.14)))
-            nv_hbm_bytes = min(nv_total, max(cfg.num_experts_per_tok * 4 * slot_bytes, total_hbm_bytes - mx_hbm_bytes))
+            # When budget covers all 20 NVFP4 layers (44/48 visits) + >=1.4 GiB for MXFP8,
+            # pin 100% of NVFP4 in HBM and dedicate all remaining HBM to MXFP8!
+            if total_hbm_bytes >= nv_total + int(1.4 * (1024**3)):
+                nv_hbm_bytes = nv_total
+                mx_hbm_bytes = min(mx_total, total_hbm_bytes - nv_total)
+            else:
+                mx_hbm_bytes = min(mx_total, max(cfg.num_experts_per_tok * 4 * mx_slot_bytes, int(total_hbm_bytes * 0.14)))
+                nv_hbm_bytes = min(nv_total, max(cfg.num_experts_per_tok * 4 * slot_bytes, total_hbm_bytes - mx_hbm_bytes))
             nv_hbm_slots = max(cfg.num_experts_per_tok * 2, nv_hbm_bytes // slot_bytes)
             mx_hbm_slots = max(cfg.num_experts_per_tok * 2, mx_hbm_bytes // mx_slot_bytes)
         else:
             nv_hbm_slots = hbm_slots
             mx_hbm_slots = 0
 
-        # Pin all 3x-looped Core experts in HBM prefix when enough dynamic LRU headroom remains
+        # Pin 100% of NVFP4 layers when all fit, else pin Core + extra prefix layers with >=64 dynamic slots
+        nv_total_experts = len(nvfp4_layers) * cfg.n_routed_experts
         n_core_nv = len(nvfp4_core) * cfg.n_routed_experts
-        nv_pinned = n_core_nv if (use_colmajor and nv_hbm_slots >= n_core_nv + cfg.num_experts_per_tok * 8) else 0
+        if use_colmajor and nv_hbm_slots >= nv_total_experts:
+            nv_pinned = nv_total_experts
+        elif use_colmajor and nv_hbm_slots >= n_core_nv + cfg.num_experts_per_tok * 8:
+            n_extra = (nv_hbm_slots - n_core_nv - cfg.num_experts_per_tok * 8) // cfg.n_routed_experts
+            nv_pinned = min(nv_total_experts, n_core_nv + max(0, n_extra) * cfg.n_routed_experts)
+        else:
+            nv_pinned = 0
         uid_sfx = "_cm_pin" if nv_pinned > 0 else ("_cm" if use_colmajor else "")
         pool = TpuSyncExpertPool(
             num_layers=len(nvfp4_layers),
@@ -1333,5 +1408,7 @@ class Inkling2Model(nn.Module):
             mxfp8_pool=mxfp8_pool,
             mxfp8_layout=mx_layout,
             layer_expert_route=layer_expert_route,
+            unembed_cm=unembed_cm,
+            unembed_scale=unembed_scale,
             device=dev,
         )

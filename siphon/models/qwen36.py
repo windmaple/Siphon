@@ -31,6 +31,7 @@ from siphon.quant import (
     can_use_colmajor_pair,
     eval_int4_g64_moe_chunk,
     int8_linear,
+    pack_int4_g64_colmajor_matrix,
     pair_int4_g64_layout,
 )
 from siphon.parity import record_layer
@@ -234,24 +235,42 @@ class Qwen36Model(nn.Module):
         embed_q: torch.Tensor,
         embed_scale: torch.Tensor,
         output_norm: torch.Tensor,
-        lm_head: _Int8Linear,
+        lm_head: Optional[_Int8Linear],
         layers: List[Qwen36LayerTrunk],
         expert_pool: TpuSyncExpertPool,
         expert_layout: dict,
         lm_head_cm: Optional[torch.Tensor] = None,
+        lm_head_i4_p_cm: Optional[torch.Tensor] = None,
+        lm_head_i4_s_cm: Optional[torch.Tensor] = None,
         device: Optional[torch.device] = None,
     ):
         super().__init__()
         self.cfg = cfg
-        self.device = device if device is not None else embed_q.device
-        self.register_buffer("embed_q", embed_q, persistent=False)
-        self.register_buffer("embed_scale", embed_scale, persistent=False)
+        self.device = device if device is not None else output_norm.device
+        self.embed_on_cpu = embed_q.device.type == "cpu" and self.device.type != "cpu"
+        if self.embed_on_cpu:
+            # Keep 0.47 GiB INT8 embedding table on host CPU to free TPU HBM for pinned expert layers
+            self._embed_q_cpu = embed_q
+            self._embed_scale_cpu = embed_scale
+            self.embed_q = None
+            self.embed_scale = None
+        else:
+            self._embed_q_cpu = None
+            self._embed_scale_cpu = None
+            self.register_buffer("embed_q", embed_q, persistent=False)
+            self.register_buffer("embed_scale", embed_scale, persistent=False)
         self.register_buffer("output_norm", output_norm, persistent=False)
         self.lm_head = lm_head
         if lm_head_cm is not None:
             self.register_buffer("lm_head_cm", lm_head_cm, persistent=False)
         else:
             self.lm_head_cm = None
+        if lm_head_i4_p_cm is not None and lm_head_i4_s_cm is not None:
+            self.register_buffer("lm_head_i4_p_cm", lm_head_i4_p_cm, persistent=False)
+            self.register_buffer("lm_head_i4_s_cm", lm_head_i4_s_cm, persistent=False)
+        else:
+            self.lm_head_i4_p_cm = None
+            self.lm_head_i4_s_cm = None
         self.layers = nn.ModuleList(layers)
         self.expert_pool = expert_pool
         self.expert_layout = expert_layout
@@ -389,18 +408,25 @@ class Qwen36Model(nn.Module):
         return_last_only: bool = True,
         valid_len: Optional[int] = None,
     ) -> torch.Tensor:
-        ids = torch.tensor([int(t) for t in token_ids], dtype=torch.long, device=self.device)
-        T = int(ids.shape[0])
+        id_list = [int(t) for t in token_ids]
+        T = len(id_list)
         vlen = T if valid_len is None else int(valid_len)
         pos_start = cache.seq_len
         cfg = self.cfg
 
-        x = self.embed_q[ids].to(torch.float32) * self.embed_scale[ids].unsqueeze(-1)
+        if self.embed_on_cpu:
+            ids_cpu = torch.tensor(id_list, dtype=torch.long)
+            x_cpu = self._embed_q_cpu[ids_cpu].to(torch.float32) * self._embed_scale_cpu[ids_cpu].unsqueeze(-1)
+            x = x_cpu.to(device=self.device, dtype=torch.float32)
+        else:
+            ids = torch.tensor(id_list, dtype=torch.long, device=self.device)
+            x = self.embed_q[ids].to(torch.float32) * self.embed_scale[ids].unsqueeze(-1)
         record_layer("embed", x)
 
         from siphon.kernels import (
             eval_int4_g64_colmajor_decode_and_add_pallas,
             is_fast_mode,
+            pallas_int4_g64_colmajor_linear_fast,
             pallas_int8_colmajor_gemv_fast,
             qwen36_full_attn_out_fast,
             qwen36_full_attn_qkv_rope_fast,
@@ -510,19 +536,25 @@ class Qwen36Model(nn.Module):
                 x = x_new if x_new is not None else (x + self._eval_moe_tokens(h2, [flat_slots], top_w) + sh_out)
             else:
                 top_idx_np = top_idx[:vlen].cpu().numpy()
-                parts = []
-                step_t = max(1, min(vlen, max(1, self.expert_pool.hbm_slots // cfg.num_experts_per_tok)))
-                for t0 in range(0, vlen, step_t):
-                    t1 = min(vlen, t0 + step_t)
-                    sub_idx = top_idx_np[t0:t1]
-                    flat_gids = [layer_base + int(e) for e in sub_idx.reshape(-1)]
-                    flat_slots = self.expert_pool.ensure_resident_batch(flat_gids)
-                    slot_mat = [
-                        flat_slots[r * cfg.num_experts_per_tok : (r + 1) * cfg.num_experts_per_tok]
-                        for r in range(t1 - t0)
-                    ]
-                    parts.append(self._eval_moe_tokens(h2[t0:t1], slot_mat, top_w[t0:t1]))
-                routed_v = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+                if il in self._pinned_base_t:
+                    slot_mat = [[layer_base + int(e) for e in row] for row in top_idx_np]
+                    self.expert_pool.record_pinned_hits(vlen * cfg.num_experts_per_tok)
+                    routed_v = self._eval_moe_tokens(h2[:vlen], slot_mat, top_w[:vlen])
+                else:
+                    parts = []
+                    dyn_slots = max(cfg.num_experts_per_tok, self.expert_pool.hbm_slots - self.expert_pool.pinned_slots)
+                    step_t = max(1, min(vlen, max(1, dyn_slots // cfg.num_experts_per_tok)))
+                    for t0 in range(0, vlen, step_t):
+                        t1 = min(vlen, t0 + step_t)
+                        sub_idx = top_idx_np[t0:t1]
+                        flat_gids = [layer_base + int(e) for e in sub_idx.reshape(-1)]
+                        flat_slots = self.expert_pool.ensure_resident_batch(flat_gids)
+                        slot_mat = [
+                            flat_slots[r * cfg.num_experts_per_tok : (r + 1) * cfg.num_experts_per_tok]
+                            for r in range(t1 - t0)
+                        ]
+                        parts.append(self._eval_moe_tokens(h2[t0:t1], slot_mat, top_w[t0:t1]))
+                    routed_v = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
                 if vlen < T:
                     routed = F.pad(routed_v, (0, 0, 0, T - vlen))
                 else:
@@ -533,12 +565,19 @@ class Qwen36Model(nn.Module):
         cache.seq_len += vlen
         x_sel = x[vlen - 1 : vlen] if return_last_only else x[:vlen]
         h_fin = _rms_norm(x_sel, self.output_norm, cfg.rms_norm_eps)
+        if use_fast and self.lm_head_i4_p_cm is not None and self.lm_head_i4_s_cm is not None:
+            pal_logits = pallas_int4_g64_colmajor_linear_fast(
+                h_fin, self.lm_head_i4_p_cm, self.lm_head_i4_s_cm, cfg.vocab_size, cfg.hidden_size
+            )
+            if pal_logits is not None:
+                return pal_logits
         if use_fast and self.lm_head_cm is not None:
             if int(h_fin.shape[0]) == 1:
                 pal_logits = pallas_int8_colmajor_gemv_fast(h_fin, self.lm_head_cm, self.lm_head.scale, cfg.vocab_size)
                 if pal_logits is not None:
                     return pal_logits
             return bf16_matmul_f32(h_fin, self.lm_head_cm[:, : cfg.vocab_size]) * self.lm_head.scale.to(torch.float32)
+        assert self.lm_head is not None
         return self.lm_head(h_fin)
 
     @classmethod
@@ -587,28 +626,34 @@ class Qwen36Model(nn.Module):
         def load_bf16(name: str) -> torch.Tensor:
             return torch.from_numpy(reader.get_f32(name)).to(device=dev, dtype=torch.bfloat16)
 
-        emb_q, emb_s = reader.get_int8("token_embd.weight")
-        embed_q = torch.from_numpy(emb_q).to(device=dev, dtype=torch.int8)
-        embed_scale = torch.from_numpy(emb_s).to(device=dev, dtype=torch.float32)
-        output_norm = load_f32("output_norm.weight")
-        lm_name = "output.weight" if reader.has_tensor("output.weight") else "token_embd.weight"
-        lm_q_np, lm_s_np = reader.get_int8(lm_name)
         from siphon.kernels import is_fast_mode, pallas_int8_colmajor_pad_out
 
-        lm_head_cm = None
-        if is_fast_mode() and dev.type == "tpu" and (cfg.hidden_size % 128 == 0):
-            o_pad = pallas_int8_colmajor_pad_out(cfg.vocab_size)
-            cm_np = np.zeros((cfg.hidden_size, o_pad), dtype=np.int8)
-            cm_np[:, : cfg.vocab_size] = lm_q_np.T
-            lm_head_cm = torch.from_numpy(cm_np).to(device=dev, dtype=torch.int8)
-            del cm_np
-            # Only keep scale + lightweight stub for T>1 rare fallback (saves 508 MB HBM!)
-            lm_head = _Int8Linear(
-                torch.empty((0, cfg.hidden_size), dtype=torch.int8, device=dev),
-                torch.from_numpy(lm_s_np).to(device=dev, dtype=torch.float32),
-            )
-            del lm_q_np, lm_s_np
+        fast_tpu = is_fast_mode() and dev.type == "tpu"
+        emb_q, emb_s = reader.get_int8("token_embd.weight")
+        if fast_tpu:
+            # Keep 0.47 GiB INT8 embedding table on host CPU to free TPU HBM for pinned expert layers
+            embed_q = torch.from_numpy(emb_q).to(dtype=torch.int8)
+            embed_scale = torch.from_numpy(emb_s).to(dtype=torch.float32)
         else:
+            embed_q = torch.from_numpy(emb_q).to(device=dev, dtype=torch.int8)
+            embed_scale = torch.from_numpy(emb_s).to(device=dev, dtype=torch.float32)
+        output_norm = load_f32("output_norm.weight")
+        lm_name = "output.weight" if reader.has_tensor("output.weight") else "token_embd.weight"
+
+        lm_head: Optional[_Int8Linear] = None
+        lm_head_cm = None
+        lm_head_i4_p_cm = None
+        lm_head_i4_s_cm = None
+        if fast_tpu and (cfg.hidden_size % 128 == 0):
+            lm_p_np, lm_s_np = reader.get_int4_g64(lm_name)
+            p_cm_np, s_cm_np, _ = pack_int4_g64_colmajor_matrix(
+                lm_p_np, lm_s_np, cfg.vocab_size, cfg.hidden_size, pad_out_mult=128
+            )
+            lm_head_i4_p_cm = torch.from_numpy(p_cm_np).to(device=dev, dtype=torch.int32)
+            lm_head_i4_s_cm = torch.from_numpy(s_cm_np).to(device=dev, dtype=torch.int32)
+            del lm_p_np, lm_s_np, p_cm_np, s_cm_np
+        else:
+            lm_q_np, lm_s_np = reader.get_int8(lm_name)
             lm_head = _Int8Linear(
                 torch.from_numpy(lm_q_np).to(device=dev, dtype=torch.int8),
                 torch.from_numpy(lm_s_np).to(device=dev, dtype=torch.float32),
@@ -738,5 +783,7 @@ class Qwen36Model(nn.Module):
             expert_pool=pool,
             expert_layout=layout,
             lm_head_cm=lm_head_cm,
+            lm_head_i4_p_cm=lm_head_i4_p_cm,
+            lm_head_i4_s_cm=lm_head_i4_s_cm,
             device=dev,
         )

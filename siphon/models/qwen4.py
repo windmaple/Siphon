@@ -35,7 +35,9 @@ from siphon.quant import (
     can_use_colmajor_pair,
     eval_int4_g64_moe_chunk,
     int8_linear,
+    pack_int4_g64_colmajor_matrix,
     pack_qwen4_layer_int4_g64_batch,
+    quantize_int4_g64_np,
     quantize_int8_rowwise_np,
     qwen4_expert_layout,
 )
@@ -464,25 +466,43 @@ class Qwen4Model(nn.Module):
         cfg: Qwen4Config,
         embed_q: torch.Tensor,
         embed_scale: torch.Tensor,
-        lm_head: Int8LinearWeights,
+        lm_head: Optional[Int8LinearWeights],
         final_mixer: HcBlockWeights,
         layers: List[Qwen4LayerTrunk],
         expert_pool: TpuSyncExpertPool,
         expert_layout: dict,
         ple_table: SsdPleTable | DummyPleTable,
         lm_head_cm: Optional[torch.Tensor] = None,
+        lm_head_i4_p_cm: Optional[torch.Tensor] = None,
+        lm_head_i4_s_cm: Optional[torch.Tensor] = None,
         device: Optional[torch.device] = None,
     ):
         super().__init__()
         self.cfg = cfg
-        self.device = device if device is not None else embed_q.device
-        self.register_buffer("embed_q", embed_q, persistent=False)
-        self.register_buffer("embed_scale", embed_scale, persistent=False)
+        self.device = device if device is not None else final_mixer.hc_norm.device
+        self.embed_on_cpu = embed_q.device.type == "cpu" and self.device.type != "cpu"
+        if self.embed_on_cpu:
+            # Keep 0.47 GiB INT8 embedding table on host CPU to free TPU HBM for pinned expert layers
+            self._embed_q_cpu = embed_q
+            self._embed_scale_cpu = embed_scale
+            self.embed_q = None
+            self.embed_scale = None
+        else:
+            self._embed_q_cpu = None
+            self._embed_scale_cpu = None
+            self.register_buffer("embed_q", embed_q, persistent=False)
+            self.register_buffer("embed_scale", embed_scale, persistent=False)
         self.lm_head = lm_head
         if lm_head_cm is not None:
             self.register_buffer("lm_head_cm", lm_head_cm, persistent=False)
         else:
             self.lm_head_cm = None
+        if lm_head_i4_p_cm is not None and lm_head_i4_s_cm is not None:
+            self.register_buffer("lm_head_i4_p_cm", lm_head_i4_p_cm, persistent=False)
+            self.register_buffer("lm_head_i4_s_cm", lm_head_i4_s_cm, persistent=False)
+        else:
+            self.lm_head_i4_p_cm = None
+            self.lm_head_i4_s_cm = None
         self.final_mixer = final_mixer
         self.layers = nn.ModuleList(layers)
         self.expert_pool = expert_pool
@@ -731,24 +751,39 @@ class Qwen4Model(nn.Module):
         ids_list = [int(t) for t in token_ids]
         T = len(ids_list)
         vlen = T if valid_len is None else int(valid_len)
-        ids = torch.tensor(ids_list, dtype=torch.long, device=self.device)
         pos_start = cache.seq_len
         cfg = self.cfg
         hc, D = cfg.hc_count, cfg.hidden_size
 
         from siphon.kernels import (
             is_fast_mode,
+            pallas_int4_g64_colmajor_linear_fast,
             pallas_int8_colmajor_gemv_fast,
+            qwen4_full_attn_pre_fast,
+            qwen4_full_post_pinned_decode_fast,
+            qwen4_full_post_to_router_fast,
             qwen4_gdn_pinned_decode_fast,
             qwen4_gdn_to_router_fast,
             qwen4_hc_inject_fast,
+            qwen4_moe_decode_and_hc_inject_fast,
             qwen4_router_shared_fast,
         )
 
         use_fast = is_fast_mode() and self.device.type == "tpu"
         use_cm = use_fast and bool(self.expert_layout.get("colmajor", False))
+        positions = (
+            torch.tensor([pos_start], dtype=torch.long, device=self.device)
+            if T == 1
+            else (pos_start + torch.arange(T, dtype=torch.long, device=self.device))
+        )
 
-        x0 = self.embed_q[ids].to(torch.float32) * self.embed_scale[ids].unsqueeze(-1)
+        if self.embed_on_cpu:
+            ids_cpu = torch.tensor(ids_list, dtype=torch.long)
+            x0_cpu = self._embed_q_cpu[ids_cpu].to(torch.float32) * self._embed_scale_cpu[ids_cpu].unsqueeze(-1)
+            x0 = x0_cpu.to(device=self.device, dtype=torch.float32)
+        else:
+            ids = torch.tensor(ids_list, dtype=torch.long, device=self.device)
+            x0 = self.embed_q[ids].to(torch.float32) * self.embed_scale[ids].unsqueeze(-1)
         h = x0.unsqueeze(1).expand(T, hc, D).clone()
         record_layer("embed", h)
 
@@ -759,12 +794,13 @@ class Qwen4Model(nn.Module):
         ple_emb = torch.from_numpy(ple_emb_np).to(device=self.device, dtype=torch.float32)
         cache.ple_ctx = new_ple_ctx
 
+        kv_len = pos_start + T
         for il in range(cfg.num_hidden_layers):
             layer: Qwen4LayerTrunk = self.layers[il]
             if layer.ple is not None:
                 h = self._run_ple(layer, h, ple_emb, cache, vlen)
 
-            # Zero-D2H-sync single-graph whole-layer decode for permanently pinned GDN layers!
+            # Zero-D2H-sync single-graph whole-layer decode for permanently pinned GDN & Full Attn layers!
             base_off_t = self._pinned_base_t.get(il) if (T == 1 and use_cm) else None
             if base_off_t is not None and not layer.is_full:
                 pin_out = qwen4_gdn_pinned_decode_fast(
@@ -773,14 +809,35 @@ class Qwen4Model(nn.Module):
                 )
                 if pin_out is not None:
                     h, cache.gdn_conv[il], cache.gdn_state[il] = pin_out
-                    self.expert_pool.telemetry.total_lookups += cfg.num_experts_per_tok
-                    self.expert_pool.telemetry.hbm_hits += cfg.num_experts_per_tok
+                    self.expert_pool.record_pinned_hits(cfg.num_experts_per_tok)
+                    record_layer(f"layer.{il:02d}", h)
+                    continue
+            if base_off_t is not None and layer.is_full and kv_len <= cfg.indexer_budget:
+                raw_attn, q, k, v_raw, gate_a, _, ix_k_cur = qwen4_full_attn_pre_fast(h, layer, positions, cfg)
+                cache.kv_k[il][positions] = k.to(cache.kv_k[il].dtype)
+                cache.kv_v[il][positions] = v_raw.to(cache.kv_v[il].dtype)
+                cache.ix_k[il][positions] = ix_k_cur
+                pin_h = qwen4_full_post_pinned_decode_fast(
+                    h, q, gate_a, raw_attn, cache.kv_k[il], cache.kv_v[il], positions, cache.slot_ids,
+                    layer, self.expert_pool.hbm_pool, base_off_t, self.expert_layout, cfg,
+                )
+                if pin_h is not None:
+                    h = pin_h
+                    self.expert_pool.record_pinned_hits(cfg.num_experts_per_tok)
                     record_layer(f"layer.{il:02d}", h)
                     continue
 
             if use_fast and not layer.is_full:
                 h, cache.gdn_conv[il], cache.gdn_state[il], x_moe, raw_moe, top_w, top_idx, sh_out = (
                     qwen4_gdn_to_router_fast(h, layer, cache.gdn_conv[il], cache.gdn_state[il], cfg, valid_len=vlen)
+                )
+            elif use_fast and layer.is_full and kv_len <= cfg.indexer_budget:
+                raw_attn, q, k, v_raw, gate_a, _, ix_k_cur = qwen4_full_attn_pre_fast(h, layer, positions, cfg)
+                cache.kv_k[il][positions] = k.to(cache.kv_k[il].dtype)
+                cache.kv_v[il][positions] = v_raw.to(cache.kv_v[il].dtype)
+                cache.ix_k[il][positions] = ix_k_cur
+                h, x_moe, raw_moe, top_w, top_idx, sh_out = qwen4_full_post_to_router_fast(
+                    h, q, gate_a, raw_attn, cache.kv_k[il], cache.kv_v[il], positions, cache.slot_ids, layer, cfg
                 )
             else:
                 if layer.is_full:
@@ -808,22 +865,37 @@ class Qwen4Model(nn.Module):
             if T == 1:
                 e_list = top_idx[0].tolist()
                 flat_slots = self.expert_pool.ensure_resident_batch([layer_base + int(e) for e in e_list])
+                if use_cm:
+                    h_new = qwen4_moe_decode_and_hc_inject_fast(
+                        h, self.expert_pool.hbm_pool, flat_slots, x_moe[0], top_w[0], sh_out, raw_moe,
+                        self.expert_layout, hc,
+                    )
+                    if h_new is not None:
+                        h = h_new
+                        record_layer(f"layer.{il:02d}", h)
+                        continue
                 routed = self._eval_moe_tokens(x_moe, [flat_slots], top_w)
             else:
                 top_idx_np = top_idx[:vlen].cpu().numpy()
-                routed_parts = []
-                step_t = max(1, min(vlen, max(1, self.expert_pool.hbm_slots // cfg.num_experts_per_tok)))
-                for t0 in range(0, vlen, step_t):
-                    t1 = min(vlen, t0 + step_t)
-                    sub_idx = top_idx_np[t0:t1]
-                    flat_gids = [layer_base + int(e) for e in sub_idx.reshape(-1)]
-                    flat_slots = self.expert_pool.ensure_resident_batch(flat_gids)
-                    slot_mat = [
-                        flat_slots[r * cfg.num_experts_per_tok : (r + 1) * cfg.num_experts_per_tok]
-                        for r in range(t1 - t0)
-                    ]
-                    routed_parts.append(self._eval_moe_tokens(x_moe[t0:t1], slot_mat, top_w[t0:t1]))
-                routed = routed_parts[0] if len(routed_parts) == 1 else torch.cat(routed_parts, dim=0)
+                if il in self._pinned_base_t:
+                    slot_mat = [[layer_base + int(e) for e in row] for row in top_idx_np]
+                    self.expert_pool.record_pinned_hits(vlen * cfg.num_experts_per_tok)
+                    routed = self._eval_moe_tokens(x_moe[:vlen], slot_mat, top_w[:vlen])
+                else:
+                    routed_parts = []
+                    dyn_slots = max(cfg.num_experts_per_tok, self.expert_pool.hbm_slots - self.expert_pool.pinned_slots)
+                    step_t = max(1, min(vlen, max(1, dyn_slots // cfg.num_experts_per_tok)))
+                    for t0 in range(0, vlen, step_t):
+                        t1 = min(vlen, t0 + step_t)
+                        sub_idx = top_idx_np[t0:t1]
+                        flat_gids = [layer_base + int(e) for e in sub_idx.reshape(-1)]
+                        flat_slots = self.expert_pool.ensure_resident_batch(flat_gids)
+                        slot_mat = [
+                            flat_slots[r * cfg.num_experts_per_tok : (r + 1) * cfg.num_experts_per_tok]
+                            for r in range(t1 - t0)
+                        ]
+                        routed_parts.append(self._eval_moe_tokens(x_moe[t0:t1], slot_mat, top_w[t0:t1]))
+                    routed = routed_parts[0] if len(routed_parts) == 1 else torch.cat(routed_parts, dim=0)
                 if vlen < T:
                     pad_z = torch.zeros((T - vlen, D), dtype=routed.dtype, device=self.device)
                     routed = torch.cat([routed, pad_z], dim=0)
@@ -836,12 +908,19 @@ class Qwen4Model(nn.Module):
         cache.seq_len += vlen
         h_sel = h[vlen - 1 : vlen] if return_last_only else h[:vlen]
         x_final, _ = self.final_mixer.read(h_sel, hc, D, cfg.rms_norm_eps)
+        if use_fast and self.lm_head_i4_p_cm is not None and self.lm_head_i4_s_cm is not None:
+            pal = pallas_int4_g64_colmajor_linear_fast(
+                x_final, self.lm_head_i4_p_cm, self.lm_head_i4_s_cm, cfg.vocab_size, cfg.hidden_size
+            )
+            if pal is not None:
+                return pal
         if use_fast and self.lm_head_cm is not None:
             if int(x_final.shape[0]) == 1:
                 pal = pallas_int8_colmajor_gemv_fast(x_final, self.lm_head_cm, self.lm_head.scale, cfg.vocab_size)
                 if pal is not None:
                     return pal
             return bf16_matmul_f32(x_final, self.lm_head_cm[:, : cfg.vocab_size]) * self.lm_head.scale.to(torch.float32)
+        assert self.lm_head is not None
         return self.lm_head(x_final)
 
     @classmethod
@@ -900,25 +979,36 @@ class Qwen4Model(nn.Module):
                 inject=load_int8(f"{prefix}.block_inject_weight.weight") if has_inject else None,
             )
 
-        emb_q_np, emb_s_np = quantize_int8_rowwise_np(reader.get_f32("model.language_model.embed_tokens.weight"))
-        embed_q = torch.from_numpy(emb_q_np).to(device=dev, dtype=torch.int8)
-        embed_scale = torch.from_numpy(emb_s_np).to(device=dev, dtype=torch.float32)
         from siphon.kernels import is_fast_mode, pallas_int8_colmajor_pad_out
 
-        lm_q_np, lm_s_np = quantize_int8_rowwise_np(reader.get_f32("lm_head.weight"))
-        lm_head_cm = None
-        if is_fast_mode() and dev.type == "tpu" and (cfg.hidden_size % 128 == 0):
-            o_pad = pallas_int8_colmajor_pad_out(cfg.vocab_size)
-            cm_np = np.zeros((cfg.hidden_size, o_pad), dtype=np.int8)
-            cm_np[:, : cfg.vocab_size] = lm_q_np.T
-            lm_head_cm = torch.from_numpy(cm_np).to(device=dev, dtype=torch.int8)
-            del cm_np
-            lm_head = Int8LinearWeights(
-                torch.empty((0, cfg.hidden_size), dtype=torch.int8, device=dev),
-                torch.from_numpy(lm_s_np).to(device=dev, dtype=torch.float32),
-            )
-            del lm_q_np, lm_s_np
+        fast_tpu = is_fast_mode() and dev.type == "tpu"
+        emb_q_np, emb_s_np = quantize_int8_rowwise_np(reader.get_f32("model.language_model.embed_tokens.weight"))
+        if fast_tpu:
+            # Keep 0.47 GiB INT8 embedding table on host CPU to free TPU HBM for pinned expert layers
+            embed_q = torch.from_numpy(emb_q_np).to(dtype=torch.int8)
+            embed_scale = torch.from_numpy(emb_s_np).to(dtype=torch.float32)
         else:
+            embed_q = torch.from_numpy(emb_q_np).to(device=dev, dtype=torch.int8)
+            embed_scale = torch.from_numpy(emb_s_np).to(device=dev, dtype=torch.float32)
+        del emb_q_np, emb_s_np
+
+        lm_head: Optional[Int8LinearWeights] = None
+        lm_head_cm = None
+        lm_head_i4_p_cm = None
+        lm_head_i4_s_cm = None
+        lm_f32 = reader.get_f32("lm_head.weight")
+        if fast_tpu and (cfg.hidden_size % 128 == 0):
+            lm_p_np, lm_s_np = quantize_int4_g64_np(lm_f32)
+            del lm_f32
+            p_cm_np, s_cm_np, _ = pack_int4_g64_colmajor_matrix(
+                lm_p_np, lm_s_np, cfg.vocab_size, cfg.hidden_size, pad_out_mult=128
+            )
+            lm_head_i4_p_cm = torch.from_numpy(p_cm_np).to(device=dev, dtype=torch.int32)
+            lm_head_i4_s_cm = torch.from_numpy(s_cm_np).to(device=dev, dtype=torch.int32)
+            del lm_p_np, lm_s_np, p_cm_np, s_cm_np
+        else:
+            lm_q_np, lm_s_np = quantize_int8_rowwise_np(lm_f32)
+            del lm_f32
             lm_head = Int8LinearWeights(
                 torch.from_numpy(lm_q_np).to(device=dev, dtype=torch.int8),
                 torch.from_numpy(lm_s_np).to(device=dev, dtype=torch.float32),
@@ -1063,5 +1153,7 @@ class Qwen4Model(nn.Module):
             expert_layout=layout,
             ple_table=ple_table,
             lm_head_cm=lm_head_cm,
+            lm_head_i4_p_cm=lm_head_i4_p_cm,
+            lm_head_i4_s_cm=lm_head_i4_s_cm,
             device=dev,
         )

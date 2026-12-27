@@ -673,3 +673,62 @@ def test_pallas_colmajor_int8_and_int4_g64_gemv_match_reference():
 
 
 
+def test_pallas_colmajor_int4_g64_linear_prefill_and_padded():
+    from siphon.kernels import pallas_int4_g64_colmajor_linear_fast
+    from siphon.quant import pack_int4_g64_colmajor_matrix
+
+    if not HAS_TORCH_TPU:
+        pytest.skip("TPU-only Pallas linear test")
+    rng = np.random.default_rng(733)
+    dev = get_device(prefer_tpu=True)
+    O, K = 700, 1024  # O not multiple of 128 -> tests out_pad slicing!
+    w = rng.normal(0.0, 0.08, size=(O, K)).astype(np.float32)
+    p_u8, s_u16 = quantize_int4_g64_np(w)
+    w_dq = dequant_int4_g64_torch(
+        torch.from_numpy(p_u8.reshape(-1)), torch.from_numpy(s_u16.view(np.uint8).reshape(-1)), O, K
+    ).to(torch.float32).numpy()
+    p_cm_np, s_cm_np, out_pad = pack_int4_g64_colmajor_matrix(p_u8, s_u16, O, K, pad_out_mult=128)
+    assert out_pad == 768
+    p_cm_t = torch.from_numpy(p_cm_np).to(dev)
+    s_cm_t = torch.from_numpy(s_cm_np).to(dev)
+    for T in (1, 5, 16):
+        x = rng.normal(0.0, 0.3, size=(T, K)).astype(np.float32)
+        ref = x @ w_dq.T
+        y = pallas_int4_g64_colmajor_linear_fast(torch.from_numpy(x).to(dev), p_cm_t, s_cm_t, O, K)
+        assert y is not None and tuple(y.shape) == (T, O)
+        sync_device(dev)
+        assert np.max(np.abs(y.cpu().numpy() - ref)) < 0.06
+
+
+def test_interleaved_slab_schedule_disjoint_and_all_pinned():
+    from siphon.tpu_sync_pool import build_interleaved_slab_schedule
+
+    dev = torch.device("cpu")
+    # 1. All pinned (Glimmer 52L x 6 slabs = 312 <= 312)
+    s_all = build_interleaved_slab_schedule(52, 6, 312, dev)
+    assert s_all is not None and s_all["all_pinned"] is True
+    assert s_all["stream_layers"] == []
+    assert s_all["total_stream_slabs"] == 0
+    assert len(s_all["warm_priority_ids"]) == 312
+
+    # 2. Minimum-scratch ring-buffered slab schedule (Gemma-4 60L x 6 = 360: 331 -> buf_k=1 R=3, 210 -> buf_k=3 R=3)
+    for hbm_slots, exp_buf_k, exp_r in ((331, 1, 3), (210, 3, 3)):
+        s_int = build_interleaved_slab_schedule(60, 6, hbm_slots, dev)
+        assert s_int is not None and s_int["all_pinned"] is False
+        assert s_int["buf_k"] == exp_buf_k
+        assert s_int["ring_size"] == exp_r
+        assert len(s_int["warm_priority_ids"]) == hbm_slots - exp_r * exp_buf_k
+        assert s_int["total_stream_slabs"] == 360 - (hbm_slots - exp_r * exp_buf_k)
+        pinned_slot_set = set()
+        buf_slot_set = set()
+        seen_gids = set(s_int["warm_priority_ids"])
+        for il in range(60):
+            p_cnt = s_int["pinned_per_layer"][il]
+            pinned_slot_set.update(s_int["layer_slots"][il][:p_cnt])
+            if il in s_int["stream_pos"]:
+                buf_slot_set.update(s_int["stream_dst_slots"][il])
+                assert s_int["layer_slots"][il][p_cnt:] == s_int["stream_dst_slots"][il]
+                seen_gids.update(s_int["stream_gids"][il])
+        assert pinned_slot_set.isdisjoint(buf_slot_set)
+        assert len(buf_slot_set) == exp_r * exp_buf_k
+        assert seen_gids == set(range(360))
