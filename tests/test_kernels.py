@@ -578,3 +578,225 @@ def test_inkling2_colmajor_pallas_nvfp4_and_mxfp8_match_reference():
         assert torch.allclose(pf_mx8.cpu(), ref_mx8, rtol=2e-2, atol=0.05)
 
 
+@pytest.mark.parametrize("with_inv_sxd", [False, True])
+def test_int4_g64_colmajor_pallas_moe_matches_reference(with_inv_sxd: bool):
+    from siphon.kernels import (
+        eval_int4_g64_colmajor_decode_and_add_pallas,
+        eval_int4_g64_colmajor_decode_pallas,
+        eval_int4_g64_colmajor_prefill_pallas,
+    )
+    from siphon.quant import (
+        dequant_pair_int4_g64_blobs,
+        eval_int4_g64_experts_decode,
+        eval_int4_g64_moe_chunk,
+        pack_pair_int4_g64_prequant,
+        pack_qwen4_layer_int4_g64_batch,
+        pair_int4_g64_layout,
+        qwen4_expert_layout,
+    )
+
+    rng = np.random.default_rng(211 + int(with_inv_sxd))
+    dev = get_device(prefer_tpu=True)
+    # Asymmetric dims to test gcd(2*I, D) = 256, multi-stripe packing (n_m1=2, n_m2=2)
+    D, I, E, T, K = 512, 256, 6, 10, 4
+    x_c = torch.from_numpy(rng.normal(0.0, 0.25, size=(T, D)).astype(np.float32))
+    slot_mat = [rng.choice(E, size=K, replace=False).tolist() for _ in range(T)]
+    w_c = torch.softmax(torch.from_numpy(rng.normal(0.0, 1.0, size=(T, K)).astype(np.float32)), dim=-1)
+    residual_c = torch.from_numpy(rng.normal(0.0, 0.3, size=(1, D)).astype(np.float32))
+    shared_c = torch.from_numpy(rng.normal(0.0, 0.2, size=(1, D)).astype(np.float32))
+
+    lay = pair_int4_g64_layout(2 * I, D, D, I, with_inv_sxd=with_inv_sxd, colmajor=True)
+    assert lay["colmajor"] is True
+
+    if not with_inv_sxd:
+        # Also verify qwen4_expert_layout + batch packer
+        lay_q = qwen4_expert_layout(D, I, colmajor=True)
+        assert lay_q["slot_shape"] == lay["slot_shape"]
+        gu_f = rng.normal(0.0, 0.08, size=(E, 2 * I, D)).astype(np.float32)
+        dn_f = rng.normal(0.0, 0.08, size=(E, D, I)).astype(np.float32)
+        blobs = pack_qwen4_layer_int4_g64_batch(gu_f, dn_f, lay_q)
+    else:
+        blobs = np.empty((E, *lay["slot_shape"]), dtype=np.int32)
+        for e in range(E):
+            gp, gs = quantize_int4_g64_np(rng.normal(0.0, 0.08, size=(2 * I, D)).astype(np.float32))
+            dp, ds = quantize_int4_g64_np(rng.normal(0.0, 0.08, size=(D, I)).astype(np.float32))
+            inv_sxd = rng.uniform(0.5, 1.5, size=(I,)).astype(np.float32)
+            blobs[e] = pack_pair_int4_g64_prequant(gp, gs, dp, ds, lay, inv_sxd=inv_sxd)
+
+    pool_c = torch.from_numpy(blobs)
+
+    # CPU ground truth via dequant_pair_int4_g64_blobs
+    ref = torch.zeros_like(x_c)
+    for t in range(T):
+        for k in range(K):
+            w_gu, w_dn, sxd = dequant_pair_int4_g64_blobs(pool_c[slot_mat[t][k]], lay)
+            gu = x_c[t : t + 1] @ w_gu.to(torch.float32).T
+            act = F.silu(gu[:, :I]) * gu[:, I:]
+            if sxd is not None:
+                act = act * sxd.unsqueeze(0)
+            ref[t] += w_c[t, k] * (act @ w_dn.to(torch.float32).T).squeeze(0)
+
+    # Verify CPU fallback path works for colmajor blobs too
+    cpu_dec = eval_int4_g64_experts_decode(pool_c, slot_mat[0], x_c[0], w_c[0], lay)
+    assert torch.allclose(cpu_dec, ref[0], rtol=1e-3, atol=1e-3)
+    cpu_pf = eval_int4_g64_moe_chunk(pool_c, x_c, slot_mat, w_c, lay, chunk_k=K)
+    assert torch.allclose(cpu_pf, ref, rtol=1e-3, atol=1e-3)
+
+    if HAS_TORCH_TPU:
+        pool_t = pool_c.to(dev)
+        dec = eval_int4_g64_colmajor_decode_pallas(pool_t, slot_mat[0], x_c[0].to(dev), w_c[0].to(dev), lay)
+        assert dec is not None
+        sync_device(dev)
+        assert torch.allclose(dec.cpu(), ref[0], rtol=2e-2, atol=0.05)
+
+        dec_add = eval_int4_g64_colmajor_decode_and_add_pallas(
+            pool_t, slot_mat[0], x_c[0].to(dev), w_c[0].to(dev), residual_c.to(dev), shared_c.to(dev), lay
+        )
+        assert dec_add is not None
+        sync_device(dev)
+        assert torch.allclose(dec_add.cpu(), residual_c + shared_c + ref[0].unsqueeze(0), rtol=2e-2, atol=0.05)
+
+        pf = eval_int4_g64_colmajor_prefill_pallas(pool_t, x_c.to(dev), slot_mat, w_c.to(dev), lay)
+        assert pf is not None
+        sync_device(dev)
+        assert torch.allclose(pf.cpu(), ref, rtol=2e-2, atol=0.05)
+
+
+@pytest.mark.parametrize("act_name", ["silu", "gelu_tanh"])
+def test_int4_g64_colmajor_pallas_dense_slabs_matches_reference(act_name: str):
+    from siphon.quant import dequant_pair_int4_g64_blobs, pack_pair_int4_g64_prequant, pair_int4_g64_layout
+
+    rng = np.random.default_rng(313 + (0 if act_name == "silu" else 1))
+    dev = get_device(prefer_tpu=True)
+    # Asymmetric dims (D=768, slice_i=512 -> 2*I=1024, gcd=256, n_m1=4, n_m2=3)
+    D, slice_i, n_slabs = 768, 512, 6
+    lay = pair_int4_g64_layout(2 * slice_i, D, D, slice_i, colmajor=True)
+    assert lay["colmajor"] is True and lay["C"] == 256
+
+    blobs = np.empty((n_slabs, *lay["slot_shape"]), dtype=np.int32)
+    for s in range(n_slabs):
+        gp, gs = quantize_int4_g64_np(rng.normal(0.0, 0.06, size=(2 * slice_i, D)).astype(np.float32))
+        dp, ds = quantize_int4_g64_np(rng.normal(0.0, 0.06, size=(D, slice_i)).astype(np.float32))
+        blobs[s] = pack_pair_int4_g64_prequant(gp, gs, dp, ds, lay)
+
+    pool_c = torch.from_numpy(blobs)
+    pool_t = pool_c.to(dev)
+    for T in (1, 12):
+        x_c = torch.from_numpy(rng.normal(0.0, 0.25, size=(T, D)).astype(np.float32))
+        ref = torch.zeros_like(x_c)
+        for s in range(n_slabs):
+            w_gu, w_dn, _ = dequant_pair_int4_g64_blobs(pool_c[s], lay)
+            gu = x_c @ w_gu.to(torch.float32).T
+            if act_name == "gelu_tanh":
+                a = F.gelu(gu[:, :slice_i], approximate="tanh") * gu[:, slice_i:]
+            else:
+                a = F.silu(gu[:, :slice_i]) * gu[:, slice_i:]
+            ref = ref + a @ w_dn.to(torch.float32).T
+
+        out = eval_int4_g64_dense_slabs_fast(pool_t, list(range(n_slabs)), x_c.to(dev), lay, activation=act_name)
+        sync_device(dev)
+        assert torch.allclose(out.cpu(), ref, rtol=2e-2, atol=0.05)
+
+
+def test_mxfp4_colmajor_pallas_moe_matches_reference():
+    from siphon.kernels import (
+        _clamped_relu2_f32,
+        eval_mxfp4_colmajor_decode_pallas,
+        eval_mxfp4_colmajor_prefill_pallas,
+    )
+    from siphon.quant import dequant_pair_mxfp4_blobs, pack_pair_mxfp4, pair_mxfp4_layout
+
+    rng = np.random.default_rng(409)
+    dev = get_device(prefer_tpu=True)
+    # Asymmetric dims mirroring NemoChonk (D=256, I=512 -> gcd=256, n_m1=2, n_m2=1)
+    D, I, E, T, K = 256, 512, 6, 10, 4
+    x_c = torch.from_numpy(rng.normal(0.0, 0.25, size=(T, D)).astype(np.float32))
+    slot_mat = [rng.choice(E, size=K, replace=False).tolist() for _ in range(T)]
+    w_c = torch.softmax(torch.from_numpy(rng.normal(0.0, 1.0, size=(T, K)).astype(np.float32)), dim=-1)
+
+    lay = pair_mxfp4_layout(I, D, D, I, colmajor=True)
+    assert lay["colmajor"] is True and lay["C"] == 256
+
+    blobs = np.empty((E, *lay["slot_shape"]), dtype=np.int32)
+    for e in range(E):
+        blobs[e] = pack_pair_mxfp4(
+            rng.integers(0, 256, size=(I, D // 2), dtype=np.uint8),
+            rng.integers(118, 123, size=(I, D // 32), dtype=np.uint8),
+            rng.integers(0, 256, size=(D, I // 2), dtype=np.uint8),
+            rng.integers(118, 123, size=(D, I // 32), dtype=np.uint8),
+            lay,
+        )
+    pool_c = torch.from_numpy(blobs)
+
+    ref = torch.zeros_like(x_c)
+    for t in range(T):
+        for k in range(K):
+            w1, w2 = dequant_pair_mxfp4_blobs(pool_c[slot_mat[t][k]], lay)
+            act = _clamped_relu2_f32(x_c[t : t + 1] @ w1.to(torch.float32).T, 16.0)
+            ref[t] += w_c[t, k] * (act @ w2.to(torch.float32).T).squeeze(0)
+
+    if HAS_TORCH_TPU:
+        pool_t = pool_c.to(dev)
+        dec = eval_mxfp4_colmajor_decode_pallas(pool_t, slot_mat[0], x_c[0].to(dev), w_c[0].to(dev), lay, 16.0)
+        assert dec is not None
+        sync_device(dev)
+        assert torch.allclose(dec.cpu(), ref[0], rtol=2e-2, atol=0.05)
+
+        pf = eval_mxfp4_colmajor_prefill_pallas(pool_t, x_c.to(dev), slot_mat, w_c.to(dev), lay, 16.0)
+        assert pf is not None
+        sync_device(dev)
+        assert torch.allclose(pf.cpu(), ref, rtol=2e-2, atol=0.05)
+
+
+def test_pallas_colmajor_int8_and_int4_g64_gemv_match_reference():
+    from siphon.kernels import (
+        pallas_int4_g64_colmajor_gemv_fast,
+        pallas_int8_colmajor_gemv_fast,
+        pallas_int8_colmajor_pad_out,
+    )
+
+    if not HAS_TORCH_TPU:
+        pytest.skip("TPU-only Pallas GEMV test")
+    rng = np.random.default_rng(521)
+    dev = get_device(prefer_tpu=True)
+
+    # 1. Pallas VMEM INT8 GEMV (with non-multiple-of-2048 out_dim padding)
+    O8, K8 = 3000, 512
+    x8 = rng.normal(0.0, 0.3, size=(1, K8)).astype(np.float32)
+    wq = rng.integers(-127, 128, size=(O8, K8), dtype=np.int8)
+    ws = rng.uniform(0.002, 0.01, size=(O8,)).astype(np.float32)
+    ref8 = x8 @ (wq.astype(np.float32) * ws[:, None]).T
+    o_pad = pallas_int8_colmajor_pad_out(O8)
+    w_cm = np.zeros((K8, o_pad), dtype=np.int8)
+    w_cm[:, :O8] = wq.T
+    y8 = pallas_int8_colmajor_gemv_fast(
+        torch.from_numpy(x8).to(dev), torch.from_numpy(w_cm).to(dev), torch.from_numpy(ws).to(dev), O8
+    )
+    assert y8 is not None
+    sync_device(dev)
+    assert np.max(np.abs(y8.cpu().numpy() - ref8)) < 0.1
+
+    # 2. Pallas VMEM col-major INT4-g64 GEMV (Gemma-4 style ks not mult of 8: K=1152 -> kw=144, ks=9 -> ks_pad=16)
+    O4, K4 = 1024, 1024
+    x4 = rng.normal(0.0, 0.3, size=(1, K4)).astype(np.float32)
+    w4 = rng.normal(0.0, 0.08, size=(O4, K4)).astype(np.float32)
+    p_u8, s_u16 = quantize_int4_g64_np(w4)
+    w4_dq = dequant_int4_g64_torch(
+        torch.from_numpy(p_u8.reshape(-1)), torch.from_numpy(s_u16.view(np.uint8).reshape(-1)), O4, K4
+    ).to(torch.float32).numpy()
+    ref4 = x4 @ w4_dq.T
+    p_cm = np.ascontiguousarray(p_u8.view(np.int32).reshape(O4, K4 // 8).T)
+    ks = K4 // 128
+    ks_pad = ((ks + 7) // 8) * 8
+    s_cm = np.zeros((ks_pad, O4), dtype=np.int32)
+    s_cm[:ks, :] = np.ascontiguousarray(s_u16.view(np.int32).reshape(O4, ks).T)
+    y4 = pallas_int4_g64_colmajor_gemv_fast(
+        torch.from_numpy(x4).to(dev), torch.from_numpy(p_cm).to(dev), torch.from_numpy(s_cm).to(dev), O4, K4
+    )
+    assert y4 is not None
+    sync_device(dev)
+    assert np.max(np.abs(y4.cpu().numpy() - ref4)) < 0.05
+
+
+
+

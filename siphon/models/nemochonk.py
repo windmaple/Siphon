@@ -32,12 +32,12 @@ from siphon.quant import (
     E4M3_TABLE_NP,
     UE8M0_TABLE_NP,
     bf16_einsum_f32,
-    dequant_mxfp4_torch,
+    can_use_colmajor_pair,
+    dequant_pair_mxfp4_blobs,
     int8_linear,
     pack_pair_mxfp4,
     pair_mxfp4_layout,
     quantize_int8_rowwise_np,
-    slice_blob_u8,
 )
 from siphon.safetensors_io import SafetensorsModelReader
 from siphon.parity import record_layer
@@ -414,7 +414,10 @@ class NemoChonkCache:
 
     @classmethod
     def create(cls, cfg: NemoChonkConfig, max_ctx: int = 2048, device: Optional[torch.device] = None) -> "NemoChonkCache":
+        from siphon.kernels import is_fast_mode
+
         dev = device if device is not None else get_device()
+        kv_dtype = torch.bfloat16 if (is_fast_mode() and dev.type == "tpu") else torch.float32
         dq = cfg.gdp_n_qk_heads * cfg.gdp_qk_head_dim
         dk = cfg.gdp_n_qk_heads * cfg.gdp_num_householder * cfg.gdp_qk_head_dim
         dv = cfg.gdp_n_v_heads * cfg.gdp_num_householder * cfg.gdp_v_head_dim
@@ -427,8 +430,8 @@ class NemoChonkCache:
                 torch.zeros((cfg.gdp_n_v_heads, cfg.gdp_v_head_dim, cfg.gdp_qk_head_dim), dtype=torch.float32, device=dev)
                 for _ in range(cfg.num_gdp_layers)
             ],
-            dsa_k=[torch.zeros((max_ctx, cfg.head_dim), dtype=torch.float32, device=dev) for _ in range(cfg.num_dsa_layers)],
-            dsa_v=[torch.zeros((max_ctx, cfg.head_dim), dtype=torch.float32, device=dev) for _ in range(cfg.num_dsa_layers)],
+            dsa_k=[torch.zeros((max_ctx, cfg.head_dim), dtype=kv_dtype, device=dev) for _ in range(cfg.num_dsa_layers)],
+            dsa_v=[torch.zeros((max_ctx, cfg.head_dim), dtype=kv_dtype, device=dev) for _ in range(cfg.num_dsa_layers)],
             slot_ids=torch.arange(max_ctx, dtype=torch.long, device=dev),
             seq_len=0,
         )
@@ -473,6 +476,7 @@ class NemoChonkModel(nn.Module):
         blocks: List[NemoChonkBlock],
         expert_pool: TpuSyncExpertPool,
         expert_layout: dict,
+        lm_head_cm: Optional[torch.Tensor] = None,
         device: Optional[torch.device] = None,
     ):
         super().__init__()
@@ -483,6 +487,10 @@ class NemoChonkModel(nn.Module):
         self.register_buffer("readout_logit", readout_logit, persistent=False)
         self.register_buffer("final_norm", final_norm, persistent=False)
         self.lm_head = lm_head
+        if lm_head_cm is not None:
+            self.register_buffer("lm_head_cm", lm_head_cm, persistent=False)
+        else:
+            self.lm_head_cm = None
         self.blocks = nn.ModuleList(blocks)
         self.expert_pool = expert_pool
         self.expert_layout = expert_layout
@@ -561,8 +569,8 @@ class NemoChonkModel(nn.Module):
 
         positions = pos_start + torch.arange(T, dtype=torch.long, device=self.device)
         k_cache, v_cache = cache.dsa_k[di], cache.dsa_v[di]
-        k_cache[positions] = k.to(torch.float32)
-        v_cache[positions] = v.to(torch.float32)
+        k_cache[positions] = k.to(k_cache.dtype)
+        v_cache[positions] = v.to(v_cache.dtype)
 
         cap = k_cache.shape[0]
         slot_ids = torch.arange(cap, dtype=torch.long, device=self.device)
@@ -586,9 +594,28 @@ class NemoChonkModel(nn.Module):
         top_w_f = top_w.to(torch.float32)
         c_scale = self.cfg.clamp_scale
 
-        from siphon.kernels import eval_mxfp4_experts_decode_fast, eval_mxfp4_moe_ragged, is_fast_mode
+        from siphon.kernels import (
+            eval_mxfp4_colmajor_decode_pallas,
+            eval_mxfp4_colmajor_prefill_pallas,
+            eval_mxfp4_experts_decode_fast,
+            eval_mxfp4_moe_ragged,
+            is_fast_mode,
+        )
 
         if is_fast_mode() and self.device.type == "tpu":
+            if lay.get("colmajor", False):
+                if T == 1:
+                    pal = eval_mxfp4_colmajor_decode_pallas(
+                        self.expert_pool.hbm_pool, slot_mat[0], x_b[0], top_w_f[0], lay, c_scale
+                    )
+                    if pal is not None:
+                        return pal.unsqueeze(0)
+                else:
+                    pal = eval_mxfp4_colmajor_prefill_pallas(
+                        self.expert_pool.hbm_pool, x_b, slot_mat, top_w_f, lay, c_scale
+                    )
+                    if pal is not None:
+                        return pal
             if T == 1:
                 return eval_mxfp4_experts_decode_fast(
                     self.expert_pool.hbm_pool, slot_mat[0], x_b[0], top_w_f[0], lay, c_scale
@@ -601,21 +628,8 @@ class NemoChonkModel(nn.Module):
 
         def _run_chunk(sids: List[int], w_kt: torch.Tensor) -> torch.Tensor:
             idx_t = torch.tensor(sids, dtype=torch.long, device=self.device)
-            blobs = self.expert_pool.hbm_pool.index_select(0, idx_t)  # [K, rows, 128]
-            w1 = dequant_mxfp4_torch(
-                slice_blob_u8(blobs, lay["w1_p_off"], lay["w1_p_bytes"]),
-                slice_blob_u8(blobs, lay["w1_s_off"], lay["w1_s_bytes"]),
-                I,
-                L,
-                split_half_nibbles=False,
-            )  # [K, I, L]
-            w2 = dequant_mxfp4_torch(
-                slice_blob_u8(blobs, lay["w2_p_off"], lay["w2_p_bytes"]),
-                slice_blob_u8(blobs, lay["w2_s_off"], lay["w2_s_bytes"]),
-                L,
-                I,
-                split_half_nibbles=False,
-            )  # [K, L, I]
+            blobs = self.expert_pool.hbm_pool.index_select(0, idx_t)
+            w1, w2 = dequant_pair_mxfp4_blobs(blobs, lay)  # [K, I, L], [K, L, I]
             if T == 1:
                 h1 = bf16_einsum_f32("kil,l->ki", w1, x_b[0])
                 act = _clamped_relu2(h1, c_scale)
@@ -719,8 +733,8 @@ class NemoChonkModel(nn.Module):
                 else:
                     di = spec.dsa_idx
                     q, k, v = nemochonk_dsa_pre_fast(streams, blk, cfg)
-                    cache.dsa_k[di][positions] = k.to(torch.float32)
-                    cache.dsa_v[di][positions] = v.to(torch.float32)
+                    cache.dsa_k[di][positions] = k.to(cache.dsa_k[di].dtype)
+                    cache.dsa_v[di][positions] = v.to(cache.dsa_v[di].dtype)
                     streams = nemochonk_dsa_post_fast(
                         streams, q, cache.dsa_k[di], cache.dsa_v[di], positions, cache.slot_ids, blk, cfg
                     )
@@ -775,6 +789,15 @@ class NemoChonkModel(nn.Module):
         cache.seq_len += vlen
         s_sel = streams[vlen - 1 : vlen] if return_last_only else streams[:vlen]
         h_final = _wide_read_rmsnorm(s_sel, self.readout_logit, self.final_norm, cfg.norm_eps)
+        if use_fast and self.lm_head_cm is not None:
+            from siphon.kernels import pallas_int8_colmajor_gemv_fast
+            from siphon.quant import bf16_matmul_f32
+
+            if int(h_final.shape[0]) == 1:
+                pal = pallas_int8_colmajor_gemv_fast(h_final, self.lm_head_cm, self.lm_head.scale, cfg.vocab_size)
+                if pal is not None:
+                    return pal
+            return bf16_matmul_f32(h_final, self.lm_head_cm[:, : cfg.vocab_size]) * self.lm_head.scale.to(torch.float32)
         return self.lm_head(h_final)
 
     @classmethod
@@ -794,8 +817,13 @@ class NemoChonkModel(nn.Module):
         cfg = NemoChonkConfig.from_params_json(model_dir / "params.json")
         reader = SafetensorsModelReader(model_dir)
 
-        layout = pair_mxfp4_layout(
+        from siphon.kernels import is_fast_mode
+
+        use_cm = is_fast_mode() and dev.type == "tpu" and can_use_colmajor_pair(
             cfg.expert_hidden_dim, cfg.expert_latent_dim, cfg.expert_latent_dim, cfg.expert_hidden_dim
+        )
+        layout = pair_mxfp4_layout(
+            cfg.expert_hidden_dim, cfg.expert_latent_dim, cfg.expert_latent_dim, cfg.expert_hidden_dim, colmajor=use_cm
         )
         slot_rows, slot_cols = layout["slot_shape"]
         slot_bytes = slot_rows * slot_cols * 4
@@ -831,7 +859,27 @@ class NemoChonkModel(nn.Module):
         embed_scale = torch.from_numpy(emb_s_np).to(device=dev, dtype=torch.float32)
         readout_logit = load_f32("wide_residual_readout.read_logit").reshape(-1)
         final_norm = load_f32("norm.weight").reshape(-1)
-        lm_head = load_lin("output.weight")
+        from siphon.kernels import is_fast_mode, pallas_int8_colmajor_pad_out
+
+        lm_q_np, lm_s_np = quantize_int8_rowwise_np(_read_linear_f32(reader, "output.weight"))
+        lm_head_cm = None
+        if is_fast_mode() and dev.type == "tpu" and (cfg.dim % 128 == 0):
+            o_pad = pallas_int8_colmajor_pad_out(cfg.vocab_size)
+            cm_np = np.zeros((cfg.dim, o_pad), dtype=np.int8)
+            cm_np[:, : cfg.vocab_size] = lm_q_np.T
+            lm_head_cm = torch.from_numpy(cm_np).to(device=dev, dtype=torch.int8)
+            del cm_np
+            lm_head = Int8Lin(
+                torch.empty((0, cfg.dim), dtype=torch.int8, device=dev),
+                torch.from_numpy(lm_s_np).to(device=dev, dtype=torch.float32),
+            )
+            del lm_q_np, lm_s_np
+        else:
+            lm_head = Int8Lin(
+                torch.from_numpy(lm_q_np).to(device=dev, dtype=torch.int8),
+                torch.from_numpy(lm_s_np).to(device=dev, dtype=torch.float32),
+            )
+            del lm_q_np, lm_s_np
 
         blocks: List[NemoChonkBlock] = []
         for spec in cfg.blocks:
@@ -914,7 +962,7 @@ class NemoChonkModel(nn.Module):
             hbm_slots=hbm_slots,
             use_tpu_sync=use_tpu_sync,
             enable_shm=enable_shm,
-            model_uid="nemochonk_nano_mxfp4",
+            model_uid="nemochonk_nano_mxfp4_cm" if use_cm else "nemochonk_nano_mxfp4",
             on_demand_loader=_load_nemochonk_expert,
             ssd_loader_workers=8,
             device=dev,
@@ -938,5 +986,6 @@ class NemoChonkModel(nn.Module):
             blocks=blocks,
             expert_pool=pool,
             expert_layout=layout,
+            lm_head_cm=lm_head_cm,
             device=dev,
         )

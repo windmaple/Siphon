@@ -28,6 +28,7 @@ from siphon.gguf_io import GgufModelReader
 from siphon.quant import (
     bf16_einsum_f32,
     bf16_matmul_f32,
+    can_use_colmajor_pair,
     eval_int4_g64_moe_chunk,
     int8_linear,
     pair_int4_g64_layout,
@@ -200,13 +201,16 @@ class Qwen36Cache:
 
     @classmethod
     def create(cls, cfg: Qwen36Config, max_ctx: int = 4096, device: Optional[torch.device] = None) -> "Qwen36Cache":
+        from siphon.kernels import is_fast_mode
+
         dev = device if device is not None else get_device()
+        kv_dtype = torch.bfloat16 if (is_fast_mode() and dev.type == "tpu") else torch.float32
         conv_dim = 2 * cfg.ssm_k_heads * cfg.ssm_state_size + cfg.ssm_v_heads * cfg.ssm_state_size
         gdn_state, gdn_conv, kv_k, kv_v = {}, {}, {}, {}
         for il in range(cfg.num_hidden_layers):
             if cfg.is_full(il):
-                kv_k[il] = torch.zeros((max_ctx, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.float32, device=dev)
-                kv_v[il] = torch.zeros((max_ctx, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.float32, device=dev)
+                kv_k[il] = torch.zeros((max_ctx, cfg.num_key_value_heads, cfg.head_dim), dtype=kv_dtype, device=dev)
+                kv_v[il] = torch.zeros((max_ctx, cfg.num_key_value_heads, cfg.head_dim), dtype=kv_dtype, device=dev)
             else:
                 gdn_state[il] = torch.zeros((cfg.ssm_v_heads, cfg.ssm_state_size, cfg.ssm_state_size), dtype=torch.float32, device=dev)
                 gdn_conv[il] = torch.zeros((cfg.ssm_conv_kernel - 1, conv_dim), dtype=torch.float32, device=dev)
@@ -234,6 +238,7 @@ class Qwen36Model(nn.Module):
         layers: List[Qwen36LayerTrunk],
         expert_pool: TpuSyncExpertPool,
         expert_layout: dict,
+        lm_head_cm: Optional[torch.Tensor] = None,
         device: Optional[torch.device] = None,
     ):
         super().__init__()
@@ -243,9 +248,18 @@ class Qwen36Model(nn.Module):
         self.register_buffer("embed_scale", embed_scale, persistent=False)
         self.register_buffer("output_norm", output_norm, persistent=False)
         self.lm_head = lm_head
+        if lm_head_cm is not None:
+            self.register_buffer("lm_head_cm", lm_head_cm, persistent=False)
+        else:
+            self.lm_head_cm = None
         self.layers = nn.ModuleList(layers)
         self.expert_pool = expert_pool
         self.expert_layout = expert_layout
+        n_pin = expert_pool.pinned_slots // cfg.num_experts if cfg.num_experts > 0 else 0
+        self._pinned_base_t: Dict[int, torch.Tensor] = {
+            il: torch.tensor([il * cfg.num_experts], dtype=torch.int32, device=self.device)
+            for il in range(n_pin)
+        }
 
     def create_cache(self, max_ctx: int = 4096) -> Qwen36Cache:
         return Qwen36Cache.create(self.cfg, max_ctx=max_ctx, device=self.device)
@@ -333,8 +347,8 @@ class Qwen36Model(nn.Module):
         q = _apply_partial_rope(_rms_norm(q_raw, layer.q_norm.reshape(1, 1, hd), eps), positions, cfg.n_rot, cfg.rope_theta)
         k = _apply_partial_rope(_rms_norm(k_raw, layer.k_norm.reshape(1, 1, hd), eps), positions, cfg.n_rot, cfg.rope_theta)
 
-        cache.kv_k[il][positions] = k.to(torch.float32)
-        cache.kv_v[il][positions] = v_raw.to(torch.float32)
+        cache.kv_k[il][positions] = k.to(cache.kv_k[il].dtype)
+        cache.kv_v[il][positions] = v_raw.to(cache.kv_v[il].dtype)
 
         from siphon.kernels import is_fast_mode, sdpa_gqa_cached_fast
 
@@ -385,54 +399,83 @@ class Qwen36Model(nn.Module):
         record_layer("embed", x)
 
         from siphon.kernels import (
+            eval_int4_g64_colmajor_decode_and_add_pallas,
             is_fast_mode,
+            pallas_int8_colmajor_gemv_fast,
             qwen36_full_attn_out_fast,
             qwen36_full_attn_qkv_rope_fast,
+            qwen36_full_post_pinned_decode_fast,
+            qwen36_full_post_to_router_fast,
             qwen36_gdn_block_fast,
+            qwen36_gdn_pinned_decode_fast,
+            qwen36_gdn_to_router_fast,
             qwen36_router_shared_fast,
             sdpa_gqa_cached_fast,
         )
 
         use_fast = is_fast_mode() and self.device.type == "tpu"
-        positions = pos_start + torch.arange(T, dtype=torch.long, device=self.device)
+        use_cm_add = use_fast and bool(self.expert_layout.get("colmajor", False))
+        positions = (
+            torch.tensor([pos_start], dtype=torch.long, device=self.device)
+            if T == 1
+            else (pos_start + torch.arange(T, dtype=torch.long, device=self.device))
+        )
         for il in range(cfg.num_hidden_layers):
             layer: Qwen36LayerTrunk = self.layers[il]
+            base_off_t = self._pinned_base_t.get(il) if (T == 1 and use_cm_add) else None
+            if base_off_t is not None and not layer.is_full:
+                pin_out = qwen36_gdn_pinned_decode_fast(
+                    x, layer, cache.gdn_conv[il], cache.gdn_state[il],
+                    self.expert_pool.hbm_pool, base_off_t, self.expert_layout,
+                    hk=cfg.ssm_k_heads, hv=cfg.ssm_v_heads, S=cfg.ssm_state_size,
+                    top_k=cfg.num_experts_per_tok, eps=cfg.rms_norm_eps,
+                )
+                if pin_out is not None:
+                    x, cache.gdn_conv[il], cache.gdn_state[il] = pin_out
+                    self.expert_pool.telemetry.total_lookups += cfg.num_experts_per_tok
+                    self.expert_pool.telemetry.hbm_hits += cfg.num_experts_per_tok
+                    record_layer(f"layer.{il:02d}", x)
+                    continue
+            if base_off_t is not None and layer.is_full:
+                q, k, v_raw, gate_a = qwen36_full_attn_qkv_rope_fast(
+                    x, layer, positions,
+                    n_head=cfg.num_attention_heads, n_kv=cfg.num_key_value_heads,
+                    hd=cfg.head_dim, n_rot=cfg.n_rot, theta=cfg.rope_theta, eps=cfg.rms_norm_eps,
+                )
+                cache.kv_k[il][positions] = k.to(cache.kv_k[il].dtype)
+                cache.kv_v[il][positions] = v_raw.to(cache.kv_v[il].dtype)
+                pin_x = qwen36_full_post_pinned_decode_fast(
+                    x, q, gate_a, cache.kv_k[il], cache.kv_v[il], positions, cache.slot_ids,
+                    layer, self.expert_pool.hbm_pool, base_off_t, self.expert_layout,
+                    n_head=cfg.num_attention_heads, n_kv=cfg.num_key_value_heads,
+                    hd=cfg.head_dim, top_k=cfg.num_experts_per_tok, eps=cfg.rms_norm_eps,
+                )
+                if pin_x is not None:
+                    x = pin_x
+                    self.expert_pool.telemetry.total_lookups += cfg.num_experts_per_tok
+                    self.expert_pool.telemetry.hbm_hits += cfg.num_experts_per_tok
+                    record_layer(f"layer.{il:02d}", x)
+                    continue
+
             if use_fast and not layer.is_full and T <= 64:
-                x, cache.gdn_conv[il], cache.gdn_state[il] = qwen36_gdn_block_fast(
-                    x,
-                    layer,
-                    cache.gdn_conv[il],
-                    cache.gdn_state[il],
-                    hk=cfg.ssm_k_heads,
-                    hv=cfg.ssm_v_heads,
-                    S=cfg.ssm_state_size,
-                    eps=cfg.rms_norm_eps,
-                    valid_len=vlen,
+                x, cache.gdn_conv[il], cache.gdn_state[il], h2, top_w, top_idx, sh_out = qwen36_gdn_to_router_fast(
+                    x, layer, cache.gdn_conv[il], cache.gdn_state[il],
+                    hk=cfg.ssm_k_heads, hv=cfg.ssm_v_heads, S=cfg.ssm_state_size,
+                    top_k=cfg.num_experts_per_tok, eps=cfg.rms_norm_eps, valid_len=vlen,
                 )
             elif use_fast and layer.is_full:
                 q, k, v_raw, gate_a = qwen36_full_attn_qkv_rope_fast(
-                    x,
-                    layer,
-                    positions,
-                    n_head=cfg.num_attention_heads,
-                    n_kv=cfg.num_key_value_heads,
-                    hd=cfg.head_dim,
-                    n_rot=cfg.n_rot,
-                    theta=cfg.rope_theta,
-                    eps=cfg.rms_norm_eps,
+                    x, layer, positions,
+                    n_head=cfg.num_attention_heads, n_kv=cfg.num_key_value_heads,
+                    hd=cfg.head_dim, n_rot=cfg.n_rot, theta=cfg.rope_theta, eps=cfg.rms_norm_eps,
                 )
-                cache.kv_k[il][positions] = k.to(torch.float32)
-                cache.kv_v[il][positions] = v_raw.to(torch.float32)
-                attn_out = sdpa_gqa_cached_fast(
-                    q,
-                    cache.kv_k[il],
-                    cache.kv_v[il],
-                    positions,
-                    cache.slot_ids,
-                    is_swa=False,
-                    scale=1.0 / math.sqrt(cfg.head_dim),
-                ).reshape(T, cfg.num_attention_heads, cfg.head_dim)
-                x = qwen36_full_attn_out_fast(x, attn_out, gate_a, layer)
+                cache.kv_k[il][positions] = k.to(cache.kv_k[il].dtype)
+                cache.kv_v[il][positions] = v_raw.to(cache.kv_v[il].dtype)
+                x, h2, top_w, top_idx, sh_out = qwen36_full_post_to_router_fast(
+                    x, q, gate_a, cache.kv_k[il], cache.kv_v[il], positions, cache.slot_ids,
+                    layer, n_head=cfg.num_attention_heads, n_kv=cfg.num_key_value_heads,
+                    hd=cfg.head_dim, top_k=cfg.num_experts_per_tok, eps=cfg.rms_norm_eps,
+                )
             else:
                 h = _rms_norm(x, layer.attn_norm, cfg.rms_norm_eps)
                 if layer.is_full:
@@ -440,49 +483,63 @@ class Qwen36Model(nn.Module):
                 else:
                     y = self._run_gdn(layer, il, h, cache, valid_len=vlen)
                 x = x + y
+                if use_fast:
+                    h2, top_w, top_idx, sh_out = qwen36_router_shared_fast(
+                        x, layer, top_k=cfg.num_experts_per_tok, eps=cfg.rms_norm_eps
+                    )
+                else:
+                    h2 = _rms_norm(x, layer.post_attn_norm, cfg.rms_norm_eps)
+                    r_logits = bf16_matmul_f32(h2, layer.router_w.t())
+                    probs = torch.softmax(r_logits, dim=-1)
+                    top_w, top_idx = torch.topk(probs, cfg.num_experts_per_tok, dim=-1)
+                    top_w = top_w / (torch.sum(top_w, dim=-1, keepdim=True) + 1e-20)
 
-            if use_fast:
-                h2, top_w, top_idx, sh_out = qwen36_router_shared_fast(
-                    x, layer, top_k=cfg.num_experts_per_tok, eps=cfg.rms_norm_eps
-                )
-            else:
-                h2 = _rms_norm(x, layer.post_attn_norm, cfg.rms_norm_eps)
-                r_logits = bf16_matmul_f32(h2, layer.router_w.t())
-                probs = torch.softmax(r_logits, dim=-1)
-                top_w, top_idx = torch.topk(probs, cfg.num_experts_per_tok, dim=-1)
-                top_w = top_w / (torch.sum(top_w, dim=-1, keepdim=True) + 1e-20)
-
-                sh_act = F.silu(layer.sh_gate(h2)) * layer.sh_up(h2)
-                sh_y = layer.sh_down(sh_act)
-                sg = (h2 * layer.sh_gate_w.to(torch.float32).unsqueeze(0)).sum(dim=-1)
-                sh_out = sh_y * torch.sigmoid(sg).unsqueeze(-1)
+                    sh_act = F.silu(layer.sh_gate(h2)) * layer.sh_up(h2)
+                    sh_y = layer.sh_down(sh_act)
+                    sg = (h2 * layer.sh_gate_w.to(torch.float32).unsqueeze(0)).sum(dim=-1)
+                    sh_out = sh_y * torch.sigmoid(sg).unsqueeze(-1)
 
             # Skip dummy padded tokens [vlen..T-1] in MoE routing to avoid spurious H2D misses!
-            top_idx_np = top_idx[:vlen].cpu().numpy()
             layer_base = il * cfg.num_experts
-            parts = []
-            step_t = max(1, min(vlen, max(1, self.expert_pool.hbm_slots // cfg.num_experts_per_tok)))
-            for t0 in range(0, vlen, step_t):
-                t1 = min(vlen, t0 + step_t)
-                sub_idx = top_idx_np[t0:t1]
-                flat_gids = [layer_base + int(e) for e in sub_idx.reshape(-1)]
-                flat_slots = self.expert_pool.ensure_resident_batch(flat_gids)
-                slot_mat = [
-                    flat_slots[r * cfg.num_experts_per_tok : (r + 1) * cfg.num_experts_per_tok]
-                    for r in range(t1 - t0)
-                ]
-                parts.append(self._eval_moe_tokens(h2[t0:t1], slot_mat, top_w[t0:t1]))
-            routed_v = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
-            if vlen < T:
-                routed = F.pad(routed_v, (0, 0, 0, T - vlen))
+            if T == 1 and use_cm_add:
+                e_list = top_idx[0].tolist()
+                flat_slots = self.expert_pool.ensure_resident_batch([layer_base + int(e) for e in e_list])
+                x_new = eval_int4_g64_colmajor_decode_and_add_pallas(
+                    self.expert_pool.hbm_pool, flat_slots, h2[0], top_w[0], x, sh_out, self.expert_layout
+                )
+                x = x_new if x_new is not None else (x + self._eval_moe_tokens(h2, [flat_slots], top_w) + sh_out)
             else:
-                routed = routed_v
-            x = x + routed + sh_out
+                top_idx_np = top_idx[:vlen].cpu().numpy()
+                parts = []
+                step_t = max(1, min(vlen, max(1, self.expert_pool.hbm_slots // cfg.num_experts_per_tok)))
+                for t0 in range(0, vlen, step_t):
+                    t1 = min(vlen, t0 + step_t)
+                    sub_idx = top_idx_np[t0:t1]
+                    flat_gids = [layer_base + int(e) for e in sub_idx.reshape(-1)]
+                    flat_slots = self.expert_pool.ensure_resident_batch(flat_gids)
+                    slot_mat = [
+                        flat_slots[r * cfg.num_experts_per_tok : (r + 1) * cfg.num_experts_per_tok]
+                        for r in range(t1 - t0)
+                    ]
+                    parts.append(self._eval_moe_tokens(h2[t0:t1], slot_mat, top_w[t0:t1]))
+                routed_v = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+                if vlen < T:
+                    routed = F.pad(routed_v, (0, 0, 0, T - vlen))
+                else:
+                    routed = routed_v
+                x = x + routed + sh_out
             record_layer(f"layer.{il:02d}", x)
 
         cache.seq_len += vlen
         x_sel = x[vlen - 1 : vlen] if return_last_only else x[:vlen]
-        return self.lm_head(_rms_norm(x_sel, self.output_norm, cfg.rms_norm_eps))
+        h_fin = _rms_norm(x_sel, self.output_norm, cfg.rms_norm_eps)
+        if use_fast and self.lm_head_cm is not None:
+            if int(h_fin.shape[0]) == 1:
+                pal_logits = pallas_int8_colmajor_gemv_fast(h_fin, self.lm_head_cm, self.lm_head.scale, cfg.vocab_size)
+                if pal_logits is not None:
+                    return pal_logits
+            return bf16_matmul_f32(h_fin, self.lm_head_cm[:, : cfg.vocab_size]) * self.lm_head.scale.to(torch.float32)
+        return self.lm_head(h_fin)
 
     @classmethod
     def from_gguf(
@@ -499,8 +556,13 @@ class Qwen36Model(nn.Module):
         dev = device if device is not None else get_device(prefer_tpu=use_tpu_sync)
         reader = GgufModelReader(gguf_path)
         cfg = Qwen36Config.from_gguf(reader)
-        layout = pair_int4_g64_layout(
+        from siphon.kernels import is_fast_mode
+
+        use_cm = is_fast_mode() and dev.type == "tpu" and can_use_colmajor_pair(
             2 * cfg.moe_intermediate_size, cfg.hidden_size, cfg.hidden_size, cfg.moe_intermediate_size
+        )
+        layout = pair_int4_g64_layout(
+            2 * cfg.moe_intermediate_size, cfg.hidden_size, cfg.hidden_size, cfg.moe_intermediate_size, colmajor=use_cm
         )
         slot_rows, slot_cols = layout["slot_shape"]
         slot_bytes = slot_rows * slot_cols * 4
@@ -529,7 +591,29 @@ class Qwen36Model(nn.Module):
         embed_q = torch.from_numpy(emb_q).to(device=dev, dtype=torch.int8)
         embed_scale = torch.from_numpy(emb_s).to(device=dev, dtype=torch.float32)
         output_norm = load_f32("output_norm.weight")
-        lm_head = load_i8("output.weight" if reader.has_tensor("output.weight") else "token_embd.weight")
+        lm_name = "output.weight" if reader.has_tensor("output.weight") else "token_embd.weight"
+        lm_q_np, lm_s_np = reader.get_int8(lm_name)
+        from siphon.kernels import is_fast_mode, pallas_int8_colmajor_pad_out
+
+        lm_head_cm = None
+        if is_fast_mode() and dev.type == "tpu" and (cfg.hidden_size % 128 == 0):
+            o_pad = pallas_int8_colmajor_pad_out(cfg.vocab_size)
+            cm_np = np.zeros((cfg.hidden_size, o_pad), dtype=np.int8)
+            cm_np[:, : cfg.vocab_size] = lm_q_np.T
+            lm_head_cm = torch.from_numpy(cm_np).to(device=dev, dtype=torch.int8)
+            del cm_np
+            # Only keep scale + lightweight stub for T>1 rare fallback (saves 508 MB HBM!)
+            lm_head = _Int8Linear(
+                torch.empty((0, cfg.hidden_size), dtype=torch.int8, device=dev),
+                torch.from_numpy(lm_s_np).to(device=dev, dtype=torch.float32),
+            )
+            del lm_q_np, lm_s_np
+        else:
+            lm_head = _Int8Linear(
+                torch.from_numpy(lm_q_np).to(device=dev, dtype=torch.int8),
+                torch.from_numpy(lm_s_np).to(device=dev, dtype=torch.float32),
+            )
+            del lm_q_np, lm_s_np
 
         layers: List[Qwen36LayerTrunk] = []
         for il in range(cfg.num_hidden_layers):
@@ -571,7 +655,21 @@ class Qwen36Model(nn.Module):
             if (il + 1) % 10 == 0:
                 print(f"[siphon/torch]   loaded qwen35moe trunk layer {il+1}/{cfg.num_hidden_layers}", flush=True)
 
-        slab_path = Path(cache_dir) / "qwen36_experts.slab" if cache_dir else None
+        slab_name = "qwen36_experts_cm.slab" if use_cm else "qwen36_experts.slab"
+        slab_path = Path(cache_dir) / slab_name if cache_dir else None
+        # Permanently pin prefix layers when HBM pool has >= 2048 slots headroom for dynamic LRU
+        n_pin_layers = (
+            min(cfg.num_hidden_layers, max(0, (hbm_slots - 1536) // cfg.num_experts))
+            if (use_cm and dev.type == "tpu" and is_fast_mode())
+            else 0
+        )
+        pinned_slots = n_pin_layers * cfg.num_experts
+        if n_pin_layers > 0:
+            print(
+                f"[siphon/torch]   pinning {n_pin_layers}/{cfg.num_hidden_layers} prefix layers "
+                f"({pinned_slots} experts) in HBM for zero-D2H-sync decode",
+                flush=True,
+            )
         pool = TpuSyncExpertPool(
             num_layers=cfg.num_hidden_layers,
             num_experts_per_layer=cfg.num_experts,
@@ -579,7 +677,9 @@ class Qwen36Model(nn.Module):
             hbm_slots=hbm_slots,
             use_tpu_sync=use_tpu_sync,
             enable_shm=enable_shm,
+            model_uid=f"qwen36_{'cm_' if use_cm else ''}{Path(gguf_path).stem[:20]}",
             ssd_slab_path=slab_path,
+            pinned_slots=pinned_slots,
             device=dev,
         )
 
@@ -597,14 +697,30 @@ class Qwen36Model(nn.Module):
                 gu_s = np.concatenate([gs, us], axis=1)
                 del gp, gs, up, us
 
-                buf = np.zeros((E, slot_bytes), dtype=np.uint8)
-                buf[:, layout["gu_p_off"] : layout["gu_p_off"] + layout["gu_p_bytes"]] = gu_p.reshape(E, -1)
-                buf[:, layout["gu_s_off"] : layout["gu_s_off"] + layout["gu_s_bytes"]] = gu_s.view(np.uint8).reshape(E, -1)
-                buf[:, layout["dn_p_off"] : layout["dn_p_off"] + layout["dn_p_bytes"]] = dp.reshape(E, -1)
-                buf[:, layout["dn_s_off"] : layout["dn_s_off"] + layout["dn_s_bytes"]] = ds.view(np.uint8).reshape(E, -1)
-                packed = buf.view(np.int32).reshape(E, slot_rows, slot_cols)
+                if use_cm:
+                    C, st1, st2 = layout["C"], layout["st1"], layout["st2"]
+                    packed = np.zeros((E, slot_rows, slot_cols), dtype=np.int32)
+                    packed[:, layout["gu_p_r0"] : layout["gu_p_r0"] + layout["gu_p_nr"], :] = (
+                        np.ascontiguousarray(gu_p).view(np.int32).reshape(E, st1, C, layout["kw1"]).transpose(0, 1, 3, 2).reshape(E, -1, C)
+                    )
+                    packed[:, layout["gu_s_r0"] : layout["gu_s_r0"] + layout["gu_s_real"], :] = (
+                        np.ascontiguousarray(gu_s).view(np.int32).reshape(E, st1, C, layout["ks1"]).transpose(0, 1, 3, 2).reshape(E, -1, C)
+                    )
+                    packed[:, layout["dn_p_r0"] : layout["dn_p_r0"] + layout["dn_p_nr"], :] = (
+                        np.ascontiguousarray(dp).view(np.int32).reshape(E, st2, C, layout["kw2"]).transpose(0, 1, 3, 2).reshape(E, -1, C)
+                    )
+                    packed[:, layout["dn_s_r0"] : layout["dn_s_r0"] + layout["dn_s_real"], :] = (
+                        np.ascontiguousarray(ds).view(np.int32).reshape(E, st2, C, layout["ks2"]).transpose(0, 1, 3, 2).reshape(E, -1, C)
+                    )
+                else:
+                    buf = np.zeros((E, slot_bytes), dtype=np.uint8)
+                    buf[:, layout["gu_p_off"] : layout["gu_p_off"] + layout["gu_p_bytes"]] = gu_p.reshape(E, -1)
+                    buf[:, layout["gu_s_off"] : layout["gu_s_off"] + layout["gu_s_bytes"]] = gu_s.view(np.uint8).reshape(E, -1)
+                    buf[:, layout["dn_p_off"] : layout["dn_p_off"] + layout["dn_p_bytes"]] = dp.reshape(E, -1)
+                    buf[:, layout["dn_s_off"] : layout["dn_s_off"] + layout["dn_s_bytes"]] = ds.view(np.uint8).reshape(E, -1)
+                    packed = buf.view(np.int32).reshape(E, slot_rows, slot_cols)
                 pool.populate_batch([pool.global_id(il, e) for e in range(E)], packed)
-                del gu_p, gu_s, dp, ds, buf, packed
+                del gu_p, gu_s, dp, ds, packed
                 if (il + 1) % 10 == 0 or il == cfg.num_hidden_layers - 1:
                     print(f"[siphon/torch]   packed qwen35moe INT4-g64 experts layer {il+1}/{cfg.num_hidden_layers}", flush=True)
 
@@ -621,5 +737,6 @@ class Qwen36Model(nn.Module):
             layers=layers,
             expert_pool=pool,
             expert_layout=layout,
+            lm_head_cm=lm_head_cm,
             device=dev,
         )

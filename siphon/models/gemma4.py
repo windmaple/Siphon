@@ -32,11 +32,12 @@ from siphon.gguf_io import GgufModelReader
 from siphon.quant import (
     bf16_einsum_f32,
     bf16_matmul_f32,
-    dequant_int4_g64_torch,
+    can_use_colmajor_pair,
+    dequant_pair_int4_g64_blobs,
     fetch_single_blob,
+    pack_pair_int4_g64_prequant,
     pair_int4_g64_layout,
     quantize_int4_g64_np,
-    slice_blob_u8,
 )
 from siphon.safetensors_io import SafetensorsModelReader
 from siphon.parity import record_layer
@@ -237,7 +238,7 @@ class Int4G64Lin(nn.Module):
 
 
 class TiedInt4G64EmbedHead(nn.Module):
-    """Tied INT4-g64 `embed_tokens` + chunked `lm_head` (~0.75 GiB HBM, <0.8 GiB peak temp)."""
+    """Tied INT4-g64 `embed_tokens` + chunked / Pallas VMEM col-major `lm_head` (~0.75 GiB HBM)."""
 
     def __init__(
         self,
@@ -246,18 +247,31 @@ class TiedInt4G64EmbedHead(nn.Module):
         vocab_size: int,
         hidden_size: int,
         lm_chunk_rows: int = 32768,
+        p_cm: Optional[torch.Tensor] = None,
+        s_cm: Optional[torch.Tensor] = None,
     ):
         super().__init__()
-        self.register_buffer("p", packed_i32, persistent=False)   # [V, D // 8] int32
-        self.register_buffer("s", scales_bf16, persistent=False)  # [V, D // 64] bf16
+        self.register_buffer("p", packed_i32, persistent=False)   # [V, D // 8] int32 (or empty if p_cm used)
+        self.register_buffer("s", scales_bf16, persistent=False)  # [V, D // 64] bf16 (or empty if s_cm used)
+        if p_cm is not None and s_cm is not None:
+            self.register_buffer("p_cm", p_cm, persistent=False)  # [D // 8, V] int32
+            self.register_buffer("s_cm", s_cm, persistent=False)  # [ks_pad, V] int32
+        else:
+            self.p_cm = None
+            self.s_cm = None
         self.vocab_size = vocab_size
         self.hidden_size = hidden_size
         self.embed_scale = math.sqrt(float(hidden_size))
         self.lm_chunk_rows = lm_chunk_rows
 
     def embed(self, ids: torch.Tensor) -> torch.Tensor:
-        p_tok = self.p.index_select(0, ids).view(torch.uint8)  # [T, D // 2]
-        s_tok = self.s.index_select(0, ids)                    # [T, D // 64] bf16
+        if self.p_cm is not None and self.s_cm is not None:
+            p_tok = self.p_cm.index_select(1, ids).t().contiguous().view(torch.uint8)  # [T, D // 2]
+            ks = self.hidden_size // 128
+            s_tok = self.s_cm[:ks].index_select(1, ids).t().contiguous().view(torch.bfloat16)  # [T, D // 64]
+        else:
+            p_tok = self.p.index_select(0, ids).view(torch.uint8)  # [T, D // 2]
+            s_tok = self.s.index_select(0, ids)                    # [T, D // 64] bf16
         lo = (p_tok & 0x0F).to(torch.int8) - 8
         hi = ((p_tok >> 4) & 0x0F).to(torch.int8) - 8
         w = (
@@ -269,9 +283,23 @@ class TiedInt4G64EmbedHead(nn.Module):
         return w.to(torch.float32) * self.embed_scale
 
     def lm_head(self, x: torch.Tensor) -> torch.Tensor:
-        from siphon.kernels import int4_g64_linear_fast, is_fast_mode
+        from siphon.kernels import int4_g64_linear_fast, is_fast_mode, pallas_int4_g64_colmajor_gemv_fast
 
         if is_fast_mode() and x.device.type == "tpu":
+            if self.p_cm is not None and self.s_cm is not None:
+                if int(x.shape[0]) == 1:
+                    pal = pallas_int4_g64_colmajor_gemv_fast(x, self.p_cm, self.s_cm, self.vocab_size, self.hidden_size)
+                    if pal is not None:
+                        return pal
+                return torch.cat(
+                    [
+                        pallas_int4_g64_colmajor_gemv_fast(
+                            x[t : t + 1], self.p_cm, self.s_cm, self.vocab_size, self.hidden_size
+                        )
+                        for t in range(int(x.shape[0]))
+                    ],
+                    dim=0,
+                )
             return int4_g64_linear_fast(x, self.p, self.s, self.vocab_size, self.hidden_size)
         x_b = x.to(torch.float32)
         parts = []
@@ -345,16 +373,10 @@ def _pack_ffn_slice_int4_g64(
     dn_s: np.ndarray,
     layout: dict,
 ) -> np.ndarray:
-    """Pack one FFN slice (gate+up concatenated [2*slice_i, D], down [D, slice_i]) into int32 [rows, 128]."""
-    slot_rows, slot_cols = layout["slot_shape"]
-    buf = np.zeros(slot_rows * slot_cols * 4, dtype=np.uint8)
+    """Pack one FFN slice (gate+up concatenated [2*slice_i, D], down [D, slice_i]) into int32 [rows, cols]."""
     gu_p = np.concatenate([gate_p, up_p], axis=0)
     gu_s = np.concatenate([gate_s, up_s], axis=0)
-    buf[layout["gu_p_off"] : layout["gu_p_off"] + layout["gu_p_bytes"]] = np.ascontiguousarray(gu_p).reshape(-1)
-    buf[layout["gu_s_off"] : layout["gu_s_off"] + layout["gu_s_bytes"]] = np.ascontiguousarray(gu_s).view(np.uint8).reshape(-1)
-    buf[layout["dn_p_off"] : layout["dn_p_off"] + layout["dn_p_bytes"]] = np.ascontiguousarray(dn_p).reshape(-1)
-    buf[layout["dn_s_off"] : layout["dn_s_off"] + layout["dn_s_bytes"]] = np.ascontiguousarray(dn_s).view(np.uint8).reshape(-1)
-    return buf.view(np.int32).reshape(slot_rows, slot_cols)
+    return pack_pair_int4_g64_prequant(gu_p, gu_s, dn_p, dn_s, layout)
 
 
 # ---------------------------------------------------------------------------
@@ -407,14 +429,17 @@ class Gemma4Cache:
 
     @classmethod
     def create(cls, cfg: Gemma4Config, max_ctx: int = 2048, device: Optional[torch.device] = None) -> "Gemma4Cache":
+        from siphon.kernels import is_fast_mode
+
         dev = device if device is not None else get_device()
+        kv_dtype = torch.bfloat16 if (is_fast_mode() and dev.type == "tpu") else torch.float32
         ks, vs = [], []
         for is_swa in cfg.is_swa:
             cap = cfg.sliding_window if is_swa else max_ctx
             n_kv = cfg.num_key_value_heads if is_swa else cfg.num_global_key_value_heads
             hd = cfg.head_dim if is_swa else cfg.global_head_dim
-            ks.append(torch.zeros((cap, n_kv, hd), dtype=torch.float32, device=dev))
-            vs.append(torch.zeros((cap, n_kv, hd), dtype=torch.float32, device=dev))
+            ks.append(torch.zeros((cap, n_kv, hd), dtype=kv_dtype, device=dev))
+            vs.append(torch.zeros((cap, n_kv, hd), dtype=kv_dtype, device=dev))
         return cls(
             max_ctx=max_ctx,
             kv_k=ks,
@@ -521,11 +546,11 @@ class Gemma4Model(nn.Module):
             slot_ids = cache.slot_ids_swa if layer.is_swa else cache.slot_ids_full
             if layer.is_swa:
                 slots = positions % cap
-                k_cache[slots] = k.to(torch.float32)
-                v_cache[slots] = v.to(torch.float32)
+                k_cache[slots] = k.to(k_cache.dtype)
+                v_cache[slots] = v.to(v_cache.dtype)
             else:
-                k_cache[positions] = k.to(torch.float32)
-                v_cache[positions] = v.to(torch.float32)
+                k_cache[positions] = k.to(k_cache.dtype)
+                v_cache[positions] = v.to(v_cache.dtype)
 
             # Gemma 4 uses unit attention scaling (1.0), NOT 1 / sqrt(hd)!
             if use_fast_slabs:
@@ -586,22 +611,13 @@ class Gemma4Model(nn.Module):
                 ffn_acc = torch.zeros((T, D), dtype=torch.float32, device=self.device)
                 for sid in hbm_slots:
                     blob = fetch_single_blob(self.expert_pool.hbm_pool, sid)
-                    w_gu = dequant_int4_g64_torch(
-                        slice_blob_u8(blob, lay["gu_p_off"], lay["gu_p_bytes"]),
-                        slice_blob_u8(blob, lay["gu_s_off"], lay["gu_s_bytes"]),
-                        2 * slice_i,
-                        D,
-                    )
-                    w_dn = dequant_int4_g64_torch(
-                        slice_blob_u8(blob, lay["dn_p_off"], lay["dn_p_bytes"]),
-                        slice_blob_u8(blob, lay["dn_s_off"], lay["dn_s_bytes"]),
-                        D,
-                        slice_i,
-                    )
+                    w_gu, w_dn, _ = dequant_pair_int4_g64_blobs(blob, lay)
                     gu = bf16_matmul_f32(h_ffn, w_gu.t())  # [T, 2*slice_i]
                     act = F.gelu(gu[:, :slice_i], approximate="tanh") * gu[:, slice_i:]
                     ffn_acc = ffn_acc + bf16_matmul_f32(act, w_dn.t())
                     del blob, w_gu, w_dn, gu, act
+                if self.device.type == "tpu":
+                    sync_device(self.device)
                 x = residual + _rms_norm(ffn_acc, layer.post_feedforward_layernorm, cfg.rms_norm_eps)
                 x = x * layer.layer_scalar
             record_layer(f"layer.{il:02d}", x)
@@ -631,9 +647,25 @@ class Gemma4Model(nn.Module):
 
     @staticmethod
     def _make_embed_head(p_np: np.ndarray, s_np: np.ndarray, dev: torch.device) -> TiedInt4G64EmbedHead:
+        from siphon.kernels import is_fast_mode
+
         rows = int(p_np.shape[0])
         cols = int(p_np.shape[1] * 2)
         p_i32 = np.ascontiguousarray(p_np).view(np.int32).reshape(rows, cols // 8)
+        if is_fast_mode() and dev.type == "tpu" and (rows % 128 == 0) and (cols % 128 == 0) and ((cols // 8) % 16 == 0):
+            p_cm = np.ascontiguousarray(p_i32.T)  # [cols // 8, rows] int32
+            ks = cols // 128
+            ks_pad = ((ks + 7) // 8) * 8
+            s_cm = np.zeros((ks_pad, rows), dtype=np.int32)
+            s_cm[:ks, :] = np.ascontiguousarray(s_np).view(np.int32).reshape(rows, ks).T
+            return TiedInt4G64EmbedHead(
+                torch.empty((0, cols // 8), dtype=torch.int32, device=dev),
+                torch.empty((0, cols // 64), dtype=torch.bfloat16, device=dev),
+                rows,
+                cols,
+                p_cm=torch.from_numpy(p_cm).to(device=dev),
+                s_cm=torch.from_numpy(s_cm).to(device=dev),
+            )
         s_i16 = np.ascontiguousarray(s_np).view(np.int16).reshape(rows, cols // 64)
         return TiedInt4G64EmbedHead(
             torch.from_numpy(p_i32).to(device=dev),
@@ -659,9 +691,12 @@ class Gemma4Model(nn.Module):
         reader = GgufModelReader(g_path, load_tokenizer_meta=False)
         cfg = Gemma4Config.from_gguf(reader)
 
+        from siphon.kernels import is_fast_mode
+
         D = cfg.hidden_size
         slice_i = cfg.intermediate_size // cfg.ffn_slices
-        layout = pair_int4_g64_layout(2 * slice_i, D, D, slice_i)
+        use_cm = is_fast_mode() and dev.type == "tpu" and can_use_colmajor_pair(2 * slice_i, D, D, slice_i)
+        layout = pair_int4_g64_layout(2 * slice_i, D, D, slice_i, colmajor=use_cm)
         slot_rows, slot_cols = layout["slot_shape"]
         slot_bytes = slot_rows * slot_cols * 4
         total_slabs = cfg.num_hidden_layers * cfg.ffn_slices
@@ -736,7 +771,7 @@ class Gemma4Model(nn.Module):
             hbm_slots=hbm_slots,
             use_tpu_sync=use_tpu_sync,
             enable_shm=enable_shm,
-            model_uid=f"gemma4_{g_path.stem[:20]}",
+            model_uid=f"gemma4_{'cm_' if use_cm else ''}{g_path.stem[:20]}",
             eviction_policy="mru",
             device=dev,
         )
@@ -810,9 +845,12 @@ class Gemma4Model(nn.Module):
         st = SafetensorsModelReader(m_dir)
 
         prefix = "model.language_model." if st.has_tensor("model.language_model.embed_tokens.weight") else "model."
+        from siphon.kernels import is_fast_mode
+
         D = cfg.hidden_size
         slice_i = cfg.intermediate_size // cfg.ffn_slices
-        layout = pair_int4_g64_layout(2 * slice_i, D, D, slice_i)
+        use_cm = is_fast_mode() and dev.type == "tpu" and can_use_colmajor_pair(2 * slice_i, D, D, slice_i)
+        layout = pair_int4_g64_layout(2 * slice_i, D, D, slice_i, colmajor=use_cm)
         slot_rows, slot_cols = layout["slot_shape"]
         slot_bytes = slot_rows * slot_cols * 4
         total_slabs = cfg.num_hidden_layers * cfg.ffn_slices
@@ -892,7 +930,7 @@ class Gemma4Model(nn.Module):
             hbm_slots=hbm_slots,
             use_tpu_sync=use_tpu_sync,
             enable_shm=enable_shm,
-            model_uid=f"gemma4_{m_dir.name[:20]}",
+            model_uid=f"gemma4_{'cm_' if use_cm else ''}{m_dir.name[:20]}",
             eviction_policy="mru",
             device=dev,
         )

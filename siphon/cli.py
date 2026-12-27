@@ -61,10 +61,10 @@ def _cmd_bench(args: argparse.Namespace) -> None:
         enable_shm=args.enable_shm,
     )
     try:
-        # Warmup (compiles XLA kernels + warms HBM expert cache)
+        # Warmup (compiles XLA/Pallas kernels for target prompt bucket + warms HBM expert cache)
         print("[siphon] Running warmup pass...")
         _, _, w_stats = engine.generate(
-            "Hello!", max_new_tokens=4, temperature=0.0, use_chat_template=True
+            args.prompt, max_new_tokens=4, temperature=0.0, use_chat_template=True
         )
         print(f"[siphon] Warmup: {w_stats.summary()}")
         engine.reset_telemetry()

@@ -16,7 +16,7 @@ Siphon runs frontier sparse MoE and large dense models (up to 159B / 121 GiB on 
 2. **Inkling-2-Mini** (`thinkingmachines/Inkling-2-Mini`, HF safetensors): 24 physical layers expanded to 48 virtual visits (3x looped core L6-L17), AttnRes depth mixing, cross-pass controllers, causal ShortConv, SWA-1024 + Global RelPos Sink GQA, dual native NVFP4 + MXFP8 `tpu-sync` expert pools, SITU activation, logit softcap 30.0.
 3. **Qwen3.6-35B-A3B** (`unsloth/Qwen3.6-35B-A3B-GGUF`, `MXFP4_MOE`): 40 layers (Gated DeltaNet + full attention), 256 experts/layer (top-8).
 4. **Ornith-1.5-35B-A3B** (`Q4_K_M` GGUF): 40 layers (`qwen35moe` family), 256 experts/layer (top-8).
-5. **Meta-Muse-Glimmer-1.5-30B** (`Q4_K_M` GGUF): 26-layer dense transformer with MRU-evicted INT4-g64 FFN slabs (`12` slices/layer) streamed via `tpu-sync-torch`.
+5. **Meta-Muse-Glimmer-1.5-30B** (`Q4_K_M` GGUF): 52-layer dense transformer with MRU-evicted col-major INT4-g64 FFN slabs (`6` slices/layer) streamed via `tpu-sync-torch`.
 6. **Qwen3.8-Flash-Next** (`Q2_0` GGUF): 3-tier SSD-overflow `qwen4exp` MoE with 512 experts/layer.
 7. **Mistral-5-NemoChonk-Nano** (HF safetensors `MXFP4`): 3-tier SSD-overflow MoE with native Tekken tokenizer.
 8. **Ling-3.2-Air** (`S_K` container `SQ-96`): 42 layers (35 KDA linear attention + 7 absorbed MLA), 512 group-routed SmoothQuant + FWHT-128 experts/layer (top-8), 3-tier SSD overflow.
@@ -59,45 +59,44 @@ pip install "tokamax>=0.0.19"
 pip install -e .
 ```
 
-## Performance optimizations (Tokamax + TorchTPU `torch.compile` + async `tpu-sync` DMA)
+## Performance optimizations (Mosaic TPU Pallas + Tokamax + TorchTPU `torch.compile` + async `tpu-sync` DMA)
 
-Siphon defaults to `SIPHON_PRECISION=fast` (BF16 MXU matmuls with FP32 norms, routers, KV caches, and GDN/KDA states) while `siphon parity` automatically switches to `SIPHON_PRECISION=parity` (IEEE-FP32 `highest` precision) for strict bit-level CPU-vs-TPU verification.
+Siphon defaults to `SIPHON_PRECISION=fast` (BF16 MXU matmuls & BF16 KV caches with FP32 norms, routers, and GDN/GDP/KDA states) while `siphon parity` automatically switches to `SIPHON_PRECISION=parity` (IEEE-FP32 `highest` precision) for strict bit-level CPU-vs-TPU verification.
 
 Key optimizations in `siphon/kernels.py`, `siphon/tpu_sync_pool.py`, `siphon/quant.py`, and `siphon/engine.py`:
 
-- **Tokamax Pallas Mosaic TPU `ragged_dot`** (`tokamax.experimental.torch_tpu.ops.ragged_dot`, automatic fallback to `torch.tpu.ops.ragged_dot`): Groups routed MoE prefill tokens by active HBM expert slot across INT4-g64, NVFP4, MXFP8, and OCP MXFP4 models, eliminating ~16x wasted FLOPs and mid-layer TPU sync stalls.
-- **Mosaic TPU Pallas VMEM-fused col-major NVFP4/MXFP8 + pinned Core (`Inkling-2-Mini`)**: Packs experts in TPU v5e `(8, 128)` col-major layout with load-time DMA pre-tiling (`TpuSyncExpertPool._maybe_tile_for_dma`), dequantizes and executes `w13` / SITU / `w2` / `mlp_sconv` directly in VMEM via `torch.tpu.pallas.jax_op` without `index_select` HBM copies, and permanently pins all 1,536 3x-looped Core experts (`L6-L17`, 36/48 visits) in HBM prefix slots (`pinned_slots=1536`) for zero-D2H-sync single-graph whole-visit decode.
-- **Pure-`int32` zero-split dequant + matmul (INT4-g64, NVFP4, MXFP8, MXFP4)**: Unpacks 4-bit nibbles, FP8 E4M3FN weights/scales, UE8M0 scales, and BF16 scales using pure 32-bit `int32` shifts and same-width `view(float32)` in 8-way nibble-plane / 4-way byte-plane order, eliminating cross-bitwidth `.view(uint8)` / `.view(bfloat16)` `split_compiler` graph breaks and 64x TPU `(8, 128)` minor-dimension tile padding (`12.36 ms` -> `1.37 ms/slab`, 9x faster).
-- **Whole-block `torch.compile(backend="tpu")`**: Fuses full Attention/MLA/DSA blocks, GDN/GDP/KDA linear-attention blocks, Router+SharedExpert blocks, AttnRes depth mixing & loop controllers (Inkling-2-Mini), unrolled multi-slab FFN blocks (Gemma-4, Glimmer), and 4-stream HC/iHC blocks (Qwen4, Qwen3.8, Hy4-Flash) into compact XLA graphs.
+- **Universal zero-waste col-major Mosaic TPU Pallas VMEM kernels** (`torch.tpu.pallas.jax_op`): Packs experts and dense FFN slabs in TPU v5e `(8, 128)` col-major layout (`C = gcd(m1_rows, m2_rows)`) with load-time DMA pre-tiling (`TpuSyncExpertPool._maybe_tile_for_dma`, 0.00-0.09% HBM overhead), double-buffered `pltpu.make_async_copy` weight ring buffers in VMEM, and fused dequant+matmul+activation epilogues across **INT4-g64 MoE** (including SmoothQuant `inv_sxd` for Ling-3.2-Air & Hy4-Flash), **single-load INT4-g64 dense slabs** (Gemma-4-31B GeGLU & Muse-Glimmer-30B SwiGLU), **OCP MXFP4 MoE** (NemoChonk-Nano), and **NVFP4 / MXFP8 MoE** (Inkling-2-Mini).
+- **Custom Pallas VMEM col-major GEMV (`lm_head`)**: Pipelined VMEM INT8 (`~580 GB/s`, 2.8x faster) and col-major INT4-g64 (`~312 GB/s`, 3.0x faster on Gemma-4-31B tied `262144 x 5376` unembed) decode GEMV kernels built with the `google-pytorch/tpu-agent-suite` hardware-first Pallas workflow.
+- **Pinned HBM prefix + zero-D2H-sync whole-layer decode**: Permanently pins hot prefix layers in HBM (`pinned_slots`: 1,536 Core experts on Inkling-2-Mini, 21/40 layers on Qwen3.6 & Ornith-1.5, 19/40 layers on Qwen4-35B-A3B) and fuses Attention/GDN + Router + Shared Expert + Pallas MoE + Residual into single-graph zero-D2H-sync TPU decode executions.
+- **Whole-block `torch.compile(backend="tpu")`**: Fuses full Attention/MLA/DSA blocks, GDN/GDP/KDA linear-attention blocks, Router+SharedExpert blocks, AttnRes depth mixing & loop controllers, and 4-stream HC/iHC blocks into compact XLA graphs.
 - **Chunkwise parallel WY-representation GDN & compiled GDP/KDA scans**: Replaces sequential Python token loops across Qwen3.6, Ornith-1.5, Qwen4, Qwen3.8, Mistral-5-NemoChonk-Nano (3-Householder GDP), and Ling-3.2-Air (KDA) with compiled chunked prefill and single-step decode graphs.
-- **Padded single-pass prefill (`valid_len`)**: Pads prompt tails (`rem <= 64`) to static power-of-2 buckets `(8, 16, 32, 64)` with masked GDN/GDP/KDA/ShortConv/MoE/KV/PLE/Engram updates so 44-63 token prompts execute in **1 forward pass** instead of 3-5 passes.
-- **Async double-buffered `tpu-sync` H2D prefetching**: Overlaps `manager.h2d(...)` DMA for layer `il + 1` behind layer `il` FFN compute on dense-slab models (Gemma-4, Glimmer), achieving **19.2-21.2 GB/s** effective overlapped H2D throughput.
-- **On-TPU greedy `argmax` & 8-worker Tier-3 SSD loader**: Eliminates 1 MB/step D2H logits copies during greedy decode and parallelizes cold SSD expert loading (`0.45-2.21 GB/s`).
+- **Padded single-pass prefill (`valid_len`) & BF16 KV caches**: Pads prompt tails (`rem <= 64`) to static power-of-2 buckets with masked state updates so prompts execute in 1 forward pass, and stores KV caches in BF16 in `fast` mode (saving >1 GiB HBM on Gemma-4-31B for additional resident FFN slabs).
+- **Async double-buffered `tpu-sync` H2D prefetching**: Overlaps `manager.h2d(...)` DMA for layer `il + 1` behind layer `il` FFN compute on dense-slab models (Gemma-4, Glimmer), achieving **18.7-19.3 GB/s** effective overlapped H2D throughput.
+- **On-TPU greedy `argmax` & 8-worker Tier-3 SSD loader**: Eliminates 1 MB/step D2H logits copies during greedy decode and parallelizes cold SSD expert loading.
 
 Runtime knobs:
 - `SIPHON_PRECISION=fast|parity` (default `fast`; `siphon parity` forces `parity`).
-- `SIPHON_RAGGED_DOT=auto|tokamax|torch|off` (default `auto` -> Tokamax Pallas `ragged_dot` first, then `torch.tpu.ops.ragged_dot`).
+- `SIPHON_RAGGED_DOT=auto|tokamax|torch|off` (default `auto` -> Tokamax Pallas `ragged_dot` fallback for row-major layouts).
 - `SIPHON_COMPILE=1|0` (default `1` in `fast` mode).
 
 ### Verified benchmarks on Cloud TPU v5e-1 (all 10 models)
 
-Measured on a single `v5litepod-1` chip (16 GiB HBM, `SIPHON_PRECISION=fast` with Tokamax Pallas `ragged_dot`, pure-`int32` kernels, whole-block `torch.compile(backend="tpu")`, and `tpu-sync-torch` H2D DMA) on the same standard prompt (`44-207` prompt tokens, `temperature=0.0`):
+Measured on a single `v5litepod-1` chip (16 GiB HBM, `SIPHON_PRECISION=fast` with Mosaic TPU Pallas VMEM kernels, custom Pallas `lm_head` GEMV, pinned-layer whole-layer decode, whole-block `torch.compile(backend="tpu")`, and `tpu-sync-torch` H2D DMA) on the standard `siphon bench` 64-token prompt (`temperature=0.0`):
 
 | # | Model | Size (total / active, disk) | Architecture & tiering | Prefill | Decode | Notes / DMA telemetry |
 | -: | :--- | :--- | :--- | ---: | ---: | :--- |
-| 1 | **Inkling-2-Mini** | 26.4B / 5.4B eff. active (19 GB) | 24Lx3 Looped MoE (Pallas NVFP4+MXFP8) | **47.50 tok/s** | **22.95 tok/s** | 99.1% NVFP4 (1536 pinned) / 85.3% MXFP8 hit; 13.3-13.8 GB/s H2D |
-| 2 | **Ornith-1.5-35B-A3B** | 35B / 3B active (21 GB) | 40L GDN+MoE (Q4_K_M, Tier 1-2) | **96.77 tok/s** | **15.19 tok/s** | 93.0% HBM hit, 10.7 GB/s H2D |
-| 3 | **Qwen3.6-35B-A3B** | 35B / 3B active (21 GB) | 40L GDN+MoE (MXFP4, Tier 1-2) | **65.60 tok/s**\* | **14.20 tok/s**\* | 95.1% HBM hit |
-| 4 | **Gemma-4-31B-it** | 31B dense (18 GB) | 60L Dense 6-Slab GeGLU (Tier 1-2) | **79.52 tok/s** | **1.59 tok/s** | 19.2 GB/s async H2D |
-| 5 | **Meta-Muse-Glimmer-1.5-30B** | 30B dense (15 GB) | 52L Dense 6-Slab SwiGLU (Tier 1-2) | **83.66 tok/s** | **1.68 tok/s** | 20.5 GB/s async H2D (207t prompt) |
-| 6 | **Qwen4-35B-A3B** | 35B (+20B PLE) / 3B active (106 GB) | 40L HC+PLE+GDN MoE (Tier 1-2+PLE) | **65.77 tok/s** | **6.95 tok/s** | 94.5% HBM hit, 41 GB SSD PLE |
-| 7 | **Ling-3.2-Air** | 128B / 4.4B active (81 GB) | 42L KDA+MLA MoE (`S_K`, Tier 1-3) | **20.33 tok/s** | **2.48 tok/s**† | 13.7 GB/s H2D + 763 cold SSD reads |
-| 8 | **Qwen3.8-Flash-Next** | 125B (+51B PLE) / 6B active (62 GB) | 48L HC+GDN MoE (Q2_0, Tier 1-3) | **18.59 tok/s** | **2.56 tok/s**† | 13.7 GB/s H2D + 932 cold SSD reads |
-| 9 | **Mistral-5-NemoChonk-Nano** | 95.2B / 6.7B active (59 GB) | 40B GDP+DSA MoE (MXFP4, Tier 1-3) | **17.26 tok/s** | **2.46 tok/s**† | 13.8 GB/s H2D + 723 cold SSD reads |
-| 10 | **Tencent-Hy4-Flash** | 159B (+Engram) / ~8B active (121 GB) | 42L iHC+Engram+MLA MoE (Tier 1-3) | **2.31 tok/s** | **1.45 tok/s** | 13.9 GB/s H2D; 47.3 GB SSD @ 1.68 GB/s |
+| 1 | **Qwen3.6-35B-A3B** | 35B / 3B active (21 GB) | 40L GDN+MoE (Pallas INT4-g64, Tier 1-2) | **190.2 tok/s** | **26.57 tok/s** | 97.3% HBM hit (21/40 layers pinned), 9.8-13.7 GB/s H2D |
+| 2 | **Ornith-1.5-35B-A3B** | 35B / 3B active (21 GB) | 40L GDN+MoE (Pallas INT4-g64, Tier 1-2) | **188.8 tok/s** | **25.89 tok/s** | 95.7% HBM hit (21/40 layers pinned), 10.6-13.8 GB/s H2D |
+| 3 | **Inkling-2-Mini** | 26.4B / 5.4B eff. active (19 GB) | 24Lx3 Looped MoE (Pallas NVFP4+MXFP8) | **47.50 tok/s** | **22.95 tok/s** | 99.1% NVFP4 (1536 pinned) / 85.3% MXFP8 hit; 13.3-13.8 GB/s H2D |
+| 4 | **Qwen4-35B-A3B** | 35B (+20B PLE) / 3B active (106 GB) | 40L HC+PLE+GDN MoE (Pallas INT4-g64) | **89.9 tok/s** | **16.24 tok/s** | 90.4% HBM hit (19/40 layers pinned), 12.0 GB/s H2D, 41 GB SSD PLE |
+| 5 | **Gemma-4-31B-it** | 31B dense (18 GB) | 60L Dense 6-Slab GeGLU (Pallas INT4-g64) | **95.3 tok/s** | **5.04 tok/s** | 86.0% HBM hit (314/360 slabs), 19.3 GB/s async H2D, Pallas INT4 `lm_head` |
+| 6 | **Meta-Muse-Glimmer-1.5-30B** | 30B dense (15 GB) | 52L Dense 6-Slab SwiGLU (Pallas INT4-g64) | **191.4 tok/s** | **3.47 tok/s** | 70.2% HBM hit (228/312 slabs), 18.7 GB/s async H2D, Pallas INT8 `lm_head` |
+| 7 | **Qwen3.8-Flash-Next** | 125B (+51B PLE) / 6B active (62 GB) | 48L HC+GDN MoE (Pallas INT4-g64, Tier 1-3) | **26.5 tok/s** | **2.34 tok/s**† | 69.4% HBM hit, 13.1 GB/s H2D; warm Host DRAM decode ~8.25 tok/s |
+| 8 | **Ling-3.2-Air** | 128B / 4.4B active (81 GB) | 42L KDA+MLA MoE (Pallas INT4-g64+SQ, Tier 1-3) | **30.2 tok/s** | **1.95 tok/s**† | 64.0% HBM hit, 13.0 GB/s H2D; warm Host DRAM decode ~10.36 tok/s |
+| 9 | **Mistral-5-NemoChonk-Nano** | 95.2B / 6.7B active (59 GB) | 40B GDP+DSA MoE (Pallas MXFP4, Tier 1-3) | **29.4 tok/s** | **1.91 tok/s**† | 72.2% HBM hit, 13.0 GB/s H2D; warm Host DRAM decode ~12.65 tok/s |
+| 10 | **Tencent-Hy4-Flash** | 159B (+Engram) / ~8B active (121 GB) | 42L iHC+Engram+MLA MoE (Pallas INT4-g64+SQ) | **2.4 tok/s** | **1.48 tok/s** | 49.8% HBM hit, 13.7 GB/s H2D; 56.2 GB SSD @ 1.37 GB/s |
 
-\* `Qwen3.6-35B-A3B` reaches up to **116.6 tok/s prefill** and **15.49 tok/s decode** once all Tokamax `ragged_dot` `M`-buckets are warm.  
-† Includes 5.1-7.6s of one-time cold Tier-3 SSD reads (`723-932` experts) populating Tier-2 Host DRAM; warm Host DRAM decode reaches **~5.7-11.0 tok/s**.
+† Includes 19.6-28.4s of one-time cold Tier-3 SSD reads (`2,469-3,251` experts) populating Tier-2 Host DRAM over 64 newly generated tokens; warm Host DRAM decode (excluding one-time SSD population) runs at **8.25-12.65 tok/s**.
 
 ## Usage
 
@@ -107,16 +106,23 @@ Run a single prompt or benchmark:
 # Gemma 4 31B (GGUF Q4_K_M or HF safetensors directory)
 siphon bench \
   --model-dir ~/data/models/Gemma-4-31B-it/gemma-4-31B-it-Q4_K_M.gguf \
-  --hbm-expert-gb 6.0 \
+  --hbm-expert-gb 9.0 \
   --max-ctx 1024 \
   --max-tokens 64 \
   --prompt "What is the capital of France? Answer in one short sentence."
 
-# Qwen4-35B-A3B
+# Qwen3.6-35B-A3B / Ornith-1.5-35B-A3B (21 pinned layers, zero-D2H-sync decode)
+siphon bench \
+  --model-dir ~/data/models/Qwen3.6-35B-A3B/Qwen3.6-35B-A3B-MXFP4_MOE.gguf \
+  --hbm-expert-gb 11.0 \
+  --max-ctx 1024 \
+  --max-tokens 64
+
+# Qwen4-35B-A3B (19 pinned layers, SSD PLE)
 siphon bench \
   --model-dir ~/data/models/Qwen4-35B-A3B \
   --cache-dir ~/data/models/Qwen4-35B-A3B-cache \
-  --hbm-expert-gb 7.0 \
+  --hbm-expert-gb 10.0 \
   --max-ctx 1024 \
   --max-tokens 64 \
   --prompt "What is the capital of France? Answer in one short sentence."
@@ -235,7 +241,7 @@ Note: The 8 single-prompt outliers across the 500 runs occur exclusively in spar
 
 ## Project layout
 
-- `siphon/kernels.py` - High-performance TPU v5e kernels: Tokamax Pallas Mosaic TPU `ragged_dot`, Mosaic TPU Pallas VMEM-fused col-major NVFP4/MXFP8 MoE kernels, pure-`int32` zero-split INT4-g64 unpack, whole-block `torch.compile(backend="tpu")` Attention/GDN/FFN/MLA/KDA/Inkling-2 kernels, and chunkwise parallel WY-GDN.
+- `siphon/kernels.py` - High-performance TPU v5e kernels: Mosaic TPU Pallas VMEM-fused col-major INT4-g64 (MoE, SmoothQuant `inv_sxd`, single-load dense slabs), OCP MXFP4, and NVFP4/MXFP8 kernels, custom Pallas VMEM INT8 & INT4-g64 `lm_head` GEMV, zero-D2H-sync pinned-layer whole-layer decode, whole-block `torch.compile(backend="tpu")` Attention/GDN/FFN/MLA/KDA/Inkling-2 kernels, and chunkwise parallel WY-GDN.
 - `siphon/tpu_sync_pool.py` - 3-tier unified cross-layer LRU/MRU `TpuSyncExpertPool` (TPU HBM <-> `tpu-sync-torch` Host DRAM <-> parallel 8-worker SSD) with `(8, 128)` physical tile pre-tiling, pinned HBM prefix slots, async double-buffered `prefetch_async()` / `await_prefetch()`, and `TpuSyncKVOffloader`.
 - `siphon/quant.py` - TPU v5e tile alignment, rowwise INT8, tile-dense 2D INT4-g64 with optional SmoothQuant `inv_sxd` activation scaling, and branchless VPU NVFP4 / MXFP8 / MXFP4 decoders.
 - `siphon/gguf_io.py`, `siphon/sk_container_io.py`, `siphon/safetensors_io.py` - Readers for GGUF, 6-section S_K containers, and sharded safetensors checkpoints.
@@ -247,4 +253,4 @@ Note: The 8 single-prompt outliers across the 500 runs occur exclusively in spar
 - `siphon/server.py`, `siphon/cli.py` - FastAPI OpenAI-compatible server and CLI (`download`, `run`, `bench`, `eval50`, `parity`, `serve`).
 - `eval50_results/`, `parity_results/`, `parity50_results/` - Raw JSON logs for 50-prompt correctness and layer-by-layer parity runs.
 - `notebooks/siphon_colab_tpu_v5e.ipynb` - End-to-end Google Colab TPU v5e-1 walkthrough notebook (installation, model picker, `SiphonEngine`, multi-turn chat, `siphon parity`, `siphon eval50`, and `siphon serve`).
-- `tests/` - Unit and integration tests (`test_core.py`, `test_models.py`, `test_gemma4.py`, `test_kernels.py`, `test_parity.py` - 35/35 passing on TPU v5e-1).
+- `tests/` - Unit and integration tests (`test_core.py`, `test_models.py`, `test_gemma4.py`, `test_kernels.py`, `test_parity.py` - 41/41 passing on TPU v5e-1).

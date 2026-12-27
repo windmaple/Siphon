@@ -14,7 +14,7 @@ Supports:
 from __future__ import annotations
 
 import math
-from typing import Tuple
+from typing import Optional, Tuple
 
 import numpy as np
 import torch
@@ -128,6 +128,70 @@ def fetch_single_blob(hbm_pool: torch.Tensor, sid: int) -> torch.Tensor:
     return hbm_pool.index_select(0, idx).squeeze(0)
 
 
+def dequant_pair_int4_g64_blobs(
+    blobs: torch.Tensor, layout: dict
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """Unpack `[..., slot_rows, slot_cols]` INT4-g64 blobs (row-major or col-major) -> `(gu, dn, inv_sxd)`."""
+    squeeze_0 = blobs.ndim == 2
+    if squeeze_0:
+        blobs = blobs.unsqueeze(0)
+    m1_r, m1_c = int(layout["m1_rows"]), int(layout["m1_cols"])
+    m2_r, m2_c = int(layout["m2_rows"]), int(layout["m2_cols"])
+    kk = int(blobs.shape[0])
+    if layout.get("colmajor", False):
+        C = int(layout["C"])
+        st1, st2 = int(layout["st1"]), int(layout["st2"])
+        kw1, kw2 = int(layout["kw1"]), int(layout["kw2"])
+        ks1, ks2 = int(layout["ks1"]), int(layout["ks2"])
+        gu_p = (
+            blobs[:, layout["gu_p_r0"] : layout["gu_p_r0"] + layout["gu_p_nr"], :]
+            .reshape(kk, st1, kw1, C).transpose(2, 3).contiguous().view(torch.uint8).reshape(kk, -1)
+        )
+        gu_s = (
+            blobs[:, layout["gu_s_r0"] : layout["gu_s_r0"] + layout["gu_s_real"], :]
+            .reshape(kk, st1, ks1, C).transpose(2, 3).contiguous().view(torch.uint8).reshape(kk, -1)
+        )
+        dn_p = (
+            blobs[:, layout["dn_p_r0"] : layout["dn_p_r0"] + layout["dn_p_nr"], :]
+            .reshape(kk, st2, kw2, C).transpose(2, 3).contiguous().view(torch.uint8).reshape(kk, -1)
+        )
+        dn_s = (
+            blobs[:, layout["dn_s_r0"] : layout["dn_s_r0"] + layout["dn_s_real"], :]
+            .reshape(kk, st2, ks2, C).transpose(2, 3).contiguous().view(torch.uint8).reshape(kk, -1)
+        )
+        gu = dequant_int4_g64_torch(gu_p, gu_s, m1_r, m1_c)
+        dn = dequant_int4_g64_torch(dn_p, dn_s, m2_r, m2_c)
+        inv_sxd = None
+        if layout.get("with_inv_sxd", False):
+            sxd_flat = (
+                blobs[:, layout["sxd_r0"] : layout["sxd_r0"] + layout["sxd_nr"], :]
+                .contiguous().view(torch.float32).reshape(kk, -1)
+            )
+            inv_sxd = sxd_flat[:, :m2_c]
+        if squeeze_0:
+            return gu[0], dn[0], (inv_sxd[0] if inv_sxd is not None else None)
+        return gu, dn, inv_sxd
+
+    gu = dequant_int4_g64_torch(
+        slice_blob_u8(blobs, layout["gu_p_off"], layout["gu_p_bytes"]),
+        slice_blob_u8(blobs, layout["gu_s_off"], layout["gu_s_bytes"]),
+        m1_r,
+        m1_c,
+    )
+    dn = dequant_int4_g64_torch(
+        slice_blob_u8(blobs, layout["dn_p_off"], layout["dn_p_bytes"]),
+        slice_blob_u8(blobs, layout["dn_s_off"], layout["dn_s_bytes"]),
+        m2_r,
+        m2_c,
+    )
+    inv_sxd = None
+    if layout.get("sxd_bytes", 0) > 0:
+        inv_sxd = slice_blob_u8(blobs, layout["sxd_off"], layout["sxd_bytes"]).view(torch.float32).reshape(kk, m2_c)
+    if squeeze_0:
+        return gu[0], dn[0], (inv_sxd[0] if inv_sxd is not None else None)
+    return gu, dn, inv_sxd
+
+
 def eval_int4_g64_experts_decode(
     hbm_pool: torch.Tensor,
     slot_ids: list[int] | torch.Tensor,
@@ -136,40 +200,39 @@ def eval_int4_g64_experts_decode(
     layout: dict,
     swiglu_limit: float = 0.0,
 ) -> torch.Tensor:
-    """Batched K-expert INT4-g64 SwiGLU evaluation for T=1 decode (single static XLA graph)."""
+    """Batched K-expert INT4-g64 SwiGLU evaluation for T=1 decode (Pallas VMEM or static XLA)."""
     import torch.nn.functional as F
-    from siphon.kernels import eval_int4_g64_experts_decode_fast, is_fast_mode
+    from siphon.kernels import (
+        eval_int4_g64_colmajor_decode_pallas,
+        eval_int4_g64_experts_decode_fast,
+        is_fast_mode,
+    )
 
     if is_fast_mode() and hbm_pool.device.type == "tpu":
-        return eval_int4_g64_experts_decode_fast(
-            hbm_pool, slot_ids, x_b, top_w_f, layout, swiglu_limit=swiglu_limit
-        )
+        if layout.get("colmajor", False):
+            pal = eval_int4_g64_colmajor_decode_pallas(
+                hbm_pool, slot_ids, x_b, top_w_f, layout, activation="silu", swiglu_limit=swiglu_limit
+            )
+            if pal is not None:
+                return pal
+        else:
+            return eval_int4_g64_experts_decode_fast(
+                hbm_pool, slot_ids, x_b, top_w_f, layout, swiglu_limit=swiglu_limit
+            )
 
     if not isinstance(slot_ids, torch.Tensor):
         slot_ids = torch.tensor(slot_ids, dtype=torch.long, device=hbm_pool.device)
-    D, I = int(layout["hidden_size"]), int(layout["inter_size"])
-    blobs = hbm_pool.index_select(0, slot_ids)  # [K, rows, 128]
-    gu = dequant_int4_g64_torch(
-        slice_blob_u8(blobs, layout["gu_p_off"], layout["gu_p_bytes"]),
-        slice_blob_u8(blobs, layout["gu_s_off"], layout["gu_s_bytes"]),
-        2 * I,
-        D,
-    )  # [K, 2*I, D] bf16
+    I = int(layout["inter_size"])
+    blobs = hbm_pool.index_select(0, slot_ids)
+    gu, dn, inv_sxd = dequant_pair_int4_g64_blobs(blobs, layout)
     gu_out = bf16_einsum_f32("kid,d->ki", gu, x_b)  # [K, 2*I]
     g, u = gu_out[:, :I], gu_out[:, I:]
     if swiglu_limit > 0.0:
         g = torch.clamp(g, max=swiglu_limit)
         u = torch.clamp(u, min=-swiglu_limit, max=swiglu_limit)
     act_f = F.silu(g) * u
-    if layout.get("sxd_bytes", 0) > 0:
-        inv_sxd = slice_blob_u8(blobs, layout["sxd_off"], layout["sxd_bytes"]).view(torch.float32).reshape(-1, I)
+    if inv_sxd is not None:
         act_f = act_f * inv_sxd
-    dn = dequant_int4_g64_torch(
-        slice_blob_u8(blobs, layout["dn_p_off"], layout["dn_p_bytes"]),
-        slice_blob_u8(blobs, layout["dn_s_off"], layout["dn_s_bytes"]),
-        D,
-        I,
-    )  # [K, D, I] bf16
     dn_out = bf16_einsum_f32("kdi,ki->kd", dn, act_f)  # [K, D]
     return (top_w_f.unsqueeze(-1) * dn_out).sum(dim=0)
 
@@ -183,9 +246,13 @@ def eval_int4_g64_moe_chunk(
     chunk_k: int,
     swiglu_limit: float = 0.0,
 ) -> torch.Tensor:
-    """Fixed-chunk K-batched INT4-g64 SwiGLU MoE evaluator (static XLA shapes for both prefill & decode)."""
+    """Fixed-chunk K-batched INT4-g64 SwiGLU MoE evaluator (Pallas VMEM or static XLA)."""
     import torch.nn.functional as F
-    from siphon.kernels import eval_int4_g64_moe_ragged, is_fast_mode
+    from siphon.kernels import (
+        eval_int4_g64_colmajor_prefill_pallas,
+        eval_int4_g64_moe_ragged,
+        is_fast_mode,
+    )
 
     T, D = x_moe.shape
     I = int(layout["inter_size"])
@@ -193,20 +260,24 @@ def eval_int4_g64_moe_chunk(
     top_w_f = top_w.to(torch.float32)  # [T, K]
     dev = x_moe.device
 
-    # Use batched single-graph K-expert path for T == 1 decode (auto-sub-batched in fast TPU mode;
-    # in parity mode honor chunk_k > 1 to keep 467B/754B FP32 peak HBM minimal).
     if T == 1 and (chunk_k > 1 or (is_fast_mode() and dev.type == "tpu")):
         return eval_int4_g64_experts_decode(
             hbm_pool, slot_mat[0], x_b_all[0], top_w_f[0], layout, swiglu_limit=swiglu_limit
         ).unsqueeze(0)
 
-    # Fast TPU prefill: use grouped ragged_dot (torch.tpu.ops.ragged_dot / Tokamax)
     if is_fast_mode() and dev.type == "tpu":
-        res = eval_int4_g64_moe_ragged(
-            hbm_pool, x_b_all, slot_mat, top_w_f, layout, swiglu_limit=swiglu_limit
-        )
-        if res is not None:
-            return res
+        if layout.get("colmajor", False):
+            pal_pf = eval_int4_g64_colmajor_prefill_pallas(
+                hbm_pool, x_b_all, slot_mat, top_w_f, layout, activation="silu", swiglu_limit=swiglu_limit
+            )
+            if pal_pf is not None:
+                return pal_pf
+        else:
+            res = eval_int4_g64_moe_ragged(
+                hbm_pool, x_b_all, slot_mat, top_w_f, layout, swiglu_limit=swiglu_limit
+            )
+            if res is not None:
+                return res
 
     by_slot: dict[int, list[tuple[int, int]]] = {}
     for t in range(T):
@@ -226,28 +297,16 @@ def eval_int4_g64_moe_chunk(
         while len(sids) < chunk_k:
             sids.append(sids[0])
         idx_t = torch.tensor(sids, dtype=torch.long, device=dev)
-        blobs = hbm_pool.index_select(0, idx_t)  # [chunk_k, rows, 128]
-        gu = dequant_int4_g64_torch(
-            slice_blob_u8(blobs, layout["gu_p_off"], layout["gu_p_bytes"]),
-            slice_blob_u8(blobs, layout["gu_s_off"], layout["gu_s_bytes"]),
-            2 * I,
-            D,
-        )  # [chunk_k, 2*I, D]
+        blobs = hbm_pool.index_select(0, idx_t)
+        gu, dn, inv_sxd = dequant_pair_int4_g64_blobs(blobs, layout)
         gu_out = bf16_einsum_f32("kid,td->kti", gu, x_b_all)
         g, u = gu_out[..., :I], gu_out[..., I:]
         if swiglu_limit > 0.0:
             g = torch.clamp(g, max=swiglu_limit)
             u = torch.clamp(u, min=-swiglu_limit, max=swiglu_limit)
         act_f = F.silu(g) * u
-        if layout.get("sxd_bytes", 0) > 0:
-            inv_sxd = slice_blob_u8(blobs, layout["sxd_off"], layout["sxd_bytes"]).view(torch.float32).reshape(chunk_k, 1, I)
-            act_f = act_f * inv_sxd
-        dn = dequant_int4_g64_torch(
-            slice_blob_u8(blobs, layout["dn_p_off"], layout["dn_p_bytes"]),
-            slice_blob_u8(blobs, layout["dn_s_off"], layout["dn_s_bytes"]),
-            D,
-            I,
-        )
+        if inv_sxd is not None:
+            act_f = act_f * inv_sxd.unsqueeze(1)
         ye = bf16_einsum_f32("kdi,kti->ktd", dn, act_f)
         w_t = torch.from_numpy(w_np).to(dev)
         out = out + (w_t.unsqueeze(-1) * ye).sum(dim=0)
@@ -331,15 +390,77 @@ def quantize_int4_g64_np(w_f32: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     return np.ascontiguousarray(packed), np.ascontiguousarray(s_u16)
 
 
-def qwen4_expert_layout(hidden_size: int, inter_size: int) -> dict:
-    """Compute exact byte offsets for one INT4-g64 (gate_up [2*I, D], down [D, I]) expert blob."""
-    return pair_int4_g64_layout(2 * inter_size, hidden_size, hidden_size, inter_size)
+def can_use_colmajor_pair(m1_rows: int, m1_cols: int, m2_rows: int, m2_cols: int) -> bool:
+    """Return True if a 2-matrix expert/slab can use zero-padding TPU (8, 128) col-major Pallas layout."""
+    c = math.gcd(m1_rows, m2_rows)
+    return (c >= 128) and (c % 128 == 0) and (m1_cols % 128 == 0) and (m2_cols % 128 == 0)
+
+
+def qwen4_expert_layout(hidden_size: int, inter_size: int, *, colmajor: bool = False) -> dict:
+    """Compute exact byte/row offsets for one INT4-g64 (gate_up [2*I, D], down [D, I]) expert blob."""
+    return pair_int4_g64_layout(2 * inter_size, hidden_size, hidden_size, inter_size, colmajor=colmajor)
 
 
 def pair_int4_g64_layout(
-    m1_rows: int, m1_cols: int, m2_rows: int, m2_cols: int, with_inv_sxd: bool = False
+    m1_rows: int,
+    m1_cols: int,
+    m2_rows: int,
+    m2_cols: int,
+    with_inv_sxd: bool = False,
+    *,
+    colmajor: bool = False,
 ) -> dict:
-    """Generic INT4-g64 2-matrix expert layout (512-byte row aligned for TorchTPU)."""
+    """Generic INT4-g64 2-matrix expert layout (512-byte row-major OR zero-padding TPU col-major)."""
+    if colmajor:
+        C = math.gcd(m1_rows, m2_rows)
+        assert C % 128 == 0 and m1_cols % 128 == 0 and m2_cols % 128 == 0, (
+            f"colmajor INT4-g64 requires gcd(m1_rows, m2_rows)%128==0 and cols%128==0; "
+            f"got ({m1_rows}, {m1_cols}) / ({m2_rows}, {m2_cols})"
+        )
+        while C > 2048 and (C // 2) % 128 == 0:
+            C //= 2
+        st1 = m1_rows // C
+        st2 = m2_rows // C
+        kw1, kw2 = m1_cols // 8, m2_cols // 8
+        ks1, ks2 = m1_cols // 128, m2_cols // 128
+
+        def _pick_tw(kw: int) -> int:
+            for cand in (256, 128, 64, 32, 16):
+                if kw % cand == 0 and cand * C * 4 <= 2 * 1024 * 1024:
+                    return cand
+            for cand in (112, 96, 80, 48, 32, 16):
+                if kw % cand == 0 and cand * C * 4 <= 2 * 1024 * 1024:
+                    return cand
+            return 16
+
+        tw1, tw2 = _pick_tw(kw1), _pick_tw(kw2)
+        r = 0
+        gu_p_r0 = r; gu_p_nr = st1 * kw1; r += align_up(gu_p_nr, 8)
+        gu_s_r0 = r; gu_s_real = st1 * ks1; gu_s_nr = align_up(gu_s_real, 8); r += gu_s_nr
+        dn_p_r0 = r; dn_p_nr = st2 * kw2; r += align_up(dn_p_nr, 8)
+        dn_s_r0 = r; dn_s_real = st2 * ks2; dn_s_nr = align_up(dn_s_real, 8); r += dn_s_nr
+        sxd_r0 = r; sxd_nr = 0
+        if with_inv_sxd:
+            sxd_nr = align_up(math.ceil(m2_cols / C), 8)
+            r += sxd_nr
+        tot_r = align_up(r, 8)
+        return {
+            "colmajor": True,
+            "C": C, "st1": st1, "st2": st2,
+            "kw1": kw1, "kw2": kw2, "ks1": ks1, "ks2": ks2, "tw1": tw1, "tw2": tw2,
+            "gu_p_r0": gu_p_r0, "gu_p_nr": gu_p_nr,
+            "gu_s_r0": gu_s_r0, "gu_s_real": gu_s_real, "gu_s_nr": gu_s_nr,
+            "dn_p_r0": dn_p_r0, "dn_p_nr": dn_p_nr,
+            "dn_s_r0": dn_s_r0, "dn_s_real": dn_s_real, "dn_s_nr": dn_s_nr,
+            "sxd_r0": sxd_r0, "sxd_nr": sxd_nr, "with_inv_sxd": with_inv_sxd,
+            "sxd_bytes": (m2_cols * 4) if with_inv_sxd else 0,
+            "total_bytes": tot_r * C * 4,
+            "slot_shape": (tot_r, C),
+            "m1_rows": m1_rows, "m1_cols": m1_cols,
+            "m2_rows": m2_rows, "m2_cols": m2_cols,
+            "hidden_size": m1_cols, "inter_size": m2_cols,
+        }
+
     gu_p_bytes = m1_rows * (m1_cols // 2)
     gu_s_bytes = m1_rows * (m1_cols // 64) * 2
     dn_p_bytes = m2_rows * (m2_cols // 2)
@@ -355,6 +476,7 @@ def pair_int4_g64_layout(
         off = align_up(off + sxd_bytes, 512)
     rows, cols = slot_shape_for_bytes(off)
     return {
+        "colmajor": False,
         "gu_p_off": gu_p_off,
         "gu_p_bytes": gu_p_bytes,
         "gu_s_off": gu_s_off,
@@ -365,6 +487,7 @@ def pair_int4_g64_layout(
         "dn_s_bytes": dn_s_bytes,
         "sxd_off": sxd_off,
         "sxd_bytes": sxd_bytes,
+        "with_inv_sxd": with_inv_sxd,
         "total_bytes": off,
         "slot_shape": (rows, cols),
         "m1_rows": m1_rows,
@@ -376,21 +499,57 @@ def pair_int4_g64_layout(
     }
 
 
+def pack_pair_int4_g64_prequant(
+    gu_p: np.ndarray,
+    gu_s: np.ndarray,
+    dn_p: np.ndarray,
+    dn_s: np.ndarray,
+    layout: dict,
+    inv_sxd: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Pack pre-quantized INT4-g64 `(gu_p, gu_s, dn_p, dn_s)` into int32 `[slot_rows, slot_cols]`."""
+    slot_rows, slot_cols = layout["slot_shape"]
+    if layout.get("colmajor", False):
+        C, st1, st2 = layout["C"], layout["st1"], layout["st2"]
+        buf = np.zeros((slot_rows, slot_cols), dtype=np.int32)
+        buf[layout["gu_p_r0"] : layout["gu_p_r0"] + layout["gu_p_nr"], :] = (
+            np.ascontiguousarray(gu_p).view(np.int32).reshape(st1, C, layout["kw1"]).transpose(0, 2, 1).reshape(-1, C)
+        )
+        buf[layout["gu_s_r0"] : layout["gu_s_r0"] + layout["gu_s_real"], :] = (
+            np.ascontiguousarray(gu_s).view(np.int32).reshape(st1, C, layout["ks1"]).transpose(0, 2, 1).reshape(-1, C)
+        )
+        buf[layout["dn_p_r0"] : layout["dn_p_r0"] + layout["dn_p_nr"], :] = (
+            np.ascontiguousarray(dn_p).view(np.int32).reshape(st2, C, layout["kw2"]).transpose(0, 2, 1).reshape(-1, C)
+        )
+        buf[layout["dn_s_r0"] : layout["dn_s_r0"] + layout["dn_s_real"], :] = (
+            np.ascontiguousarray(dn_s).view(np.int32).reshape(st2, C, layout["ks2"]).transpose(0, 2, 1).reshape(-1, C)
+        )
+        if inv_sxd is not None and layout.get("with_inv_sxd", False):
+            flat = np.zeros(layout["sxd_nr"] * C, dtype=np.float32)
+            flat[: layout["m2_cols"]] = np.asarray(inv_sxd, dtype=np.float32).reshape(-1)
+            buf[layout["sxd_r0"] : layout["sxd_r0"] + layout["sxd_nr"], :] = flat.view(np.int32).reshape(layout["sxd_nr"], C)
+        return buf
+
+    buf = np.zeros(slot_rows * slot_cols * 4, dtype=np.uint8)
+    buf[layout["gu_p_off"] : layout["gu_p_off"] + layout["gu_p_bytes"]] = np.ascontiguousarray(gu_p).view(np.uint8).reshape(-1)
+    buf[layout["gu_s_off"] : layout["gu_s_off"] + layout["gu_s_bytes"]] = np.ascontiguousarray(gu_s).view(np.uint8).reshape(-1)
+    buf[layout["dn_p_off"] : layout["dn_p_off"] + layout["dn_p_bytes"]] = np.ascontiguousarray(dn_p).view(np.uint8).reshape(-1)
+    buf[layout["dn_s_off"] : layout["dn_s_off"] + layout["dn_s_bytes"]] = np.ascontiguousarray(dn_s).view(np.uint8).reshape(-1)
+    if inv_sxd is not None and layout.get("sxd_bytes", 0) > 0:
+        buf[layout["sxd_off"] : layout["sxd_off"] + layout["sxd_bytes"]] = np.ascontiguousarray(inv_sxd, dtype=np.float32).view(np.uint8).reshape(-1)
+    return buf.view(np.int32).reshape(slot_rows, slot_cols)
+
+
 def pack_qwen4_expert_int4_g64(
     gate_up_f32: np.ndarray,
     down_f32: np.ndarray,
     layout: dict,
+    inv_sxd: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Pack one INT4-g64 expert (gate_up, down) into int32 [slot_rows, 128]."""
+    """Pack one INT4-g64 expert (gate_up, down) into int32 [slot_rows, slot_cols]."""
     gu_p, gu_s = quantize_int4_g64_np(gate_up_f32)
     dn_p, dn_s = quantize_int4_g64_np(down_f32)
-    slot_rows, slot_cols = layout["slot_shape"]
-    buf = np.zeros(slot_rows * slot_cols * 4, dtype=np.uint8)
-    buf[layout["gu_p_off"] : layout["gu_p_off"] + layout["gu_p_bytes"]] = gu_p.reshape(-1)
-    buf[layout["gu_s_off"] : layout["gu_s_off"] + layout["gu_s_bytes"]] = gu_s.view(np.uint8).reshape(-1)
-    buf[layout["dn_p_off"] : layout["dn_p_off"] + layout["dn_p_bytes"]] = dn_p.reshape(-1)
-    buf[layout["dn_s_off"] : layout["dn_s_off"] + layout["dn_s_bytes"]] = dn_s.view(np.uint8).reshape(-1)
-    return buf.view(np.int32).reshape(slot_rows, slot_cols)
+    return pack_pair_int4_g64_prequant(gu_p, gu_s, dn_p, dn_s, layout, inv_sxd=inv_sxd)
 
 
 def pack_qwen4_layer_int4_g64_batch(
@@ -398,7 +557,7 @@ def pack_qwen4_layer_int4_g64_batch(
     down_all: np.ndarray,
     layout: dict,
 ) -> np.ndarray:
-    """Vectorized pack of [E, m1_rows, m1_cols] + [E, m2_rows, m2_cols] -> int32 [E, slot_rows, 128]."""
+    """Vectorized pack of [E, m1_rows, m1_cols] + [E, m2_rows, m2_cols] -> int32 [E, slot_rows, slot_cols]."""
     E = gate_up_all.shape[0]
     slot_rows, slot_cols = layout["slot_shape"]
     slot_bytes = slot_rows * slot_cols * 4
@@ -421,6 +580,23 @@ def pack_qwen4_layer_int4_g64_batch(
 
     gu_p, gu_s = _quant_batch(gate_up_all)
     dn_p, dn_s = _quant_batch(down_all)
+
+    if layout.get("colmajor", False):
+        C, st1, st2 = layout["C"], layout["st1"], layout["st2"]
+        buf = np.zeros((E, slot_rows, slot_cols), dtype=np.int32)
+        buf[:, layout["gu_p_r0"] : layout["gu_p_r0"] + layout["gu_p_nr"], :] = (
+            gu_p.view(np.int32).reshape(E, st1, C, layout["kw1"]).transpose(0, 1, 3, 2).reshape(E, -1, C)
+        )
+        buf[:, layout["gu_s_r0"] : layout["gu_s_r0"] + layout["gu_s_real"], :] = (
+            gu_s.view(np.int32).reshape(E, st1, C, layout["ks1"]).transpose(0, 1, 3, 2).reshape(E, -1, C)
+        )
+        buf[:, layout["dn_p_r0"] : layout["dn_p_r0"] + layout["dn_p_nr"], :] = (
+            dn_p.view(np.int32).reshape(E, st2, C, layout["kw2"]).transpose(0, 1, 3, 2).reshape(E, -1, C)
+        )
+        buf[:, layout["dn_s_r0"] : layout["dn_s_r0"] + layout["dn_s_real"], :] = (
+            dn_s.view(np.int32).reshape(E, st2, C, layout["ks2"]).transpose(0, 1, 3, 2).reshape(E, -1, C)
+        )
+        return buf
 
     buf = np.zeros((E, slot_bytes), dtype=np.uint8)
     buf[:, layout["gu_p_off"] : layout["gu_p_off"] + layout["gu_p_bytes"]] = gu_p.reshape(E, -1)
@@ -806,9 +982,44 @@ def dequant_mxfp8_torch(
 # ---------------------------------------------------------------------------
 
 def pair_mxfp4_layout(
-    m1_rows: int, m1_cols: int, m2_rows: int, m2_cols: int
+    m1_rows: int, m1_cols: int, m2_rows: int, m2_cols: int, *, colmajor: bool = False
 ) -> dict:
-    """Compute exact 512-byte row-aligned byte offsets for one native MXFP4 2-matrix expert blob."""
+    """Compute exact offsets for one native MXFP4 2-matrix expert blob (row-major or TPU col-major)."""
+    if colmajor:
+        C = math.gcd(m1_rows, m2_rows)
+        assert C % 128 == 0 and m1_cols % 128 == 0 and m2_cols % 128 == 0, (
+            f"colmajor MXFP4 requires gcd(m1_rows, m2_rows)%128==0 and cols%128==0; "
+            f"got ({m1_rows}, {m1_cols}) / ({m2_rows}, {m2_cols})"
+        )
+        while C > 2048 and (C // 2) % 128 == 0:
+            C //= 2
+        st1, st2 = m1_rows // C, m2_rows // C
+        kw1, kw2 = m1_cols // 8, m2_cols // 8
+        ks1, ks2 = m1_cols // 128, m2_cols // 128
+
+        def _pick_tw(kw: int) -> int:
+            for cand in (256, 128, 96, 64, 48, 32, 16):
+                if kw % cand == 0 and cand * C * 4 <= 2 * 1024 * 1024:
+                    return cand
+            return 16
+
+        tw1, tw2 = _pick_tw(kw1), _pick_tw(kw2)
+        r = 0
+        w1_p_r0 = r; w1_p_nr = st1 * kw1; r += align_up(w1_p_nr, 8)
+        w1_s_r0 = r; w1_s_real = st1 * ks1; w1_s_nr = align_up(w1_s_real, 8); r += w1_s_nr
+        w2_p_r0 = r; w2_p_nr = st2 * kw2; r += align_up(w2_p_nr, 8)
+        w2_s_r0 = r; w2_s_real = st2 * ks2; w2_s_nr = align_up(w2_s_real, 8); r += w2_s_nr
+        tot_r = align_up(r, 8)
+        return {
+            "colmajor": True, "C": C, "st1": st1, "st2": st2,
+            "kw1": kw1, "kw2": kw2, "ks1": ks1, "ks2": ks2, "tw1": tw1, "tw2": tw2,
+            "w1_p_r0": w1_p_r0, "w1_p_nr": w1_p_nr, "w1_s_r0": w1_s_r0, "w1_s_real": w1_s_real, "w1_s_nr": w1_s_nr,
+            "w2_p_r0": w2_p_r0, "w2_p_nr": w2_p_nr, "w2_s_r0": w2_s_r0, "w2_s_real": w2_s_real, "w2_s_nr": w2_s_nr,
+            "total_bytes": tot_r * C * 4,
+            "slot_shape": (tot_r, C),
+            "m1_rows": m1_rows, "m1_cols": m1_cols, "m2_rows": m2_rows, "m2_cols": m2_cols,
+        }
+
     w1_p_bytes = m1_rows * (m1_cols // 2)
     w1_s_bytes = m1_rows * (m1_cols // 32)
     w2_p_bytes = m2_rows * (m2_cols // 2)
@@ -820,6 +1031,7 @@ def pair_mxfp4_layout(
     w2_s_off = off; off = align_up(off + w2_s_bytes, 512)
     rows, cols = slot_shape_for_bytes(off)
     return {
+        "colmajor": False,
         "w1_p_off": w1_p_off,
         "w1_p_bytes": w1_p_bytes,
         "w1_s_off": w1_s_off,
@@ -844,8 +1056,25 @@ def pack_pair_mxfp4(
     w2_s_u8: np.ndarray,
     layout: dict,
 ) -> np.ndarray:
-    """Pack one native MXFP4 2-matrix expert into int32 [slot_rows, 128]."""
+    """Pack one native MXFP4 2-matrix expert into int32 [slot_rows, slot_cols]."""
     slot_rows, slot_cols = layout["slot_shape"]
+    if layout.get("colmajor", False):
+        C, st1, st2 = layout["C"], layout["st1"], layout["st2"]
+        buf = np.zeros((slot_rows, slot_cols), dtype=np.int32)
+        buf[layout["w1_p_r0"] : layout["w1_p_r0"] + layout["w1_p_nr"], :] = (
+            np.ascontiguousarray(w1_p_u8).view(np.int32).reshape(st1, C, layout["kw1"]).transpose(0, 2, 1).reshape(-1, C)
+        )
+        buf[layout["w1_s_r0"] : layout["w1_s_r0"] + layout["w1_s_real"], :] = (
+            np.ascontiguousarray(w1_s_u8).view(np.int32).reshape(st1, C, layout["ks1"]).transpose(0, 2, 1).reshape(-1, C)
+        )
+        buf[layout["w2_p_r0"] : layout["w2_p_r0"] + layout["w2_p_nr"], :] = (
+            np.ascontiguousarray(w2_p_u8).view(np.int32).reshape(st2, C, layout["kw2"]).transpose(0, 2, 1).reshape(-1, C)
+        )
+        buf[layout["w2_s_r0"] : layout["w2_s_r0"] + layout["w2_s_real"], :] = (
+            np.ascontiguousarray(w2_s_u8).view(np.int32).reshape(st2, C, layout["ks2"]).transpose(0, 2, 1).reshape(-1, C)
+        )
+        return buf
+
     buf = np.zeros(slot_rows * slot_cols * 4, dtype=np.uint8)
     for key_off, arr in (
         ("w1_p_off", w1_p_u8),
@@ -857,6 +1086,51 @@ def pack_pair_mxfp4(
         off = layout[key_off]
         buf[off : off + flat.size] = flat
     return buf.view(np.int32).reshape(slot_rows, slot_cols)
+
+
+def dequant_pair_mxfp4_blobs(blobs: torch.Tensor, layout: dict) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Unpack `[..., slot_rows, slot_cols]` OCP MXFP4 blobs (row-major or col-major) -> `(w1, w2)`."""
+    squeeze_0 = blobs.ndim == 2
+    if squeeze_0:
+        blobs = blobs.unsqueeze(0)
+    m1_r, m1_c = int(layout["m1_rows"]), int(layout["m1_cols"])
+    m2_r, m2_c = int(layout["m2_rows"]), int(layout["m2_cols"])
+    kk = int(blobs.shape[0])
+    if layout.get("colmajor", False):
+        C = int(layout["C"])
+        st1, st2 = int(layout["st1"]), int(layout["st2"])
+        w1_p = (
+            blobs[:, layout["w1_p_r0"] : layout["w1_p_r0"] + layout["w1_p_nr"], :]
+            .reshape(kk, st1, int(layout["kw1"]), C).transpose(2, 3).contiguous().view(torch.uint8).reshape(kk, -1)
+        )
+        w1_s = (
+            blobs[:, layout["w1_s_r0"] : layout["w1_s_r0"] + layout["w1_s_real"], :]
+            .reshape(kk, st1, int(layout["ks1"]), C).transpose(2, 3).contiguous().view(torch.uint8).reshape(kk, -1)
+        )
+        w2_p = (
+            blobs[:, layout["w2_p_r0"] : layout["w2_p_r0"] + layout["w2_p_nr"], :]
+            .reshape(kk, st2, int(layout["kw2"]), C).transpose(2, 3).contiguous().view(torch.uint8).reshape(kk, -1)
+        )
+        w2_s = (
+            blobs[:, layout["w2_s_r0"] : layout["w2_s_r0"] + layout["w2_s_real"], :]
+            .reshape(kk, st2, int(layout["ks2"]), C).transpose(2, 3).contiguous().view(torch.uint8).reshape(kk, -1)
+        )
+        w1 = dequant_mxfp4_torch(w1_p, w1_s, m1_r, m1_c, split_half_nibbles=False)
+        w2 = dequant_mxfp4_torch(w2_p, w2_s, m2_r, m2_c, split_half_nibbles=False)
+    else:
+        w1 = dequant_mxfp4_torch(
+            slice_blob_u8(blobs, layout["w1_p_off"], layout["w1_p_bytes"]),
+            slice_blob_u8(blobs, layout["w1_s_off"], layout["w1_s_bytes"]),
+            m1_r, m1_c, split_half_nibbles=False,
+        )
+        w2 = dequant_mxfp4_torch(
+            slice_blob_u8(blobs, layout["w2_p_off"], layout["w2_p_bytes"]),
+            slice_blob_u8(blobs, layout["w2_s_off"], layout["w2_s_bytes"]),
+            m2_r, m2_c, split_half_nibbles=False,
+        )
+    if squeeze_0:
+        return w1[0], w2[0]
+    return w1, w2
 
 
 def dequant_mxfp4_torch(

@@ -519,14 +519,14 @@ class TpuSyncExpertPool:
 
                     def _load_one(pair: Tuple[int, int]) -> None:
                         ig, h_slot = pair
-                        arr = np.ascontiguousarray(loader(ig), dtype=np.int32)
-                        host_v[h_slot] = arr.reshape(self.slot_rows, self.slot_cols)
+                        arr = np.ascontiguousarray(loader(ig), dtype=np.int32).reshape(self.slot_rows, self.slot_cols)
+                        host_v[h_slot] = self._maybe_tile_for_dma(arr)
 
                     list(self._io_pool.map(_load_one, miss_pairs))
                 else:
                     for ig, h_slot in miss_pairs:
-                        arr = np.ascontiguousarray(self._on_demand_loader(ig), dtype=np.int32)
-                        host_v[h_slot] = arr.reshape(self.slot_rows, self.slot_cols)
+                        arr = np.ascontiguousarray(self._on_demand_loader(ig), dtype=np.int32).reshape(self.slot_rows, self.slot_cols)
+                        host_v[h_slot] = self._maybe_tile_for_dma(arr)
             else:
                 assert self._ssd_fd is not None
                 for ig, h_slot in miss_pairs:

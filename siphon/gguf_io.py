@@ -349,19 +349,15 @@ class GgufModelReader:
     def pack_single_expert_int4_g64(
         self, gate_name: str, up_name: str, down_name: str, expert_idx: int, layout: dict
     ) -> np.ndarray:
-        """Read & pack one expert from 3D GGUF tensors -> int32 [slot_rows, 128] (for on-demand SSD Tier 3)."""
+        """Read & pack one expert from 3D GGUF tensors -> int32 [slot_rows, slot_cols] (for on-demand SSD Tier 3)."""
+        from siphon.quant import pack_pair_int4_g64_prequant
+
         gp, gs = self.get_expert_slice_int4_g64(gate_name, expert_idx)
         up, us = self.get_expert_slice_int4_g64(up_name, expert_idx)
         dp, ds = self.get_expert_slice_int4_g64(down_name, expert_idx)
-        slot_rows, slot_cols = layout["slot_shape"]
-        buf = np.zeros(slot_rows * slot_cols * 4, dtype=np.uint8)
         gu_p = np.concatenate([gp, up], axis=0)
         gu_s = np.concatenate([gs, us], axis=0)
-        buf[layout["gu_p_off"] : layout["gu_p_off"] + layout["gu_p_bytes"]] = gu_p.reshape(-1)
-        buf[layout["gu_s_off"] : layout["gu_s_off"] + layout["gu_s_bytes"]] = gu_s.view(np.uint8).reshape(-1)
-        buf[layout["dn_p_off"] : layout["dn_p_off"] + layout["dn_p_bytes"]] = dp.reshape(-1)
-        buf[layout["dn_s_off"] : layout["dn_s_off"] + layout["dn_s_bytes"]] = ds.view(np.uint8).reshape(-1)
-        return buf.view(np.int32).reshape(slot_rows, slot_cols)
+        return pack_pair_int4_g64_prequant(gu_p, gu_s, dp, ds, layout)
 
     def get_int4_g64(self, name: str) -> Tuple[np.ndarray, np.ndarray]:
         """Read and quantize a 2D GGUF tensor [cols, rows] to INT4-g64 ([rows, cols//2] u8, [rows, cols//64] u16)."""

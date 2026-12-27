@@ -29,8 +29,10 @@ import torch.nn.functional as F
 from siphon.quant import (
     bf16_einsum_f32,
     bf16_matmul_f32,
+    can_use_colmajor_pair,
     eval_int4_g64_moe_chunk,
     int8_linear,
+    pack_pair_int4_g64_prequant,
     pair_int4_g64_layout,
 )
 from siphon.sk_container_io import SkContainerReader, dequant_sk_sxd_to_int4_g64
@@ -197,13 +199,16 @@ class Ling32Cache:
 
     @classmethod
     def create(cls, cfg: Ling32Config, max_ctx: int = 2048, device: Optional[torch.device] = None) -> "Ling32Cache":
+        from siphon.kernels import is_fast_mode
+
         dev = device if device is not None else get_device()
+        kv_dtype = torch.bfloat16 if (is_fast_mode() and dev.type == "tpu") else torch.float32
         C = cfg.n_heads * cfg.head_dim
         kda_q, kda_k, kda_v, kda_s, mla_kv = [], [], [], [], []
         for il in range(cfg.n_layers):
             if cfg.is_mla(il):
                 kda_q.append(None); kda_k.append(None); kda_v.append(None); kda_s.append(None)
-                mla_kv.append(torch.zeros((max_ctx, cfg.kv_lora_rank + cfg.qk_rope_dim), dtype=torch.float32, device=dev))
+                mla_kv.append(torch.zeros((max_ctx, cfg.kv_lora_rank + cfg.qk_rope_dim), dtype=kv_dtype, device=dev))
             else:
                 kda_q.append(torch.zeros((3, C), dtype=torch.float32, device=dev))
                 kda_k.append(torch.zeros((3, C), dtype=torch.float32, device=dev))
@@ -238,6 +243,7 @@ class Ling32Model(nn.Module):
         layers: List[Ling32Layer],
         expert_pool: TpuSyncExpertPool,
         expert_layout: dict,
+        lm_head_cm: Optional[torch.Tensor] = None,
         device: Optional[torch.device] = None,
     ):
         super().__init__()
@@ -247,6 +253,10 @@ class Ling32Model(nn.Module):
         self.register_buffer("embed_scale", embed_scale, persistent=False)
         self.register_buffer("final_norm", final_norm, persistent=False)
         self.lm_head = lm_head
+        if lm_head_cm is not None:
+            self.register_buffer("lm_head_cm", lm_head_cm, persistent=False)
+        else:
+            self.lm_head_cm = None
         self.layers = nn.ModuleList(layers)
         self.expert_pool = expert_pool
         self.expert_layout = expert_layout
@@ -325,7 +335,7 @@ class Ling32Model(nn.Module):
         kv_row = torch.cat([c_kv, k_rope], dim=-1).to(torch.float32)
 
         kv_cache = cache.mla_kv[il]
-        kv_cache[positions] = kv_row
+        kv_cache[positions] = kv_row.to(kv_cache.dtype)
         cap = kv_cache.shape[0]
         c_all = kv_cache[:, :kv_lora]  # [cap, kv_lora] bf16
         kr_all = kv_cache[:, kv_lora:] # [cap, rope] bf16
@@ -367,6 +377,7 @@ class Ling32Model(nn.Module):
         cfg = self.cfg
 
         from siphon.kernels import (
+            eval_int4_g64_colmajor_decode_and_add_pallas,
             is_fast_mode,
             ling32_kda_block_fast,
             ling32_mla_post_fast,
@@ -375,6 +386,7 @@ class Ling32Model(nn.Module):
         )
 
         use_fast = is_fast_mode() and self.device.type == "tpu"
+        use_cm_add = use_fast and bool(self.expert_layout.get("colmajor", False))
         positions = pos_start + torch.arange(T, dtype=torch.long, device=self.device)
 
         x = self.embed_q[ids].to(torch.float32) * self.embed_scale[ids].unsqueeze(-1)
@@ -385,7 +397,7 @@ class Ling32Model(nn.Module):
                 if layer.is_mla:
                     q_abs, q_rope, kv_row, gate_logit = ling32_mla_pre_fast(x, layer, positions, cfg)
                     kv_cache = cache.mla_kv[il]
-                    kv_cache[positions] = kv_row.to(torch.float32)
+                    kv_cache[positions] = kv_row.to(kv_cache.dtype)
                     x = ling32_mla_post_fast(
                         x, q_abs, q_rope, gate_logit, kv_cache, positions, cache.slot_ids, layer, cfg
                     )
@@ -441,37 +453,68 @@ class Ling32Model(nn.Module):
                 # Routed experts via 3-tier TpuSyncExpertPool
                 moe_idx = il - cfg.first_k_dense
                 layer_base = moe_idx * cfg.n_experts
-                top_idx_np = top_idx[:vlen].cpu().numpy()
-                routed_parts = []
-                step_t = max(1, min(vlen, max(1, self.expert_pool.hbm_slots // cfg.top_k)))
-                for t0 in range(0, vlen, step_t):
-                    t1 = min(vlen, t0 + step_t)
-                    flat_gids = [layer_base + int(e) for e in top_idx_np[t0:t1].reshape(-1)]
-                    flat_slots = self.expert_pool.ensure_resident_batch(flat_gids)
-                    slot_mat = [
-                        flat_slots[r * cfg.top_k : (r + 1) * cfg.top_k] for r in range(t1 - t0)
-                    ]
-                    routed_parts.append(
-                        eval_int4_g64_moe_chunk(
-                            self.expert_pool.hbm_pool,
-                            h2[t0:t1],
-                            slot_mat,
-                            top_w[t0:t1],
-                            self.expert_layout,
-                            chunk_k=cfg.top_k,
-                            swiglu_limit=cfg.routed_limit(il),
-                        )
+                if T == 1 and use_cm_add:
+                    e_list = top_idx[0].tolist()
+                    flat_slots = self.expert_pool.ensure_resident_batch([layer_base + int(e) for e in e_list])
+                    x_new = eval_int4_g64_colmajor_decode_and_add_pallas(
+                        self.expert_pool.hbm_pool,
+                        flat_slots,
+                        h2[0],
+                        top_w[0],
+                        x,
+                        sh_out,
+                        self.expert_layout,
+                        swiglu_limit=cfg.routed_limit(il),
                     )
-                routed = routed_parts[0] if len(routed_parts) == 1 else torch.cat(routed_parts, dim=0)
-                if vlen < T:
-                    pad_z = torch.zeros((T - vlen, cfg.hidden_size), dtype=routed.dtype, device=self.device)
-                    routed = torch.cat([routed, pad_z], dim=0)
-                x = x + routed + sh_out
+                    if x_new is not None:
+                        x = x_new
+                    else:
+                        routed = eval_int4_g64_moe_chunk(
+                            self.expert_pool.hbm_pool, h2, [flat_slots], top_w, self.expert_layout,
+                            chunk_k=cfg.top_k, swiglu_limit=cfg.routed_limit(il),
+                        )
+                        x = x + routed + sh_out
+                else:
+                    top_idx_np = top_idx[:vlen].cpu().numpy()
+                    routed_parts = []
+                    step_t = max(1, min(vlen, max(1, self.expert_pool.hbm_slots // cfg.top_k)))
+                    for t0 in range(0, vlen, step_t):
+                        t1 = min(vlen, t0 + step_t)
+                        flat_gids = [layer_base + int(e) for e in top_idx_np[t0:t1].reshape(-1)]
+                        flat_slots = self.expert_pool.ensure_resident_batch(flat_gids)
+                        slot_mat = [
+                            flat_slots[r * cfg.top_k : (r + 1) * cfg.top_k] for r in range(t1 - t0)
+                        ]
+                        routed_parts.append(
+                            eval_int4_g64_moe_chunk(
+                                self.expert_pool.hbm_pool,
+                                h2[t0:t1],
+                                slot_mat,
+                                top_w[t0:t1],
+                                self.expert_layout,
+                                chunk_k=cfg.top_k,
+                                swiglu_limit=cfg.routed_limit(il),
+                            )
+                        )
+                    routed = routed_parts[0] if len(routed_parts) == 1 else torch.cat(routed_parts, dim=0)
+                    if vlen < T:
+                        pad_z = torch.zeros((T - vlen, cfg.hidden_size), dtype=routed.dtype, device=self.device)
+                        routed = torch.cat([routed, pad_z], dim=0)
+                    x = x + routed + sh_out
             record_layer(f"layer.{il:02d}", x)
 
         cache.seq_len += vlen
         x_sel = x[vlen - 1 : vlen] if return_last_only else x[:vlen]
-        return self.lm_head(_rms_norm(x_sel, self.final_norm, cfg.rms_eps))
+        h_fin = _rms_norm(x_sel, self.final_norm, cfg.rms_eps)
+        if use_fast and self.lm_head_cm is not None:
+            from siphon.kernels import pallas_int8_colmajor_gemv_fast
+
+            if int(h_fin.shape[0]) == 1:
+                pal = pallas_int8_colmajor_gemv_fast(h_fin, self.lm_head_cm, self.lm_head.scale, cfg.vocab_size)
+                if pal is not None:
+                    return pal
+            return bf16_matmul_f32(h_fin, self.lm_head_cm[:, : cfg.vocab_size]) * self.lm_head.scale.to(torch.float32)
+        return self.lm_head(h_fin)
 
     @classmethod
     def from_container(
@@ -490,7 +533,14 @@ class Ling32Model(nn.Module):
         reader = SkContainerReader(container_path)
         cfg = Ling32Config.from_manifest(reader.manifest)
 
-        layout = pair_int4_g64_layout(2 * cfg.moe_inter, cfg.hidden_size, cfg.hidden_size, cfg.moe_inter, with_inv_sxd=True)
+        from siphon.kernels import is_fast_mode
+
+        use_cm = is_fast_mode() and dev.type == "tpu" and can_use_colmajor_pair(
+            2 * cfg.moe_inter, cfg.hidden_size, cfg.hidden_size, cfg.moe_inter
+        )
+        layout = pair_int4_g64_layout(
+            2 * cfg.moe_inter, cfg.hidden_size, cfg.hidden_size, cfg.moe_inter, with_inv_sxd=True, colmajor=use_cm
+        )
         slot_rows, slot_cols = layout["slot_shape"]
         slot_bytes = slot_rows * slot_cols * 4
         total_experts = cfg.n_moe * cfg.n_experts
@@ -519,7 +569,27 @@ class Ling32Model(nn.Module):
         emb_q_np, emb_s_np = reader.get_trunk_int8("model.word_embeddings.weight")
         embed_q = torch.from_numpy(emb_q_np).to(device=dev, dtype=torch.int8)
         embed_scale = torch.from_numpy(emb_s_np).to(device=dev, dtype=torch.float32)
-        lm_head = load_lin("lm_head.weight")
+        from siphon.kernels import is_fast_mode, pallas_int8_colmajor_pad_out
+
+        lm_q_np, lm_s_np = reader.get_trunk_int8("lm_head.weight")
+        lm_head_cm = None
+        if is_fast_mode() and dev.type == "tpu" and (cfg.hidden_size % 128 == 0):
+            o_pad = pallas_int8_colmajor_pad_out(cfg.vocab_size)
+            cm_np = np.zeros((cfg.hidden_size, o_pad), dtype=np.int8)
+            cm_np[:, : cfg.vocab_size] = lm_q_np.T
+            lm_head_cm = torch.from_numpy(cm_np).to(device=dev, dtype=torch.int8)
+            del cm_np
+            lm_head = Int8Lin(
+                torch.empty((0, cfg.hidden_size), dtype=torch.int8, device=dev),
+                torch.from_numpy(lm_s_np).to(device=dev, dtype=torch.float32),
+            )
+            del lm_q_np, lm_s_np
+        else:
+            lm_head = Int8Lin(
+                torch.from_numpy(lm_q_np).to(device=dev, dtype=torch.int8),
+                torch.from_numpy(lm_s_np).to(device=dev, dtype=torch.float32),
+            )
+            del lm_q_np, lm_s_np
         final_norm = load_f32("model.norm.weight").reshape(-1)
 
         layers: List[Ling32Layer] = []
@@ -597,13 +667,7 @@ class Ling32Model(nn.Module):
             dn_p, dn_s = dequant_sk_sxd_to_int4_g64(
                 raw_u8[ent.dn_offset :], ent.dn_code_id, D, I, inv_sxd=None, fwht_size=128
             )
-            buf = np.zeros(slot_rows * slot_cols * 4, dtype=np.uint8)
-            buf[layout["gu_p_off"] : layout["gu_p_off"] + layout["gu_p_bytes"]] = gu_p.reshape(-1)
-            buf[layout["gu_s_off"] : layout["gu_s_off"] + layout["gu_s_bytes"]] = gu_s.view(np.uint8).reshape(-1)
-            buf[layout["dn_p_off"] : layout["dn_p_off"] + layout["dn_p_bytes"]] = dn_p.reshape(-1)
-            buf[layout["dn_s_off"] : layout["dn_s_off"] + layout["dn_s_bytes"]] = dn_s.view(np.uint8).reshape(-1)
-            buf[layout["sxd_off"] : layout["sxd_off"] + layout["sxd_bytes"]] = inv_sxd.view(np.uint8).reshape(-1)
-            return buf.view(np.int32).reshape(slot_rows, slot_cols)
+            return pack_pair_int4_g64_prequant(gu_p, gu_s, dn_p, dn_s, layout, inv_sxd=inv_sxd)
 
         pool = TpuSyncExpertPool(
             num_layers=cfg.n_moe,
@@ -612,7 +676,7 @@ class Ling32Model(nn.Module):
             hbm_slots=hbm_slots,
             use_tpu_sync=use_tpu_sync,
             enable_shm=enable_shm,
-            model_uid=f"ling32_{container_path.stem[:20]}",
+            model_uid=f"ling32_{'cm_' if use_cm else ''}{container_path.stem[:20]}",
             on_demand_loader=_load_ling32_expert,
             ssd_loader_workers=8,
             device=dev,
@@ -635,5 +699,6 @@ class Ling32Model(nn.Module):
             layers=layers,
             expert_pool=pool,
             expert_layout=layout,
+            lm_head_cm=lm_head_cm,
             device=dev,
         )

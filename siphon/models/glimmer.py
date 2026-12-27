@@ -26,11 +26,12 @@ from siphon.gguf_io import GgufModelReader
 from siphon.quant import (
     bf16_einsum_f32,
     bf16_matmul_f32,
-    dequant_int4_g64_torch,
+    can_use_colmajor_pair,
+    dequant_pair_int4_g64_blobs,
     fetch_single_blob,
     int8_linear,
+    pack_pair_int4_g64_prequant,
     pair_int4_g64_layout,
-    slice_blob_u8,
 )
 from siphon.parity import record_layer
 from siphon.tpu_sync_pool import TpuSyncExpertPool, get_device, sync_device
@@ -185,12 +186,15 @@ class GlimmerCache:
 
     @classmethod
     def create(cls, cfg: GlimmerConfig, max_ctx: int = 4096, device: Optional[torch.device] = None) -> "GlimmerCache":
+        from siphon.kernels import is_fast_mode
+
         dev = device if device is not None else get_device()
+        kv_dtype = torch.bfloat16 if (is_fast_mode() and dev.type == "tpu") else torch.float32
         kv_k, kv_v = [], []
         for il in range(cfg.num_hidden_layers):
             cap = cfg.sliding_window if cfg.sw_pattern[il] != 0 else max_ctx
-            kv_k.append(torch.zeros((cap, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.float32, device=dev))
-            kv_v.append(torch.zeros((cap, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.float32, device=dev))
+            kv_k.append(torch.zeros((cap, cfg.num_key_value_heads, cfg.head_dim), dtype=kv_dtype, device=dev))
+            kv_v.append(torch.zeros((cap, cfg.num_key_value_heads, cfg.head_dim), dtype=kv_dtype, device=dev))
         return cls(
             max_ctx=max_ctx,
             kv_k=kv_k,
@@ -214,6 +218,7 @@ class GlimmerModel(nn.Module):
         layers: List[GlimmerLayerTrunk],
         expert_pool: TpuSyncExpertPool,
         slice_layout: dict,
+        lm_head_cm: Optional[torch.Tensor] = None,
         device: Optional[torch.device] = None,
     ):
         super().__init__()
@@ -223,6 +228,10 @@ class GlimmerModel(nn.Module):
         self.register_buffer("embed_scale", embed_scale, persistent=False)
         self.register_buffer("output_norm", output_norm, persistent=False)
         self.lm_head = lm_head
+        if lm_head_cm is not None:
+            self.register_buffer("lm_head_cm", lm_head_cm, persistent=False)
+        else:
+            self.lm_head_cm = None
         self.layers = nn.ModuleList(layers)
         self.expert_pool = expert_pool
         self.slice_layout = slice_layout
@@ -297,11 +306,11 @@ class GlimmerModel(nn.Module):
             slot_ids = cache.slot_ids_swa if layer.is_swa else cache.slot_ids_full
             if layer.is_swa:
                 slots = positions % cap
-                k_cache[slots] = k.to(torch.float32)
-                v_cache[slots] = v_raw.to(torch.float32)
+                k_cache[slots] = k.to(k_cache.dtype)
+                v_cache[slots] = v_raw.to(v_cache.dtype)
             else:
-                k_cache[positions] = k.to(torch.float32)
-                v_cache[positions] = v_raw.to(torch.float32)
+                k_cache[positions] = k.to(k_cache.dtype)
+                v_cache[positions] = v_raw.to(v_cache.dtype)
 
             if use_fast_slabs:
                 attn_out = sdpa_gqa_cached_fast(
@@ -360,27 +369,30 @@ class GlimmerModel(nn.Module):
                 ffn_acc = torch.zeros((T, D), dtype=torch.float32, device=self.device)
                 for sid in hbm_slots:
                     blob = fetch_single_blob(self.expert_pool.hbm_pool, sid)
-                    w_gu = dequant_int4_g64_torch(
-                        slice_blob_u8(blob, lay["gu_p_off"], lay["gu_p_bytes"]),
-                        slice_blob_u8(blob, lay["gu_s_off"], lay["gu_s_bytes"]),
-                        2 * slice_i,
-                        D,
-                    )
-                    w_dn = dequant_int4_g64_torch(
-                        slice_blob_u8(blob, lay["dn_p_off"], lay["dn_p_bytes"]),
-                        slice_blob_u8(blob, lay["dn_s_off"], lay["dn_s_bytes"]),
-                        D,
-                        slice_i,
-                    )
+                    w_gu, w_dn, _ = dequant_pair_int4_g64_blobs(blob, lay)
                     gu = bf16_matmul_f32(h_ffn, w_gu.t())  # [T, 2*slice_i]
                     act = F.silu(gu[:, :slice_i]) * gu[:, slice_i:]
                     ffn_acc = ffn_acc + bf16_matmul_f32(act, w_dn.t())
+                    del blob, w_gu, w_dn, gu, act
+                if self.device.type == "tpu":
+                    sync_device(self.device)
                 res = res + _rms_norm(ffn_acc, layer.post_ffw_norm, cfg.post_norm_eps)
             record_layer(f"layer.{il:02d}", res)
 
         cache.seq_len += vlen
         res_sel = res[vlen - 1 : vlen] if return_last_only else res[:vlen]
-        logits = self.lm_head(_rms_norm(res_sel, self.output_norm, cfg.rms_eps)) * cfg.logit_scale
+        h_fin = _rms_norm(res_sel, self.output_norm, cfg.rms_eps)
+        if use_fast_slabs and self.lm_head_cm is not None:
+            from siphon.kernels import pallas_int8_colmajor_gemv_fast
+
+            if int(h_fin.shape[0]) == 1:
+                pal = pallas_int8_colmajor_gemv_fast(h_fin, self.lm_head_cm, self.lm_head.scale, cfg.vocab_size)
+                raw_logits = pal if pal is not None else (bf16_matmul_f32(h_fin, self.lm_head_cm[:, : cfg.vocab_size]) * self.lm_head.scale.to(torch.float32))
+            else:
+                raw_logits = bf16_matmul_f32(h_fin, self.lm_head_cm[:, : cfg.vocab_size]) * self.lm_head.scale.to(torch.float32)
+        else:
+            raw_logits = self.lm_head(h_fin)
+        logits = raw_logits * cfg.logit_scale
         if cfg.logit_softcap > 0.0:
             logits = cfg.logit_softcap * torch.tanh(logits / cfg.logit_softcap)
         return logits
@@ -400,8 +412,11 @@ class GlimmerModel(nn.Module):
         dev = device if device is not None else get_device(prefer_tpu=use_tpu_sync)
         reader = GgufModelReader(gguf_path)
         cfg = GlimmerConfig.from_gguf(reader)
+        from siphon.kernels import is_fast_mode
+
         slice_i = cfg.intermediate_size // cfg.ffn_slices
-        layout = pair_int4_g64_layout(2 * slice_i, cfg.hidden_size, cfg.hidden_size, slice_i)
+        use_cm = is_fast_mode() and dev.type == "tpu" and can_use_colmajor_pair(2 * slice_i, cfg.hidden_size, cfg.hidden_size, slice_i)
+        layout = pair_int4_g64_layout(2 * slice_i, cfg.hidden_size, cfg.hidden_size, slice_i, colmajor=use_cm)
         slot_rows, slot_cols = layout["slot_shape"]
         slot_bytes = slot_rows * slot_cols * 4
         total_slots = cfg.num_hidden_layers * cfg.ffn_slices
@@ -426,7 +441,28 @@ class GlimmerModel(nn.Module):
         embed_q = torch.from_numpy(emb_q).to(device=dev, dtype=torch.int8)
         embed_scale = torch.from_numpy(emb_s).to(device=dev, dtype=torch.float32)
         output_norm = load_f32("output_norm.weight")
-        lm_head = load_i8("output.weight" if reader.has_tensor("output.weight") else "token_embd.weight")
+        lm_name = "output.weight" if reader.has_tensor("output.weight") else "token_embd.weight"
+        lm_q_np, lm_s_np = reader.get_int8(lm_name)
+        from siphon.kernels import is_fast_mode, pallas_int8_colmajor_pad_out
+
+        lm_head_cm = None
+        if is_fast_mode() and dev.type == "tpu" and (cfg.hidden_size % 128 == 0):
+            o_pad = pallas_int8_colmajor_pad_out(cfg.vocab_size)
+            cm_np = np.zeros((cfg.hidden_size, o_pad), dtype=np.int8)
+            cm_np[:, : cfg.vocab_size] = lm_q_np.T
+            lm_head_cm = torch.from_numpy(cm_np).to(device=dev, dtype=torch.int8)
+            del cm_np
+            lm_head = _Int8Linear(
+                torch.empty((0, cfg.hidden_size), dtype=torch.int8, device=dev),
+                torch.from_numpy(lm_s_np).to(device=dev, dtype=torch.float32),
+            )
+            del lm_q_np, lm_s_np
+        else:
+            lm_head = _Int8Linear(
+                torch.from_numpy(lm_q_np).to(device=dev, dtype=torch.int8),
+                torch.from_numpy(lm_s_np).to(device=dev, dtype=torch.float32),
+            )
+            del lm_q_np, lm_s_np
 
         layers: List[GlimmerLayerTrunk] = []
         for il in range(cfg.num_hidden_layers):
@@ -450,7 +486,8 @@ class GlimmerModel(nn.Module):
             if (il + 1) % 13 == 0:
                 print(f"[siphon/torch]   loaded Glimmer attention layer {il+1}/{cfg.num_hidden_layers}", flush=True)
 
-        slab_path = Path(cache_dir) / "glimmer_ffn.slab" if cache_dir else None
+        slab_name = "glimmer_ffn_cm.slab" if use_cm else "glimmer_ffn.slab"
+        slab_path = Path(cache_dir) / slab_name if cache_dir else None
         pool = TpuSyncExpertPool(
             num_layers=cfg.num_hidden_layers,
             num_experts_per_layer=cfg.ffn_slices,
@@ -458,6 +495,7 @@ class GlimmerModel(nn.Module):
             hbm_slots=hbm_slots,
             use_tpu_sync=use_tpu_sync,
             enable_shm=enable_shm,
+            model_uid=f"glimmer_{'cm_' if use_cm else ''}{Path(gguf_path).stem[:20]}",
             ssd_slab_path=slab_path,
             eviction_policy="mru",
             device=dev,
@@ -471,20 +509,17 @@ class GlimmerModel(nn.Module):
                 g_f32 = reader.get_f32(f"{p}.ffn_gate.weight")  # [I, D]
                 u_f32 = reader.get_f32(f"{p}.ffn_up.weight")    # [I, D]
                 d_f32 = reader.get_f32(f"{p}.ffn_down.weight")  # [D, I]
-                packed_layer = np.zeros((cfg.ffn_slices, slot_bytes), dtype=np.uint8)
+                packed_layer = np.empty((cfg.ffn_slices, slot_rows, slot_cols), dtype=np.int32)
                 for s_idx in range(cfg.ffn_slices):
                     i0, i1 = s_idx * slice_i, (s_idx + 1) * slice_i
                     gu_s = np.concatenate([g_f32[i0:i1], u_f32[i0:i1]], axis=0)
                     dn_s = np.ascontiguousarray(d_f32[:, i0:i1])
                     gp, gs = quantize_int4_g64_np(gu_s)
                     dp, ds = quantize_int4_g64_np(dn_s)
-                    packed_layer[s_idx, layout["gu_p_off"] : layout["gu_p_off"] + layout["gu_p_bytes"]] = gp.reshape(-1)
-                    packed_layer[s_idx, layout["gu_s_off"] : layout["gu_s_off"] + layout["gu_s_bytes"]] = gs.view(np.uint8).reshape(-1)
-                    packed_layer[s_idx, layout["dn_p_off"] : layout["dn_p_off"] + layout["dn_p_bytes"]] = dp.reshape(-1)
-                    packed_layer[s_idx, layout["dn_s_off"] : layout["dn_s_off"] + layout["dn_s_bytes"]] = ds.view(np.uint8).reshape(-1)
+                    packed_layer[s_idx] = pack_pair_int4_g64_prequant(gp, gs, dp, ds, layout)
                 pool.populate_batch(
                     [pool.global_id(il, s_idx) for s_idx in range(cfg.ffn_slices)],
-                    packed_layer.view(np.int32).reshape(cfg.ffn_slices, slot_rows, slot_cols),
+                    packed_layer,
                 )
                 del g_f32, u_f32, d_f32, packed_layer
                 if (il + 1) % 13 == 0 or il == cfg.num_hidden_layers - 1:
@@ -503,5 +538,6 @@ class GlimmerModel(nn.Module):
             layers=layers,
             expert_pool=pool,
             slice_layout=layout,
+            lm_head_cm=lm_head_cm,
             device=dev,
         )

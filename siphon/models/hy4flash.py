@@ -28,8 +28,10 @@ import torch.nn.functional as F
 from siphon.quant import (
     bf16_einsum_f32,
     bf16_matmul_f32,
+    can_use_colmajor_pair,
     eval_int4_g64_moe_chunk,
     int8_linear,
+    pack_pair_int4_g64_prequant,
     pair_int4_g64_layout,
 )
 from siphon.sk_container_io import SkContainerReader, dequant_sk_to_int4_g64
@@ -261,11 +263,14 @@ class Hy4Cache:
 
     @classmethod
     def create(cls, cfg: Hy4Config, max_ctx: int = 2048, device: Optional[torch.device] = None) -> "Hy4Cache":
+        from siphon.kernels import is_fast_mode
+
         dev = device if device is not None else get_device()
+        kv_dtype = torch.bfloat16 if (is_fast_mode() and dev.type == "tpu") else torch.float32
         kv_list = []
         for il in range(cfg.n_layers):
             cap = cfg.window if cfg.is_swa[il] else max_ctx
-            kv_list.append(torch.zeros((cap, cfg.kv_lora + cfg.qk_rope), dtype=torch.float32, device=dev))
+            kv_list.append(torch.zeros((cap, cfg.kv_lora + cfg.qk_rope), dtype=kv_dtype, device=dev))
         return cls(
             max_ctx=max_ctx,
             mla_kv=kv_list,
@@ -293,6 +298,7 @@ class Hy4FlashModel(nn.Module):
         expert_pool: TpuSyncExpertPool,
         expert_layout: dict,
         engram_table: Hy4EngramTable,
+        lm_head_cm: Optional[torch.Tensor] = None,
         device: Optional[torch.device] = None,
     ):
         super().__init__()
@@ -305,6 +311,10 @@ class Hy4FlashModel(nn.Module):
         self.register_buffer("hc_head_base", hc_head_base, persistent=False)
         self.register_buffer("final_norm", final_norm, persistent=False)
         self.lm_head = lm_head
+        if lm_head_cm is not None:
+            self.register_buffer("lm_head_cm", lm_head_cm, persistent=False)
+        else:
+            self.lm_head_cm = None
         self.layers = nn.ModuleList(layers)
         self.expert_pool = expert_pool
         self.expert_layout = expert_layout
@@ -377,12 +387,12 @@ class Hy4FlashModel(nn.Module):
         cap = kv_cache.shape[0]
         slot_ids = cache.slot_ids_swa if layer.is_swa else cache.slot_ids_full
         if layer.is_swa:
-            kv_cache[positions % cap] = kv_row
+            kv_cache[positions % cap] = kv_row.to(kv_cache.dtype)
             dist = (positions.unsqueeze(1) - slot_ids.unsqueeze(0)) % cap
             key_pos = positions.unsqueeze(1) - dist
             mask = (key_pos >= 0) & (dist < cap)
         else:
-            kv_cache[positions] = kv_row
+            kv_cache[positions] = kv_row.to(kv_cache.dtype)
             mask = slot_ids.unsqueeze(0) <= positions.unsqueeze(1)
 
         c_all = kv_cache[:, : cfg.kv_lora]
@@ -448,10 +458,10 @@ class Hy4FlashModel(nn.Module):
                 kv_cache = cache.mla_kv[il]
                 cap = kv_cache.shape[0]
                 if layer.is_swa:
-                    kv_cache[positions % cap] = kv_row.to(torch.float32)
+                    kv_cache[positions % cap] = kv_row.to(kv_cache.dtype)
                     slot_ids = cache.slot_ids_swa
                 else:
-                    kv_cache[positions] = kv_row.to(torch.float32)
+                    kv_cache[positions] = kv_row.to(kv_cache.dtype)
                     slot_ids = cache.slot_ids_full
                 x = hy4_attn_post_fast(x, post_a, q_abs, q_rope, gate, kv_cache, positions, slot_ids, layer, cfg)
             else:
@@ -536,6 +546,14 @@ class Hy4FlashModel(nn.Module):
         pre = torch.sigmoid(mix * self.hc_head_scale[0] + self.hc_head_base.unsqueeze(0)) + cfg.hc_eps
         hh = (pre.unsqueeze(-1) * x_sel).sum(dim=1)
         hf = _rms_norm(hh, self.final_norm, cfg.rms_eps)
+        if use_fast and self.lm_head_cm is not None:
+            from siphon.kernels import pallas_int8_colmajor_gemv_fast
+
+            if int(hf.shape[0]) == 1:
+                pal = pallas_int8_colmajor_gemv_fast(hf, self.lm_head_cm, self.lm_head.scale, cfg.vocab_size)
+                if pal is not None:
+                    return pal
+            return bf16_matmul_f32(hf, self.lm_head_cm[:, : cfg.vocab_size]) * self.lm_head.scale.to(torch.float32)
         return self.lm_head(hf)
 
     @classmethod
@@ -565,8 +583,11 @@ class Hy4FlashModel(nn.Module):
         else:
             engram_path = Path(engram_path)
 
+        from siphon.kernels import is_fast_mode
+
         L = cfg.latent_dim
-        layout = pair_int4_g64_layout(2 * L, L, L, L, with_inv_sxd=True)
+        use_cm = is_fast_mode() and dev.type == "tpu" and can_use_colmajor_pair(2 * L, L, L, L)
+        layout = pair_int4_g64_layout(2 * L, L, L, L, with_inv_sxd=True, colmajor=use_cm)
         slot_rows, slot_cols = layout["slot_shape"]
         slot_bytes = slot_rows * slot_cols * 4
         n_moe = cfg.n_layers - 1
@@ -593,7 +614,27 @@ class Hy4FlashModel(nn.Module):
         emb_q_np, emb_s_np = reader.get_trunk_int8("model.embed_tokens.weight")
         embed_q = torch.from_numpy(emb_q_np).to(device=dev, dtype=torch.int8)
         embed_scale = torch.from_numpy(emb_s_np).to(device=dev, dtype=torch.float32)
-        lm_head = load_lin("lm_head.weight")
+        from siphon.kernels import is_fast_mode, pallas_int8_colmajor_pad_out
+
+        lm_q_np, lm_s_np = reader.get_trunk_int8("lm_head.weight")
+        lm_head_cm = None
+        if is_fast_mode() and dev.type == "tpu" and (cfg.hidden_size % 128 == 0):
+            o_pad = pallas_int8_colmajor_pad_out(cfg.vocab_size)
+            cm_np = np.zeros((cfg.hidden_size, o_pad), dtype=np.int8)
+            cm_np[:, : cfg.vocab_size] = lm_q_np.T
+            lm_head_cm = torch.from_numpy(cm_np).to(device=dev, dtype=torch.int8)
+            del cm_np
+            lm_head = Int8Lin(
+                torch.empty((0, cfg.hidden_size), dtype=torch.int8, device=dev),
+                torch.from_numpy(lm_s_np).to(device=dev, dtype=torch.float32),
+            )
+            del lm_q_np, lm_s_np
+        else:
+            lm_head = Int8Lin(
+                torch.from_numpy(lm_q_np).to(device=dev, dtype=torch.int8),
+                torch.from_numpy(lm_s_np).to(device=dev, dtype=torch.float32),
+            )
+            del lm_q_np, lm_s_np
         hc_head_fn = load_f32("model.hc_head.hc_head_fn").reshape(cfg.hc, cfg.hc * cfg.hidden_size)
         hc_head_scale = load_f32("model.hc_head.hc_head_scale").reshape(-1)
         hc_head_base = load_f32("model.hc_head.hc_head_base").reshape(-1)
@@ -682,13 +723,7 @@ class Hy4FlashModel(nn.Module):
             inv_sq = (1.0 / np.where(np.abs(sq) > 1e-12, sq, 1.0)).astype(np.float32)
             gu_p, gu_s = dequant_sk_to_int4_g64(raw_u8[2 * L : ent.dn_offset], ent.gu_code_id, 2 * L, L, False)
             dn_p, dn_s = dequant_sk_to_int4_g64(raw_u8[ent.dn_offset :], ent.dn_code_id, L, L, False)
-            buf = np.zeros(slot_rows * slot_cols * 4, dtype=np.uint8)
-            buf[layout["gu_p_off"] : layout["gu_p_off"] + layout["gu_p_bytes"]] = gu_p.reshape(-1)
-            buf[layout["gu_s_off"] : layout["gu_s_off"] + layout["gu_s_bytes"]] = gu_s.view(np.uint8).reshape(-1)
-            buf[layout["dn_p_off"] : layout["dn_p_off"] + layout["dn_p_bytes"]] = dn_p.reshape(-1)
-            buf[layout["dn_s_off"] : layout["dn_s_off"] + layout["dn_s_bytes"]] = dn_s.view(np.uint8).reshape(-1)
-            buf[layout["sxd_off"] : layout["sxd_off"] + layout["sxd_bytes"]] = inv_sq.view(np.uint8).reshape(-1)
-            return buf.view(np.int32).reshape(slot_rows, slot_cols)
+            return pack_pair_int4_g64_prequant(gu_p, gu_s, dn_p, dn_s, layout, inv_sxd=inv_sq)
 
         pool = TpuSyncExpertPool(
             num_layers=n_moe,
@@ -697,7 +732,7 @@ class Hy4FlashModel(nn.Module):
             hbm_slots=hbm_slots,
             use_tpu_sync=use_tpu_sync,
             enable_shm=enable_shm,
-            model_uid=f"hy4_{container_path.stem[:20]}",
+            model_uid=f"hy4_{'cm_' if use_cm else ''}{container_path.stem[:20]}",
             on_demand_loader=_load_hy4_expert,
             ssd_loader_workers=8,
             device=dev,
@@ -725,5 +760,6 @@ class Hy4FlashModel(nn.Module):
             expert_pool=pool,
             expert_layout=layout,
             engram_table=engram_table,
+            lm_head_cm=lm_head_cm,
             device=dev,
         )
