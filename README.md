@@ -2,7 +2,7 @@
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/windmaple/Siphon/blob/main/notebooks/siphon_colab_tpu_v5e.ipynb)
 
-Tiered Mixture-of-Experts (MoE) and dense-slab inference engine for Cloud TPU powered by **TorchTPU (`torch_tpu`)**, **[google/tpu-sync](https://github.com/google/tpu-sync)** (`tpu-sync-torch`), and **[TPU Agent Suite](https://github.com/google-pytorch/tpu-agent-suite)**.
+Tiered Mixture-of-Experts (MoE) and dense-slab inference engine for Cloud TPU powered by **[TorchTPU](https://github.com/google-pytorch/torch_tpu)** (`torch_tpu`), **[google/tpu-sync](https://github.com/google/tpu-sync)** (`tpu-sync-torch`), and **[TPU Agent Suite](https://github.com/google-pytorch/tpu-agent-suite)**.
 
 Siphon runs 26B-35B sparse MoE and dense models on a single 16 GiB Cloud TPU `v5e-1` chip by combining three storage tiers:
 
@@ -36,6 +36,22 @@ Measured on a single 16 GiB Cloud TPU `v5e-1` (`v5litepod-1`) across five verifi
 | 5 | **Lock-free `R=3` slab-granularity ring-buffered DMA** | 118.1 tok/s | **12.53 tok/s** | Minimum-scratch ring buffer (`buf_k=1, R=3`: 3 scratch slabs vs 12 whole-layer slots), eliminates per-layer `sync_device()` pipeline stalls, `328/360` pinned slabs (`91.1%` HBM hit, 32 streamed slabs/token, `18.5 GB/s` effective H2D) |
 
 End-to-end, these optimizations deliver **~85x** faster prefill and **~84x** faster decode over the baseline, approaching the measured 0-DMA 60-layer TPU compute ceiling of **19.58 tok/s** (`51.08 ms/tok`).
+
+```mermaid
+xychart-beta
+    title "Gemma-4-31B-it prefill progress on TPU v5e-1 (tok/s)"
+    x-axis ["1. Baseline", "2. Compile+BF16", "3. Pallas FFN", "4. XOR+INT8 KV", "5. R=3 Ring DMA"]
+    y-axis "Tokens / sec" 0 --> 160
+    bar [1.39, 79.52, 95.3, 141.6, 118.1]
+```
+
+```mermaid
+xychart-beta
+    title "Gemma-4-31B-it decode progress on TPU v5e-1 (tok/s)"
+    x-axis ["1. Baseline", "2. Compile+BF16", "3. Pallas FFN", "4. XOR+INT8 KV", "5. R=3 Ring DMA"]
+    y-axis "Tokens / sec" 0 --> 15
+    bar [0.15, 1.59, 5.04, 9.10, 12.53]
+```
 
 ## Supported models (6 verified)
 
