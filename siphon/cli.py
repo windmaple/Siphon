@@ -309,7 +309,7 @@ def main(argv: list[str] | None = None) -> None:
         default="full",
         help="Workflow stage to run (default: full isolated CPU ref vs TPU cand + compare)",
     )
-    p_par.add_argument("--model-dir", default=None, help="Path to HF/GGUF/S_K model checkpoint")
+    p_par.add_argument("--model-dir", default=None, help="Path to HF or GGUF model checkpoint")
     p_par.add_argument("--work-dir", default=None, help="Working directory for probe and capture artifacts")
     p_par.add_argument("--probe-dir", default=None, help="Directory containing probe.{json,safetensors}")
     p_par.add_argument("--out-prefix", default=None, help="Output file prefix for --mode capture")

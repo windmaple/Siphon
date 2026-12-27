@@ -1,8 +1,7 @@
 """Fast multi-shard GGUF reader + 24-core OpenMP native dequantizer for Siphon.
 
 Supports all 24 GGML quant codecs (F32, F16, BF16, Q4_0..Q8_0, Q2_K..Q6_K,
-IQ1_S..IQ4_XS, MXFP4, NVFP4, Q2_0) via a tiny auto-compiled C++20 OpenMP bridge,
-plus direct `os.pread` row slicing for 27-103 GiB SSD-resident PLE / Engram tables.
+IQ1_S..IQ4_XS, MXFP4, NVFP4, Q2_0) via a tiny auto-compiled C++20 OpenMP bridge.
 """
 
 from __future__ import annotations
@@ -72,24 +71,20 @@ def get_dequant_lib() -> ctypes.CDLL:
     csrc_dir = Path(__file__).parent / "csrc"
     cpp_path = csrc_dir / "dequant_bridge.cpp"
     hdr_path = csrc_dir / "glimmer_host_dequant.hpp"
-    sk_cpp_path = csrc_dir / "sk_codecs.cpp"
     so_path = csrc_dir / "libsiphon_dequant.so"
 
     need_build = (
         (not so_path.exists())
         or (cpp_path.stat().st_mtime > so_path.stat().st_mtime)
         or (hdr_path.exists() and hdr_path.stat().st_mtime > so_path.stat().st_mtime)
-        or (sk_cpp_path.exists() and sk_cpp_path.stat().st_mtime > so_path.stat().st_mtime)
     )
     if need_build:
         cmd = [
             "g++", "-O3", "-std=c++20", "-shared", "-fPIC", "-fopenmp",
             f"-I{csrc_dir}",
             str(cpp_path),
+            "-o", str(so_path),
         ]
-        if sk_cpp_path.exists():
-            cmd.append(str(sk_cpp_path))
-        cmd.extend(["-o", str(so_path)])
         if os.uname().sysname == "Linux":
             cmd.insert(2, "-march=native")
         subprocess.run(cmd, check=True)
@@ -109,26 +104,6 @@ def get_dequant_lib() -> ctypes.CDLL:
         ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int
     ]
     lib.siphon_dequant_rows_to_int4_g64.restype = ctypes.c_int
-
-    if hasattr(lib, "siphon_dequant_sk_rows_f32"):
-        lib.siphon_dequant_sk_rows_f32.argtypes = [
-            ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int
-        ]
-        lib.siphon_dequant_sk_rows_f32.restype = ctypes.c_int
-        lib.siphon_dequant_sk_rows_to_int8.argtypes = [
-            ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int
-        ]
-        lib.siphon_dequant_sk_rows_to_int8.restype = ctypes.c_int
-        lib.siphon_dequant_sk_rows_to_int4_g64.argtypes = [
-            ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int
-        ]
-        lib.siphon_dequant_sk_rows_to_int4_g64.restype = ctypes.c_int
-        if hasattr(lib, "siphon_dequant_sk_rows_sxd_int4_g64"):
-            lib.siphon_dequant_sk_rows_sxd_int4_g64.argtypes = [
-                ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                ctypes.c_int, ctypes.c_int, ctypes.c_int,
-            ]
-            lib.siphon_dequant_sk_rows_sxd_int4_g64.restype = ctypes.c_int
 
     _DEQUANT_LIB = lib
     return lib

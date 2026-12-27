@@ -120,16 +120,11 @@ def probe_digest(manifest_without_hash: Dict[str, Any], safetensors_path: Path) 
 
 def _load_tokenizer_and_type_lightweight(model_dir: Path) -> Tuple[Any, str]:
     """Load only the tokenizer and model_type without loading checkpoint weights."""
-    from tokenizers import Tokenizer
-
     from siphon.engine import load_tokenizer
     from siphon.gguf_io import GgufModelReader, build_tokenizer_from_gguf
-    from siphon.models.nemochonk import TekkenTokenizer
-    from siphon.sk_container_io import SkContainerReader
 
     is_gguf = (model_dir.is_file() and model_dir.suffix == ".gguf") or (
         model_dir.is_dir()
-        and not (model_dir / "params.json").exists()
         and not bool(list(model_dir.glob("*.safetensors")))
         and bool(list(model_dir.glob("*.gguf")))
     )
@@ -148,36 +143,14 @@ def _load_tokenizer_and_type_lightweight(model_dir: Path) -> Tuple[Any, str]:
             arch = "gemma4"
         return tok, arch
 
-    if model_dir.is_file() and SkContainerReader.is_container(model_dir):
-        s_probe = SkContainerReader(model_dir)
-        s_arch = s_probe.arch
-        tok_json_str = s_probe.manifest.get("tokenizer_json", "")
-        s_probe.close()
-        if tok_json_str:
-            tok = Tokenizer.from_str(tok_json_str)
-            if hasattr(tok, "compile") and not hasattr(tok, "encode"):
-                tok = tok.compile()
-        else:
-            tok = load_tokenizer(model_dir.parent)
-        if "bailing" in s_arch or "ling" in s_arch:
-            return tok, "bailing_moe_v3_vl"
-        if "hy_v4" in s_arch or "hy4" in s_arch:
-            return tok, "hy_v4_flash"
-        return tok, s_arch
-
     cfg_path = model_dir / "config.json"
     if cfg_path.exists():
         raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         model_type = raw_cfg.get("model_type", "")
-    elif (model_dir / "params.json").exists():
-        model_type = "nemochonk"
     else:
         raise FileNotFoundError(f"Cannot detect model type from {model_dir}")
 
-    if model_type == "nemochonk" and (model_dir / "tekken.json").exists():
-        tok = TekkenTokenizer(model_dir / "tekken.json")
-    else:
-        tok = load_tokenizer(model_dir)
+    tok = load_tokenizer(model_dir)
     return tok, model_type
 
 

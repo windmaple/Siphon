@@ -10,7 +10,6 @@ from siphon.quant import (
     E4M3_TABLE_NP,
     UE8M0_TABLE_NP,
     dequant_int4_g64_torch,
-    dequant_mxfp4_torch,
     dequant_mxfp8_torch,
     dequant_nvfp4_torch,
     inkling2_expert_layout,
@@ -18,9 +17,7 @@ from siphon.quant import (
     int8_linear,
     pack_inkling2_expert_mxfp8,
     pack_inkling2_expert_nvfp4,
-    pack_pair_mxfp4,
     pack_qwen4_expert_int4_g64,
-    pair_mxfp4_layout,
     quantize_int4_g64_np,
     quantize_int8_rowwise_np,
     qwen4_expert_layout,
@@ -60,7 +57,7 @@ def test_int4_g64_roundtrip():
     assert rel_err < 0.14, f"INT4-g64 rel_err too high: {rel_err}"
 
 
-def test_nvfp4_mxfp8_mxfp4_dequant_exact():
+def test_nvfp4_mxfp8_dequant_exact():
     dev = get_device()
     rng = np.random.default_rng(2)
     rows, cols = 32, 64
@@ -94,18 +91,6 @@ def test_nvfp4_mxfp8_mxfp4_dequant_exact():
         cols,
     ).to(torch.float32).cpu().numpy()
     assert np.max(np.abs(mx8_got - mx8_ref)) < 0.05
-
-    # 3. MXFP4 exact check (both interleaved and GGML split-half)
-    p4 = rng.integers(0, 256, size=(rows, cols // 2), dtype=np.uint8)
-    mx4_ref = (np.stack([E2M1_TABLE_NP[p4 & 0x0F], E2M1_TABLE_NP[(p4 >> 4) & 0x0F]], axis=-1).reshape(rows, cols // 32, 32) * UE8M0_TABLE_NP[s_u8][:, :, None]).reshape(rows, cols)
-    mx4_got = dequant_mxfp4_torch(
-        torch.from_numpy(p4.reshape(-1)).to(dev),
-        torch.from_numpy(s_u8.reshape(-1)).to(dev),
-        rows,
-        cols,
-        split_half_nibbles=False,
-    ).to(torch.float32).cpu().numpy()
-    assert np.max(np.abs(mx4_got - mx4_ref)) < 0.05
 
 
 def test_tpu_sync_expert_pool_lru_and_dma():

@@ -15,13 +15,9 @@ from tokenizers import Tokenizer
 from siphon.gguf_io import GgufModelReader, build_tokenizer_from_gguf
 from siphon.models.gemma4 import Gemma4Model
 from siphon.models.glimmer import GlimmerModel
-from siphon.models.hy4flash import Hy4FlashModel
 from siphon.models.inkling2 import Inkling2Model
-from siphon.models.ling32 import Ling32Model
-from siphon.models.nemochonk import NemoChonkModel, TekkenTokenizer
 from siphon.models.qwen36 import Qwen36Model
 from siphon.models.qwen4 import Qwen4Model
-from siphon.sk_container_io import SkContainerReader
 from siphon.tpu_sync_pool import get_device, sync_device
 
 
@@ -74,7 +70,7 @@ def format_chat_prompt(
     model_type: str, messages: Sequence[Dict[str, str]], reasoning_effort: float = 0.0
 ) -> str:
     """Format OpenAI-style chat messages using model-native chat tokens."""
-    if model_type in ("qwen4_moe", "qwen4_exp", "qwen4exp", "qwen3_5_moe", "qwen35moe"):
+    if model_type in ("qwen4_moe", "qwen3_5_moe", "qwen35moe"):
         parts = []
         for msg in messages:
             role = msg.get("role", "user")
@@ -128,58 +124,6 @@ def format_chat_prompt(
                 parts.append(f"<|start|>{role}<|message|>{content}<|eot|>")
         parts.append("<|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>")
         return "".join(parts)
-    if model_type == "nemochonk":
-        parts = ["<s>"]
-        for msg in messages:
-            role = msg.get("role", "user")
-            content = msg.get("content", "")
-            if role == "user":
-                parts.append(f"[INST]{content}[/INST]")
-            elif role == "assistant":
-                parts.append(f"{content}</s>")
-            elif role == "system":
-                parts.append(f"[SYSTEM_PROMPT]{content}[/SYSTEM_PROMPT]")
-        parts.append("[THINK][/THINK]")
-        return "".join(parts)
-    if model_type in ("bailing_moe_v3_vl", "bailing_hybrid"):
-        parts = []
-        has_sys = bool(messages) and messages[0].get("role") == "system"
-        if not has_sys:
-            parts.append("<role>SYSTEM</role>detailed thinking off<|role_end|>")
-        for idx, msg in enumerate(messages):
-            role = msg.get("role", "user")
-            content = msg.get("content", "")
-            if role == "system" and idx == 0:
-                sys_txt = f"{content}\ndetailed thinking off" if content else "detailed thinking off"
-                parts.append(f"<role>SYSTEM</role>{sys_txt}<|role_end|>")
-            elif role == "user":
-                parts.append(f"<role>HUMAN</role>{content}<|role_end|>")
-            elif role == "assistant":
-                parts.append(f"<role>ASSISTANT</role>\n<think></think>{content}<|role_end|>")
-            elif role == "system":
-                parts.append(f"<role>SYSTEM</role>{content}<|role_end|>")
-        parts.append("<role>ASSISTANT</role>\n<think></think>")
-        return "".join(parts)
-    if model_type == "hy_v4_flash":
-        hy_start = "<｜hy_start:opensource｜>"
-        hy_mid = "<｜hy_middle:opensource｜>"
-        hy_end = "<｜hy_end:opensource｜>"
-        hy_rm = "<｜reasoning_mode:opensource｜>"
-        think_b = "<think:opensource>"
-        think_e = "</think:opensource>"
-        parts = []
-        has_sys = bool(messages) and messages[0].get("role") == "system"
-        if not has_sys:
-            parts.append(f"{hy_start}system{hy_mid}{hy_rm}reasoning_effort:no_think{hy_end}")
-        for idx, msg in enumerate(messages):
-            role = msg.get("role", "user")
-            content = msg.get("content", "")
-            if role == "system" and idx == 0:
-                parts.append(f"{hy_start}system{hy_mid}{content}{hy_rm}reasoning_effort:no_think{hy_end}")
-            else:
-                parts.append(f"{hy_start}{role}{hy_mid}{content}{hy_end}")
-        parts.append(f"{hy_start}assistant{hy_mid}{think_b}{think_e}")
-        return "".join(parts)
     if model_type in ("gemma4", "gemma4_text"):
         parts = ["<bos>"]
         loop_msgs = list(messages)
@@ -208,7 +152,7 @@ def format_chat_prompt(
 def strip_thinking_trace(raw_text: str) -> str:
     """Extract the final visible answer after `</think>` or `<channel|>` thinking blocks."""
     s = raw_text
-    for marker in ("</think>", "<channel|>", "[/THINK]", "</think:opensource>"):
+    for marker in ("</think>", "<channel|>"):
         idx = s.rfind(marker)
         if idx != -1:
             s = s[idx + len(marker) :]
@@ -265,10 +209,9 @@ class SiphonEngine:
         self.tokenizer: Any = None
         self.eos_ids: set[int] = set()
 
-        # Detect model format: GGUF file/dir, S_K container file, params.json (NemoChonk), or HF config.json
+        # Detect model format: GGUF file/dir or HF config.json
         is_gguf = (self.model_dir.is_file() and self.model_dir.suffix == ".gguf") or (
             self.model_dir.is_dir()
-            and not (self.model_dir / "params.json").exists()
             and not bool(list(self.model_dir.glob("*.safetensors")))
             and bool(list(self.model_dir.glob("*.gguf")))
         )
@@ -315,20 +258,6 @@ class SiphonEngine:
                     tid = self.tokenizer.token_to_id(tok)
                     if tid is not None:
                         self.eos_ids.add(int(tid))
-            elif arch in ("qwen4exp", "qwen4_exp", "qwen4_moe"):
-                self.model = Qwen4Model.from_gguf(
-                    self.model_dir,
-                    hbm_expert_gb=hbm_expert_gb,
-                    cache_dir=cache_dir,
-                    use_tpu_sync=use_tpu_sync,
-                    enable_shm=enable_shm,
-                    device=self.device,
-                )
-                self.eos_ids = {self.model.cfg.eos_token_id}
-                for tok in ("<|im_end|>", "<|endoftext|>"):
-                    tid = self.tokenizer.token_to_id(tok)
-                    if tid is not None:
-                        self.eos_ids.add(int(tid))
             elif arch in ("gemma4", "gemma4_text"):
                 self.model_type = "gemma4"
                 self.model = Gemma4Model.from_gguf(
@@ -351,78 +280,18 @@ class SiphonEngine:
             if eot_meta is not None:
                 self.eos_ids.add(int(eot_meta))
             return
-        elif self.model_dir.is_file() and SkContainerReader.is_container(self.model_dir):
-            s_probe = SkContainerReader(self.model_dir)
-            s_arch = s_probe.arch
-            tok_json_str = s_probe.manifest.get("tokenizer_json", "")
-            s_probe.close()
-            if tok_json_str:
-                tok = Tokenizer.from_str(tok_json_str)
-                if hasattr(tok, "compile") and not hasattr(tok, "encode"):
-                    tok = tok.compile()
-                self.tokenizer = tok
-            else:
-                self.tokenizer = load_tokenizer(self.model_dir.parent)
-            if "bailing" in s_arch or "ling" in s_arch:
-                self.model_type = "bailing_moe_v3_vl"
-                self.model = Ling32Model.from_container(
-                    self.model_dir,
-                    hbm_expert_gb=hbm_expert_gb,
-                    cache_dir=cache_dir,
-                    use_tpu_sync=use_tpu_sync,
-                    enable_shm=enable_shm,
-                    device=self.device,
-                )
-                self.eos_ids = {self.model.cfg.eos_token_id}
-                for tok in ("<|role_end|>", "<|endoftext|>"):
-                    tid = self.tokenizer.token_to_id(tok)
-                    if tid is not None:
-                        self.eos_ids.add(int(tid))
-            elif "hy_v4" in s_arch or "hy4" in s_arch:
-                self.model_type = "hy_v4_flash"
-                self.model = Hy4FlashModel.from_container(
-                    self.model_dir,
-                    hbm_expert_gb=hbm_expert_gb,
-                    cache_dir=cache_dir,
-                    use_tpu_sync=use_tpu_sync,
-                    enable_shm=enable_shm,
-                    device=self.device,
-                )
-                self.eos_ids = {self.model.cfg.eos_token_id}
-                for tok in ("<｜hy_end:opensource｜>", "<|extra_0|>", "<|eos|>", "<|endoftext|>"):
-                    tid = self.tokenizer.token_to_id(tok)
-                    if tid is not None:
-                        self.eos_ids.add(int(tid))
-            else:
-                raise ValueError(f"Unsupported S_K container architecture '{s_arch}'")
-            return
 
         cfg_path = self.model_dir / "config.json"
         if cfg_path.exists():
             with open(cfg_path, "r", encoding="utf-8") as f:
                 raw_cfg = json.load(f)
             self.model_type = raw_cfg.get("model_type", "")
-        elif (self.model_dir / "params.json").exists():
-            self.model_type = "nemochonk"
         else:
-            raise FileNotFoundError(f"No config.json or params.json found in {self.model_dir}")
+            raise FileNotFoundError(f"No config.json found in {self.model_dir}")
 
-        if self.model_type == "nemochonk" and (self.model_dir / "tekken.json").exists():
-            self.tokenizer = TekkenTokenizer(self.model_dir / "tekken.json")
-        else:
-            self.tokenizer = load_tokenizer(self.model_dir)
+        self.tokenizer = load_tokenizer(self.model_dir)
 
-        if self.model_type == "nemochonk":
-            self.model = NemoChonkModel.from_safetensors(
-                self.model_dir,
-                hbm_expert_gb=hbm_expert_gb,
-                cache_dir=cache_dir,
-                use_tpu_sync=use_tpu_sync,
-                enable_shm=enable_shm,
-                device=self.device,
-            )
-            self.eos_ids = {TekkenTokenizer.ID_EOS}
-        elif self.model_type in ("qwen4_moe", "qwen4_exp"):
+        if self.model_type == "qwen4_moe":
             self.model = Qwen4Model.from_safetensors(
                 self.model_dir,
                 hbm_expert_gb=hbm_expert_gb,

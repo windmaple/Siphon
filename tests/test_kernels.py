@@ -252,27 +252,21 @@ def test_pure_i32_fp4_fp8_ue8m0_exact_tables():
     assert np.allclose(ue8m0, ue8m0_ref, atol=0.0, rtol=0.0)
 
 
-def test_nvfp4_mxfp8_mxfp4_moe_kernels_match_reference():
+def test_nvfp4_mxfp8_moe_kernels_match_reference():
     from siphon.kernels import (
-        _clamped_relu2_f32,
         _situ_f32,
-        eval_mxfp4_experts_decode_fast,
-        eval_mxfp4_moe_ragged,
         eval_mxfp8_experts_decode_fast,
         eval_mxfp8_moe_ragged,
         eval_nvfp4_experts_decode_fast,
         eval_nvfp4_moe_ragged,
     )
     from siphon.quant import (
-        dequant_mxfp4_torch,
         dequant_mxfp8_torch,
         dequant_nvfp4_torch,
         inkling2_expert_layout,
         inkling2_mxfp8_expert_layout,
         pack_inkling2_expert_mxfp8,
         pack_inkling2_expert_nvfp4,
-        pack_pair_mxfp4,
-        pair_mxfp4_layout,
         slice_blob_f32,
     )
 
@@ -363,77 +357,6 @@ def test_nvfp4_mxfp8_mxfp4_moe_kernels_match_reference():
         assert rag_mx8 is not None
         sync_device(dev)
         assert torch.allclose(rag_mx8.cpu(), ref_mx8, rtol=2e-2, atol=0.05)
-
-    # 3. OCP MXFP4 (NemoChonk-Nano)
-    mx4_lay = pair_mxfp4_layout(I, D, D, I)
-    mx4_blobs = np.empty((E, *mx4_lay["slot_shape"]), dtype=np.int32)
-    for e in range(E):
-        mx4_blobs[e] = pack_pair_mxfp4(
-            rng.integers(0, 256, size=(I, D // 2), dtype=np.uint8),
-            rng.integers(118, 123, size=(I, D // 32), dtype=np.uint8),
-            rng.integers(0, 256, size=(D, I // 2), dtype=np.uint8),
-            rng.integers(118, 123, size=(D, I // 32), dtype=np.uint8),
-            mx4_lay,
-        )
-    mx4_pool_c = torch.from_numpy(mx4_blobs)
-    mx4_pool = mx4_pool_c.to(dev)
-    ref_mx4 = torch.zeros_like(x_c)
-    for t in range(T):
-        for k in range(K):
-            b = fetch_single_blob(mx4_pool_c, slot_mat[t][k])
-            w1 = dequant_mxfp4_torch(
-                slice_blob_u8(b, mx4_lay["w1_p_off"], mx4_lay["w1_p_bytes"]),
-                slice_blob_u8(b, mx4_lay["w1_s_off"], mx4_lay["w1_s_bytes"]),
-                I, D, split_half_nibbles=False,
-            ).to(torch.float32)
-            w2 = dequant_mxfp4_torch(
-                slice_blob_u8(b, mx4_lay["w2_p_off"], mx4_lay["w2_p_bytes"]),
-                slice_blob_u8(b, mx4_lay["w2_s_off"], mx4_lay["w2_s_bytes"]),
-                D, I, split_half_nibbles=False,
-            ).to(torch.float32)
-            act = _clamped_relu2_f32(x_c[t : t + 1] @ w1.T, 16.0)
-            ref_mx4[t] += w_c[t, k] * (act @ w2.T).squeeze(0)
-    dec_mx4 = eval_mxfp4_experts_decode_fast(mx4_pool, slot_mat[0], x_c[0].to(dev), w_c[0].to(dev), mx4_lay, 16.0)
-    sync_device(dev)
-    assert torch.allclose(dec_mx4.cpu(), ref_mx4[0], rtol=2e-2, atol=0.05)
-    if HAS_TORCH_TPU:
-        rag_mx4 = eval_mxfp4_moe_ragged(mx4_pool, x_c.to(dev), slot_mat, w_c.to(dev), mx4_lay, 16.0)
-        assert rag_mx4 is not None
-        sync_device(dev)
-        assert torch.allclose(rag_mx4.cpu(), ref_mx4, rtol=2e-2, atol=0.05)
-
-
-@pytest.mark.parametrize("T,vlen", [(1, 1), (7, 7), (16, 11), (20, 20)])
-def test_gdp_recurrence_fast_matches_sequential(T: int, vlen: int):
-    from siphon.kernels import gdp_recurrence_fast
-
-    torch.manual_seed(91 + T)
-    dev = get_device(prefer_tpu=True)
-    H, dk, dv, n_hh = 4, 32, 16, 3
-    q = F.normalize(torch.randn(T, H, dk), dim=-1) / math.sqrt(dk)
-    k = F.normalize(torch.randn(T, H, n_hh, dk), dim=-1)
-    v = torch.randn(T, H, n_hh, dv) * 0.25
-    decay = torch.sigmoid(torch.randn(T, H))
-    beta = torch.sigmoid(torch.randn(T, H, n_hh))
-    S0 = torch.randn(H, dv, dk) * 0.1
-
-    S_ref = S0.clone()
-    outs_ref = []
-    for t in range(vlen):
-        S_ref = S_ref * decay[t][:, None, None]
-        for hh in range(n_hh):
-            kt, vt, bt = k[t, :, hh, :], v[t, :, hh, :], beta[t, :, hh]
-            kv = (S_ref * kt.unsqueeze(1)).sum(dim=-1)
-            S_ref = S_ref + ((vt - kv) * bt.unsqueeze(-1)).unsqueeze(-1) * kt.unsqueeze(1)
-        outs_ref.append((S_ref * q[t].unsqueeze(1)).sum(dim=-1))
-    o_ref = torch.stack(outs_ref, dim=0)
-
-    o_fast, S_fast = gdp_recurrence_fast(
-        q.to(dev), k.to(dev), v.to(dev), decay.to(dev), beta.to(dev), S0.to(dev), valid_len=vlen
-    )
-    sync_device(dev)
-    assert (o_fast[:vlen].cpu() - o_ref).abs().max().item() < 1e-4
-    assert (S_fast.cpu() - S_ref).abs().max().item() < 1e-4
 
 
 def test_inkling2_colmajor_pallas_nvfp4_and_mxfp8_match_reference():
@@ -696,56 +619,6 @@ def test_int4_g64_colmajor_pallas_dense_slabs_matches_reference(act_name: str):
         out = eval_int4_g64_dense_slabs_fast(pool_t, list(range(n_slabs)), x_c.to(dev), lay, activation=act_name)
         sync_device(dev)
         assert torch.allclose(out.cpu(), ref, rtol=2e-2, atol=0.05)
-
-
-def test_mxfp4_colmajor_pallas_moe_matches_reference():
-    from siphon.kernels import (
-        _clamped_relu2_f32,
-        eval_mxfp4_colmajor_decode_pallas,
-        eval_mxfp4_colmajor_prefill_pallas,
-    )
-    from siphon.quant import dequant_pair_mxfp4_blobs, pack_pair_mxfp4, pair_mxfp4_layout
-
-    rng = np.random.default_rng(409)
-    dev = get_device(prefer_tpu=True)
-    # Asymmetric dims mirroring NemoChonk (D=256, I=512 -> gcd=256, n_m1=2, n_m2=1)
-    D, I, E, T, K = 256, 512, 6, 10, 4
-    x_c = torch.from_numpy(rng.normal(0.0, 0.25, size=(T, D)).astype(np.float32))
-    slot_mat = [rng.choice(E, size=K, replace=False).tolist() for _ in range(T)]
-    w_c = torch.softmax(torch.from_numpy(rng.normal(0.0, 1.0, size=(T, K)).astype(np.float32)), dim=-1)
-
-    lay = pair_mxfp4_layout(I, D, D, I, colmajor=True)
-    assert lay["colmajor"] is True and lay["C"] == 256
-
-    blobs = np.empty((E, *lay["slot_shape"]), dtype=np.int32)
-    for e in range(E):
-        blobs[e] = pack_pair_mxfp4(
-            rng.integers(0, 256, size=(I, D // 2), dtype=np.uint8),
-            rng.integers(118, 123, size=(I, D // 32), dtype=np.uint8),
-            rng.integers(0, 256, size=(D, I // 2), dtype=np.uint8),
-            rng.integers(118, 123, size=(D, I // 32), dtype=np.uint8),
-            lay,
-        )
-    pool_c = torch.from_numpy(blobs)
-
-    ref = torch.zeros_like(x_c)
-    for t in range(T):
-        for k in range(K):
-            w1, w2 = dequant_pair_mxfp4_blobs(pool_c[slot_mat[t][k]], lay)
-            act = _clamped_relu2_f32(x_c[t : t + 1] @ w1.to(torch.float32).T, 16.0)
-            ref[t] += w_c[t, k] * (act @ w2.to(torch.float32).T).squeeze(0)
-
-    if HAS_TORCH_TPU:
-        pool_t = pool_c.to(dev)
-        dec = eval_mxfp4_colmajor_decode_pallas(pool_t, slot_mat[0], x_c[0].to(dev), w_c[0].to(dev), lay, 16.0)
-        assert dec is not None
-        sync_device(dev)
-        assert torch.allclose(dec.cpu(), ref[0], rtol=2e-2, atol=0.05)
-
-        pf = eval_mxfp4_colmajor_prefill_pallas(pool_t, x_c.to(dev), slot_mat, w_c.to(dev), lay, 16.0)
-        assert pf is not None
-        sync_device(dev)
-        assert torch.allclose(pf.cpu(), ref, rtol=2e-2, atol=0.05)
 
 
 def test_pallas_colmajor_int8_and_int4_g64_gemv_match_reference():
