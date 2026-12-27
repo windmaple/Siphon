@@ -8,7 +8,7 @@ Supports:
     matching thinkingmachines/Inkling-2-Mini (L0..19) and Muse-Glimmer NVFP4 losslessly.
   - MXFP8 (FP8 E4M3FN weights + UE8M0 group-32 scales), matching Inkling-2-Mini (L20..23).
   - MXFP4 (FP4 E2M1 packed nibbles + UE8M0 group-32 scales), matching Mistral 5
-    NemoChonk Nano, Qwen3.6 MXFP4, and DeepSeek-V4.1 natively.
+    NemoChonk Nano and Qwen3.6 MXFP4 natively.
 """
 
 from __future__ import annotations

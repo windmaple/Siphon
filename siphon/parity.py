@@ -144,12 +144,8 @@ def _load_tokenizer_and_type_lightweight(model_dir: Path) -> Tuple[Any, str]:
         g_probe.close()
         if arch in ("glimmer", "muse-glimmer", "muse_glimmer"):
             arch = "glimmer"
-        elif arch in ("deepseek41", "deepseek_v41"):
-            arch = "deepseek_v41"
         elif arch in ("gemma4", "gemma4_text"):
             arch = "gemma4"
-        elif arch in ("glm-loop", "glm_loop", "glm-dsa", "glm_dsa"):
-            arch = "glm_loop"
         return tok, arch
 
     if model_dir.is_file() and SkContainerReader.is_container(model_dir):

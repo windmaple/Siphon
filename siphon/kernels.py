@@ -798,50 +798,7 @@ def sdpa_gqa_cached_fast(
 
 
 # ---------------------------------------------------------------------------
-# 8. Compiled DeepSeek-V4.1 mHC Sinkhorn-Knopp (collapses 40 eager ops -> 1)
-# ---------------------------------------------------------------------------
-
-def _make_hc_mix_split_fn(hc: int, iters: int, eps: float, hc_eps: float) -> Callable:
-    def _fn(
-        h: torch.Tensor,
-        fn_w: torch.Tensor,
-        scale: torch.Tensor,
-        base: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        T = h.shape[0]
-        h_flat = h.reshape(T, -1).to(torch.float32)
-        inv_rms = torch.rsqrt(torch.mean(h_flat * h_flat, dim=-1, keepdim=True) + eps)
-        mx = torch.matmul(h_flat.to(torch.bfloat16), fn_w.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32) * inv_rms
-        pre = torch.sigmoid(mx[:, :hc] * scale[0] + base[:hc]) + hc_eps
-        post = 2.0 * torch.sigmoid(mx[:, hc : 2 * hc] * scale[1] + base[hc : 2 * hc])
-        c = (mx[:, 2 * hc : 2 * hc + hc * hc] * scale[2] + base[2 * hc : 2 * hc + hc * hc]).reshape(T, hc, hc)
-        c = F.softmax(c, dim=-1) + hc_eps
-        c = c / (c.sum(dim=-2, keepdim=True) + hc_eps)
-        for _ in range(1, iters):
-            c = c / (c.sum(dim=-1, keepdim=True) + hc_eps)
-            c = c / (c.sum(dim=-2, keepdim=True) + hc_eps)
-        return pre, post, c
-
-    return _fn
-
-
-def hc_mix_split_fast(
-    h: torch.Tensor,
-    fn_w: torch.Tensor,
-    scale: torch.Tensor,
-    base: torch.Tensor,
-    hc: int,
-    iters: int,
-    eps: float,
-    hc_eps: float,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    key = f"hc_mix_split_{hc}_{iters}_{eps:.3g}_{hc_eps:.3g}"
-    fn = _get_compiled(key, _make_hc_mix_split_fn(hc, iters, eps, hc_eps), h.device)
-    return fn(h, fn_w, scale, base)
-
-
-# ---------------------------------------------------------------------------
-# 9. Whole-block compiled Qwen3.6/Ornith GDN + Router/SharedExpert kernels
+# 8. Whole-block compiled Qwen3.6/Ornith GDN + Router/SharedExpert kernels
 # ---------------------------------------------------------------------------
 
 def _make_qwen36_gdn_block_fn(hk: int, hv: int, S: int, eps: float, is_decode: bool) -> Callable:
@@ -1346,43 +1303,8 @@ def glimmer_ffn_post_fast(res: torch.Tensor, ffn_acc: torch.Tensor, layer: Any, 
 
 
 # ---------------------------------------------------------------------------
-# 11. Compiled GLM-5.4 Int4G64Batched3D + Ling-3.2 KDA Recurrence
+# 10. Compiled Ling-3.2 KDA Recurrence
 # ---------------------------------------------------------------------------
-
-def _make_batched3d_einsum_fn(eq: str, h: int, out_h: int, in_h: int) -> Callable:
-    def _fn(x: torch.Tensor, p_2d: torch.Tensor, s_2d: torch.Tensor) -> torch.Tensor:
-        p_u8 = p_2d.view(torch.uint8)
-        s_rep = s_2d.repeat_interleave(32, dim=-1)
-        lo = ((p_u8 & 0x0F).to(torch.bfloat16) - 8.0) * s_rep
-        hi = (((p_u8 >> 4) & 0x0F).to(torch.bfloat16) - 8.0) * s_rep
-        w_lo = lo.reshape(h, out_h, in_h // 2)
-        w_hi = hi.reshape(h, out_h, in_h // 2)
-        xb = x.to(torch.bfloat16)
-        if eq == "thn,hln->thl":
-            # q_nope [T, H, nope] x wk_b [H, kv_lora, nope] -> [T, H, kv_lora]
-            return (
-                torch.einsum("thn,hln->thl", xb[..., 0::2], w_lo)
-                + torch.einsum("thn,hln->thl", xb[..., 1::2], w_hi)
-            ).to(torch.float32)
-        # attn_latent [T, H, kv_lora] x wv_b [H, v_dim, kv_lora] -> [T, H, v_dim]
-        return (
-            torch.einsum("thl,hvl->thv", xb[..., 0::2], w_lo)
-            + torch.einsum("thl,hvl->thv", xb[..., 1::2], w_hi)
-        ).to(torch.float32)
-
-    return _fn
-
-
-def int4_g64_batched3d_einsum_fast(
-    eq: str, x: torch.Tensor, b3d: Any
-) -> torch.Tensor:
-    """Compiled zero-tile-waste INT4-g64 3D batched projection for GLM-5.4 MLA wk_b/wv_b."""
-    p_2d = b3d.p.reshape(b3d.h * b3d.out_h, b3d.in_h // 8) if b3d._p_tiled else b3d.p
-    s_2d = b3d.s.reshape(b3d.h * b3d.out_h, b3d.in_h // 64) if b3d._s_tiled else b3d.s
-    key = f"b3d_{eq}_{b3d.h}_{b3d.out_h}_{b3d.in_h}"
-    fn = _get_compiled(key, _make_batched3d_einsum_fn(eq, b3d.h, b3d.out_h, b3d.in_h), x.device)
-    return fn(x, p_2d, s_2d)
-
 
 def _kda_decode_step_impl(
     q: torch.Tensor,      # [1, H, hd]
