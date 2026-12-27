@@ -37,21 +37,7 @@ Measured on a single 16 GiB Cloud TPU `v5e-1` (`v5litepod-1`) across five verifi
 
 End-to-end, these optimizations deliver **~85x** faster prefill and **~84x** faster decode over the baseline, approaching the measured 0-DMA 60-layer TPU compute ceiling of **19.58 tok/s** (`51.08 ms/tok`).
 
-```mermaid
-xychart-beta
-    title "Gemma-4-31B-it prefill progress on TPU v5e-1 (tok/s)"
-    x-axis ["1. Baseline", "2. Compile+BF16", "3. Pallas FFN", "4. XOR+INT8 KV", "5. R=3 Ring DMA"]
-    y-axis "Tokens / sec" 0 --> 160
-    bar [1.39, 79.52, 95.3, 141.6, 118.1]
-```
-
-```mermaid
-xychart-beta
-    title "Gemma-4-31B-it decode progress on TPU v5e-1 (tok/s)"
-    x-axis ["1. Baseline", "2. Compile+BF16", "3. Pallas FFN", "4. XOR+INT8 KV", "5. R=3 Ring DMA"]
-    y-axis "Tokens / sec" 0 --> 15
-    bar [0.15, 1.59, 5.04, 9.10, 12.53]
-```
+![Gemma-4-31B-it performance progression on Cloud TPU v5e-1](assets/gemma4_progress.svg)
 
 ## Supported models (6 verified)
 
