@@ -26,7 +26,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import time
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -306,12 +306,7 @@ class TpuSyncExpertPool:
             atexit.register(self._cleanup_shm)
 
     def _cleanup_shm(self) -> None:
-        if self._shm_memmap is not None:
-            try:
-                del self._shm_memmap
-            except Exception:
-                pass
-            self._shm_memmap = None
+        self._shm_memmap = None
         for p in self._shm_paths_to_unlink:
             try:
                 if os.path.exists(p):

@@ -30,8 +30,6 @@ from siphon.quant import (
     dequant_nvfp4_torch,
     inkling2_expert_layout,
     inkling2_mxfp8_expert_layout,
-    pack_inkling2_expert_mxfp8,
-    pack_inkling2_expert_nvfp4,
     pack_inkling2_layer_mxfp8_batch,
     pack_inkling2_layer_nvfp4_batch,
     quantize_int8_rowwise_np,
@@ -1146,7 +1144,6 @@ class Inkling2Model(nn.Module):
         layout = inkling2_expert_layout(cfg.hidden_size, cfg.intermediate_size, colmajor=use_colmajor)
         slot_rows, slot_cols = layout["slot_shape"]
         slot_bytes = slot_rows * slot_cols * 4
-        total_experts = cfg.num_hidden_layers * cfg.n_routed_experts
         hbm_slots = max(cfg.num_experts_per_tok * 2, int((hbm_expert_gb * (1024**3)) // slot_bytes))
 
         print(

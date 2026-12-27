@@ -234,7 +234,10 @@ def _cmd_serve(args: argparse.Namespace) -> None:
         enable_shm=args.enable_shm,
     )
     model_name = args.model_name or Path(args.model_dir).name
-    serve_engine(engine, model_name=model_name, host=args.host, port=args.port)
+    try:
+        serve_engine(engine, model_name=model_name, host=args.host, port=args.port)
+    finally:
+        engine.close()
 
 
 def main(argv: list[str] | None = None) -> None:

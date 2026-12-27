@@ -71,18 +71,17 @@ def _extract_json(out: str) -> Optional[Any]:
     if m:
         s = m.group(1).strip()
     # Try full parse, else first {...} or [...]
-    for cand in [s]:
-        try:
-            return json.loads(cand)
-        except Exception:
-            pass
+    try:
+        return json.loads(s)
+    except json.JSONDecodeError:
+        pass
     for open_c, close_c in (("{", "}"), ("[", "]")):
         i0 = s.find(open_c)
         i1 = s.rfind(close_c)
         if i0 != -1 and i1 > i0:
             try:
                 return json.loads(s[i0 : i1 + 1])
-            except Exception:
+            except json.JSONDecodeError:
                 pass
     return None
 

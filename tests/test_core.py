@@ -12,12 +12,7 @@ from siphon.quant import (
     dequant_int4_g64_torch,
     dequant_mxfp8_torch,
     dequant_nvfp4_torch,
-    inkling2_expert_layout,
-    inkling2_mxfp8_expert_layout,
     int8_linear,
-    pack_inkling2_expert_mxfp8,
-    pack_inkling2_expert_nvfp4,
-    pack_qwen4_expert_int4_g64,
     quantize_int4_g64_np,
     quantize_int8_rowwise_np,
     qwen4_expert_layout,
@@ -269,3 +264,159 @@ def test_chat_prompt_thinking_and_strip():
 
     assert strip_thinking_trace("2 + 2 = 4\n</think>\n\n4<|im_end|>") == "4"
     assert strip_thinking_trace("<|channel>thought\n2+2=4\n<channel|>4<turn|>") == "4"
+
+
+def test_safetensors_reader_rejects_path_traversal(tmp_path):
+    import json
+    import pytest
+    from siphon.safetensors_io import SafetensorsModelReader
+
+    (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"w": "../escape.safetensors"}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="escapes model directory"):
+        SafetensorsModelReader(tmp_path)
+
+
+def test_engine_max_new_tokens_zero_and_context_manager():
+    from types import SimpleNamespace
+    import pytest
+    from siphon.engine import SiphonEngine
+
+    closed = []
+
+    class _DummyPool:
+        backend_name = "torch_fallback"
+        telemetry = SimpleNamespace(summary=lambda: "ok")
+
+        def close(self):
+            closed.append(True)
+
+    class _DummyModel:
+        expert_pool = _DummyPool()
+
+        def create_cache(self, max_ctx=128):
+            return SimpleNamespace(max_ctx=max_ctx)
+
+        def forward(self, ids, cache, return_last_only=True):
+            logits = torch.zeros((1, 8), dtype=torch.float32)
+            logits[0, 3] = 10.0
+            return logits
+
+    eng = SiphonEngine.__new__(SiphonEngine)
+    eng.model_type = "qwen35moe"
+    eng.model = _DummyModel()
+    eng.device = torch.device("cpu")
+    eng.max_ctx = 64
+    eng.eos_ids = {2}
+    eng.encode = lambda s: [1, 4, 5]
+    eng.decode = lambda ids, skip_special_tokens=True: ",".join(map(str, ids))
+
+    with eng as e:
+        text, gen, stats = e.generate("hi", max_new_tokens=0, use_chat_template=False)
+        assert text == ""
+        assert gen == []
+        assert stats.generated_tokens == 0
+        with pytest.raises(ValueError, match="max_new_tokens"):
+            e.generate("hi", max_new_tokens=-1, use_chat_template=False)
+    assert closed == [True]
+
+
+def test_server_validation_finish_reason_and_serialization():
+    import threading
+    import time
+    from types import SimpleNamespace
+    from fastapi.testclient import TestClient
+    from siphon.engine import GenerationStats
+    from siphon.server import create_app
+
+    active = 0
+    max_concurrent = 0
+    state_lock = threading.Lock()
+
+    class _StubEngine:
+        model_type = "qwen35moe"
+        eos_ids = {2}
+        model = SimpleNamespace(
+            expert_pool=SimpleNamespace(
+                backend_name="torch_fallback",
+                telemetry=SimpleNamespace(summary=lambda: "ok"),
+            )
+        )
+
+        def generate(self, prompt, *, max_new_tokens=64, temperature=0.0, top_p=0.95, use_chat_template=False):
+            nonlocal active, max_concurrent
+            if "BAD_PROMPT" in prompt:
+                raise ValueError("Prompt tokenized to 0 tokens")
+            with state_lock:
+                active += 1
+                max_concurrent = max(max_concurrent, active)
+            try:
+                time.sleep(0.03)
+            finally:
+                with state_lock:
+                    active -= 1
+            hit_eos = "STOP" in prompt
+            ids = [5, 2] if hit_eos else [5] * max_new_tokens
+            stats = GenerationStats(
+                prompt_tokens=4,
+                generated_tokens=len(ids),
+                prefill_s=0.01,
+                decode_s=0.02,
+                expert_telemetry="ok",
+                backend="torch_fallback",
+            )
+            return ("done", ids, stats)
+
+    client = TestClient(create_app(_StubEngine(), "test-model"))
+
+    # Validation checks
+    assert client.post("/v1/chat/completions", json={"messages": []}).status_code == 422
+    assert client.post(
+        "/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}], "max_tokens": 0}
+    ).status_code == 422
+    assert client.post(
+        "/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}], "temperature": -0.5}
+    ).status_code == 422
+    assert client.post(
+        "/v1/chat/completions", json={"messages": [{"role": "user", "content": "BAD_PROMPT"}]}
+    ).status_code == 400
+
+    # finish_reason checks
+    r_len = client.post(
+        "/v1/chat/completions", json={"messages": [{"role": "user", "content": "continue"}], "max_tokens": 3}
+    )
+    assert r_len.status_code == 200
+    assert r_len.json()["choices"][0]["finish_reason"] == "length"
+
+    r_stop = client.post(
+        "/v1/chat/completions", json={"messages": [{"role": "user", "content": "STOP"}], "max_tokens": 5}
+    )
+    assert r_stop.status_code == 200
+    assert r_stop.json()["choices"][0]["finish_reason"] == "stop"
+
+    # Concurrent requests must be serialized
+    results = []
+
+    def _req():
+        results.append(
+            client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "STOP"}]}).status_code
+        )
+
+    threads = [threading.Thread(target=_req) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results == [200, 200, 200, 200]
+    assert max_concurrent == 1
+
+
+def test_slab_schedule_type_hints_resolve():
+    import typing
+    from siphon.tpu_sync_pool import build_interleaved_slab_schedule
+
+    hints = typing.get_type_hints(build_interleaved_slab_schedule)
+    assert "return" in hints

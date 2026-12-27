@@ -32,11 +32,9 @@ import sys
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-import numpy as np
 from safetensors.torch import load_file as st_load_file
 from safetensors.torch import save_file as st_save_file
 import torch
-import torch.nn.functional as F
 
 from siphon.tpu_sync_pool import sync_device
 
@@ -321,9 +319,8 @@ def capture_engine(
 
             p_tensors: Dict[str, torch.Tensor] = {f"{pid}/logits": logits_cpu}
             for lname, ltensor in layers_cpu.items():
-                if ltensor.shape[0] > orig_t:
-                    ltensor = ltensor[:orig_t].contiguous()
-                p_tensors[f"{pid}/module/{lname}"] = ltensor
+                out_t = ltensor[:orig_t].contiguous() if ltensor.shape[0] > orig_t else ltensor
+                p_tensors[f"{pid}/module/{lname}"] = out_t
 
             if per_prompt_storage:
                 st_save_file(p_tensors, str(prompts_dir / f"{pid}.safetensors"))
@@ -417,8 +414,13 @@ def capture_from_model_dir(
     elif role == "candidate":
         dev = torch.device("cpu") if allow_cpu_candidate else torch.device("tpu")
         use_tpu_sync = not allow_cpu_candidate
-        if dev.type == "tpu" and tpu_fp32_precision:
-            torch.set_float32_matmul_precision(tpu_fp32_precision)
+        if dev.type == "tpu":
+            if tpu_fp32_precision:
+                torch.set_float32_matmul_precision(tpu_fp32_precision)
+            else:
+                from siphon.kernels import configure_tpu_precision
+
+                configure_tpu_precision(True)
     else:
         raise ValueError(f"Unknown role: {role!r}")
 
@@ -947,8 +949,15 @@ def run_full_parity(
     keep_captures: bool = False,
     allow_cpu_candidate: bool = False,
     tpu_fp32_precision: Optional[str] = None,
+    in_process_candidate: bool = False,
 ) -> Dict[str, Any]:
-    """Run full probe -> isolated CPU ref -> isolated TPU cand -> compare workflow."""
+    """Run full probe -> isolated CPU ref -> TPU cand -> compare workflow.
+
+    Set `in_process_candidate=True` inside interactive notebooks (such as Colab
+    TPU v5e-1) where the current Python kernel already holds the exclusive PJRT
+    TPU device lock, while still isolating the CPU reference in a separate
+    subprocess with `SIPHON_FORCE_CPU=1` and `TORCH_DEVICE_BACKEND_AUTOLOAD=0`.
+    """
     wdir = Path(work_dir).expanduser()
     wdir.mkdir(parents=True, exist_ok=True)
     probe_dir = wdir / "probe"
@@ -1009,21 +1018,73 @@ def run_full_parity(
         else:
             env.pop("SIPHON_FORCE_CPU", None)
             env.pop("TORCH_DEVICE_BACKEND_AUTOLOAD", None)
-        subprocess.run(cmd, env=env, check=True)
+        tail: List[str] = []
+        with subprocess.Popen(
+            cmd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        ) as proc:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                print(line, end="", flush=True)
+                tail.append(line)
+                if len(tail) > 40:
+                    tail.pop(0)
+            rc = proc.wait()
+        if rc != 0:
+            snippet = "".join(tail).strip()
+            raise RuntimeError(
+                f"Parity capture subprocess ({role}) failed with exit code {rc}.\n"
+                f"Command: {' '.join(cmd)}\n"
+                f"Last output:\n{snippet}"
+            )
 
     print(
-        f"[parity] Step 2/4: Capturing CPU reference (isolated process, SIPHON_FORCE_CPU=1)...",
+        "[parity] Step 2/4: Capturing CPU reference (isolated process, SIPHON_FORCE_CPU=1)...",
         flush=True,
     )
     _spawn_capture("reference", cpu_hbm_expert_gb, ref_prefix, force_cpu=True)
 
-    print(
-        f"[parity] Step 3/4: Capturing TPU candidate (isolated process, torch_tpu + tpu-sync)...",
-        flush=True,
-    )
-    _spawn_capture("candidate", tpu_hbm_expert_gb, cand_prefix, force_cpu=allow_cpu_candidate)
+    if in_process_candidate:
+        print(
+            "[parity] Step 3/4: Capturing TPU candidate (in-process, strict SIPHON_PRECISION=parity)...",
+            flush=True,
+        )
+        prev_prec = os.environ.get("SIPHON_PRECISION")
+        os.environ["SIPHON_PRECISION"] = "parity"
+        try:
+            capture_from_model_dir(
+                model_dir,
+                probe_dir,
+                cand_prefix,
+                role="candidate",
+                model_id=resolved_id,
+                hbm_expert_gb=tpu_hbm_expert_gb,
+                max_ctx=max_ctx,
+                cache_dir=cache_dir,
+                allow_cpu_candidate=allow_cpu_candidate,
+                tpu_fp32_precision=tpu_fp32_precision,
+            )
+        finally:
+            if prev_prec is None:
+                os.environ.pop("SIPHON_PRECISION", None)
+            else:
+                os.environ["SIPHON_PRECISION"] = prev_prec
+            if not allow_cpu_candidate:
+                from siphon.kernels import configure_tpu_precision
 
-    print(f"[parity] Step 4/4: Comparing activations layer-by-layer...", flush=True)
+                configure_tpu_precision(True)
+    else:
+        print(
+            "[parity] Step 3/4: Capturing TPU candidate (isolated process, torch_tpu + tpu-sync)...",
+            flush=True,
+        )
+        _spawn_capture("candidate", tpu_hbm_expert_gb, cand_prefix, force_cpu=allow_cpu_candidate)
+
+    print("[parity] Step 4/4: Comparing activations layer-by-layer...", flush=True)
     report_path = Path(output_json) if output_json is not None else (wdir / "parity_report.json")
     report = compare_captures(
         ref_prefix,

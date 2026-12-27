@@ -10,7 +10,6 @@ import torch
 import torch.nn.functional as F
 
 from siphon.kernels import (
-    _gdn_chunk_wy_impl,
     eval_int4_g64_dense_slabs_fast,
     eval_int4_g64_experts_decode_fast,
     eval_int4_g64_moe_ragged,
@@ -21,7 +20,6 @@ from siphon.kernels import (
 from siphon.quant import (
     dequant_int4_g64_torch,
     fetch_single_blob,
-    pair_int4_g64_layout,
     quantize_int4_g64_np,
     quantize_int8_rowwise_np,
     qwen4_expert_layout,

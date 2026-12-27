@@ -428,15 +428,12 @@ class Qwen36Model(nn.Module):
             is_fast_mode,
             pallas_int4_g64_colmajor_linear_fast,
             pallas_int8_colmajor_gemv_fast,
-            qwen36_full_attn_out_fast,
             qwen36_full_attn_qkv_rope_fast,
             qwen36_full_post_pinned_decode_fast,
             qwen36_full_post_to_router_fast,
-            qwen36_gdn_block_fast,
             qwen36_gdn_pinned_decode_fast,
             qwen36_gdn_to_router_fast,
             qwen36_router_shared_fast,
-            sdpa_gqa_cached_fast,
         )
 
         use_fast = is_fast_mode() and self.device.type == "tpu"
@@ -626,7 +623,7 @@ class Qwen36Model(nn.Module):
         def load_bf16(name: str) -> torch.Tensor:
             return torch.from_numpy(reader.get_f32(name)).to(device=dev, dtype=torch.bfloat16)
 
-        from siphon.kernels import is_fast_mode, pallas_int8_colmajor_pad_out
+        from siphon.kernels import is_fast_mode
 
         fast_tpu = is_fast_mode() and dev.type == "tpu"
         emb_q, emb_s = reader.get_int8("token_embd.weight")

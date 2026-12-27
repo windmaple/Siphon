@@ -25,13 +25,15 @@ Accelerates both prefill and decode across all 6 Siphon models while preserving
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-import numpy as np
 import torch
 import torch.nn.functional as F
+
+_LOGGER = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -60,8 +62,8 @@ def configure_tpu_precision(is_tpu: bool) -> None:
             torch.set_float32_matmul_precision("medium")
         else:
             torch.set_float32_matmul_precision("highest")
-    except Exception:
-        pass
+    except (AttributeError, RuntimeError, ValueError) as exc:
+        _LOGGER.debug("Skipping float32 matmul precision override: %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -122,15 +124,15 @@ _DYNAMO_CONFIGURED: bool = False
 
 
 def _configure_dynamo() -> None:
-    global _DYNAMO_CONFIGURED
+    global _DYNAMO_CONFIGURED  # noqa: PLW0603
     if not _DYNAMO_CONFIGURED:
         _DYNAMO_CONFIGURED = True
         try:
             torch._dynamo.config.cache_size_limit = 512
             if hasattr(torch._dynamo.config, "accumulated_cache_size_limit"):
                 torch._dynamo.config.accumulated_cache_size_limit = 4096
-        except Exception:
-            pass
+        except AttributeError as exc:
+            _LOGGER.debug("Skipping torch._dynamo cache limit configuration: %s", exc)
 
 
 def _get_compiled(key: str, fn: Callable, dev: torch.device) -> Callable:
@@ -3359,7 +3361,6 @@ def _get_int4_g64_colmajor_pallas_ops(
     sxd_r0, sxd_nr = int(layout.get("sxd_r0", 0)), int(layout.get("sxd_nr", 0))
     I = m2_c
     D_in = m1_c
-    D_out = m2_r
     use_gelu = activation == "gelu_tanh"
     lim_f = float(swiglu_limit)
     tag = f"{m1_r}_{m1_c}_{m2_r}_{m2_c}_{C}_{activation}_{int(round(lim_f * 100))}_{int(with_sxd)}"

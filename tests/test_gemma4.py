@@ -97,7 +97,7 @@ def test_gemma4_forward_chunked_invariance_and_k_eq_v():
     )
     for il in range(cfg.num_hidden_layers):
         blobs = []
-        for s in range(cfg.ffn_slices):
+        for _s in range(cfg.ffn_slices):
             gp, gs = quantize_int4_g64_np((rng.standard_normal((slice_i, cfg.hidden_size)) * 0.02).astype(np.float32))
             up, us = quantize_int4_g64_np((rng.standard_normal((slice_i, cfg.hidden_size)) * 0.02).astype(np.float32))
             dp, ds = quantize_int4_g64_np((rng.standard_normal((cfg.hidden_size, slice_i)) * 0.02).astype(np.float32))

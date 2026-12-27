@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import tempfile
+import threading
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -60,64 +62,78 @@ def ggml_row_bytes(qtype: int, n_cols: int) -> int:
 
 
 _DEQUANT_LIB: Optional[ctypes.CDLL] = None
+_DEQUANT_LOCK = threading.Lock()
 
 
 def get_dequant_lib() -> ctypes.CDLL:
     """Compile (if needed) and load the 24-codec OpenMP C++ dequantizer shared library."""
-    global _DEQUANT_LIB
+    global _DEQUANT_LIB  # noqa: PLW0603
     if _DEQUANT_LIB is not None:
         return _DEQUANT_LIB
 
-    csrc_dir = Path(__file__).parent / "csrc"
-    cpp_path = csrc_dir / "dequant_bridge.cpp"
-    src_files = [cpp_path, *csrc_dir.glob("*.hpp"), *csrc_dir.glob("*.h")]
-    latest_mtime = max(p.stat().st_mtime for p in src_files if p.exists())
+    with _DEQUANT_LOCK:
+        if _DEQUANT_LIB is not None:
+            return _DEQUANT_LIB
 
-    so_path = csrc_dir / "libsiphon_dequant.so"
-    if not os.access(csrc_dir, os.W_OK):
-        cache_dir = Path.home() / ".cache" / "siphon"
-        try:
-            cache_dir.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            cache_dir = Path(f"/tmp/siphon_cache_{os.getuid()}")
-            cache_dir.mkdir(parents=True, exist_ok=True)
-        so_path = cache_dir / "libsiphon_dequant.so"
+        csrc_dir = Path(__file__).parent / "csrc"
+        cpp_path = csrc_dir / "dequant_bridge.cpp"
+        src_files = [cpp_path, *csrc_dir.glob("*.hpp"), *csrc_dir.glob("*.h")]
+        latest_mtime = max(p.stat().st_mtime for p in src_files if p.exists())
 
-    need_build = (not so_path.exists()) or (latest_mtime > so_path.stat().st_mtime)
-    if need_build:
-        cmd = [
-            "g++", "-O3", "-std=c++20", "-shared", "-fPIC", "-fopenmp",
-            f"-I{csrc_dir}",
-            str(cpp_path),
-            "-o", str(so_path),
+        so_path = csrc_dir / "libsiphon_dequant.so"
+        if not os.access(csrc_dir, os.W_OK):
+            cache_dir = Path.home() / ".cache" / "siphon"
+            try:
+                cache_dir.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                cache_dir = Path(tempfile.gettempdir()) / f"siphon_cache_{os.getuid()}"
+                cache_dir.mkdir(parents=True, exist_ok=True)
+            so_path = cache_dir / "libsiphon_dequant.so"
+
+        need_build = (not so_path.exists()) or (latest_mtime > so_path.stat().st_mtime)
+        if need_build:
+            tmp_so = so_path.with_name(f".{so_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            cmd = [
+                "g++", "-O3", "-std=c++20", "-shared", "-fPIC", "-fopenmp",
+                f"-I{csrc_dir}",
+                str(cpp_path),
+                "-o", str(tmp_so),
+            ]
+            if os.uname().sysname == "Linux":
+                cmd.insert(2, "-march=native")
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                if res.returncode != 0:
+                    raise RuntimeError(
+                        f"Failed to compile Siphon C++ dequantizer ({' '.join(cmd)}):\n"
+                        f"{res.stderr or res.stdout}"
+                    )
+                os.replace(tmp_so, so_path)
+            finally:
+                if tmp_so.exists():
+                    try:
+                        tmp_so.unlink()
+                    except OSError:
+                        pass
+
+        lib = ctypes.CDLL(str(so_path))
+        lib.siphon_dequant_rows_f32.argtypes = [
+            ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_int, ctypes.c_int
         ]
-        if os.uname().sysname == "Linux":
-            cmd.insert(2, "-march=native")
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            raise RuntimeError(
-                f"Failed to compile Siphon C++ dequantizer ({' '.join(cmd)}):\n"
-                f"{res.stderr or res.stdout}"
-            )
+        lib.siphon_dequant_rows_f32.restype = ctypes.c_int
 
-    lib = ctypes.CDLL(str(so_path))
-    lib.siphon_dequant_rows_f32.argtypes = [
-        ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_int, ctypes.c_int
-    ]
-    lib.siphon_dequant_rows_f32.restype = ctypes.c_int
+        lib.siphon_dequant_rows_to_int8.argtypes = [
+            ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int
+        ]
+        lib.siphon_dequant_rows_to_int8.restype = ctypes.c_int
 
-    lib.siphon_dequant_rows_to_int8.argtypes = [
-        ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int
-    ]
-    lib.siphon_dequant_rows_to_int8.restype = ctypes.c_int
+        lib.siphon_dequant_rows_to_int4_g64.argtypes = [
+            ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int
+        ]
+        lib.siphon_dequant_rows_to_int4_g64.restype = ctypes.c_int
 
-    lib.siphon_dequant_rows_to_int4_g64.argtypes = [
-        ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int
-    ]
-    lib.siphon_dequant_rows_to_int4_g64.restype = ctypes.c_int
-
-    _DEQUANT_LIB = lib
-    return lib
+        _DEQUANT_LIB = lib
+        return lib
 
 
 def dequant_raw_to_f32(raw_u8: np.ndarray, qtype: int, n_rows: int, n_cols: int) -> np.ndarray:
@@ -268,57 +284,61 @@ class GgufModelReader:
         self.tensors: Dict[str, GgufTensorEntry] = {}
         self._fds: Dict[str, int] = {}
 
-        for idx, fpath in enumerate(self.files):
-            fd = os.open(str(fpath), os.O_RDONLY)
-            self._fds[str(fpath)] = fd
-            with open(fpath, "rb") as f:
-                magic = f.read(4)
-                if magic != b"GGUF":
-                    raise ValueError(f"Not a GGUF file: {fpath}")
-                version = struct.unpack("<I", f.read(4))[0]
-                if version not in (2, 3):
-                    raise ValueError(f"Unsupported GGUF version {version} in {fpath}")
-                n_tensors, n_kv = struct.unpack("<QQ", f.read(16))
+        try:
+            for idx, fpath in enumerate(self.files):
+                fd = os.open(str(fpath), os.O_RDONLY)
+                self._fds[str(fpath)] = fd
+                with open(fpath, "rb") as f:
+                    magic = f.read(4)
+                    if magic != b"GGUF":
+                        raise ValueError(f"Not a GGUF file: {fpath}")
+                    version = struct.unpack("<I", f.read(4))[0]
+                    if version not in (2, 3):
+                        raise ValueError(f"Unsupported GGUF version {version} in {fpath}")
+                    n_tensors, n_kv = struct.unpack("<QQ", f.read(16))
 
-                alignment = 32
-                for _ in range(n_kv):
-                    k = _read_gguf_string(f)
-                    vtype = struct.unpack("<I", f.read(4))[0]
-                    # Only parse giant tokenizer arrays from the first shard
-                    skip_big = (idx > 0) or (not load_tokenizer_meta and k.startswith("tokenizer."))
-                    val = _read_gguf_value(f, vtype, skip_large_arrays=skip_big)
-                    if k == "general.alignment" and isinstance(val, int):
-                        alignment = val
-                    if val is not None and k not in self.meta:
-                        self.meta[k] = val
+                    alignment = 32
+                    for _ in range(n_kv):
+                        k = _read_gguf_string(f)
+                        vtype = struct.unpack("<I", f.read(4))[0]
+                        # Only parse giant tokenizer arrays from the first shard
+                        skip_big = (idx > 0) or (not load_tokenizer_meta and k.startswith("tokenizer."))
+                        val = _read_gguf_value(f, vtype, skip_large_arrays=skip_big)
+                        if k == "general.alignment" and isinstance(val, int):
+                            alignment = val
+                        if val is not None and k not in self.meta:
+                            self.meta[k] = val
 
-                raw_entries = []
-                for _ in range(n_tensors):
-                    name = _read_gguf_string(f)
-                    nd = struct.unpack("<I", f.read(4))[0]
-                    dims = struct.unpack(f"<{nd}Q", f.read(8 * nd))
-                    qtype = struct.unpack("<I", f.read(4))[0]
-                    rel_off = struct.unpack("<Q", f.read(8))[0]
-                    raw_entries.append((name, tuple(int(d) for d in dims), int(qtype), int(rel_off)))
+                    raw_entries = []
+                    for _ in range(n_tensors):
+                        name = _read_gguf_string(f)
+                        nd = struct.unpack("<I", f.read(4))[0]
+                        dims = struct.unpack(f"<{nd}Q", f.read(8 * nd))
+                        qtype = struct.unpack("<I", f.read(4))[0]
+                        rel_off = struct.unpack("<Q", f.read(8))[0]
+                        raw_entries.append((name, tuple(int(d) for d in dims), int(qtype), int(rel_off)))
 
-                pos = f.tell()
-                data_base = ((pos + alignment - 1) // alignment) * alignment
+                    pos = f.tell()
+                    data_base = ((pos + alignment - 1) // alignment) * alignment
 
-                for name, dims, qtype, rel_off in raw_entries:
-                    n_cols = dims[0]
-                    n_rows = 1
-                    for d in dims[1:]:
-                        n_rows *= d
-                    rb = ggml_row_bytes(qtype, n_cols) if qtype in GGML_TYPE_INFO else 0
-                    self.tensors[name] = GgufTensorEntry(
-                        name=name,
-                        path=fpath,
-                        fd=fd,
-                        dims=dims,
-                        qtype=qtype,
-                        abs_offset=data_base + rel_off,
-                        nbytes=rb * n_rows,
-                    )
+                    for name, dims, qtype, rel_off in raw_entries:
+                        n_cols = dims[0]
+                        n_rows = 1
+                        for d in dims[1:]:
+                            n_rows *= d
+                        rb = ggml_row_bytes(qtype, n_cols) if qtype in GGML_TYPE_INFO else 0
+                        self.tensors[name] = GgufTensorEntry(
+                            name=name,
+                            path=fpath,
+                            fd=fd,
+                            dims=dims,
+                            qtype=qtype,
+                            abs_offset=data_base + rel_off,
+                            nbytes=rb * n_rows,
+                        )
+        except Exception:
+            self.close()
+            raise
 
     @property
     def arch(self) -> str:
@@ -415,6 +435,12 @@ class GgufModelReader:
             except OSError:
                 pass
         self._fds.clear()
+
+    def __enter__(self) -> "GgufModelReader":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
 
 def build_tokenizer_from_gguf(reader: GgufModelReader):

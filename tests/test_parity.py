@@ -11,7 +11,6 @@ from safetensors.torch import save_file as st_save_file
 import torch
 
 from siphon.parity import (
-    LayerCaptureContext,
     capture_engine,
     compare_captures,
     format_report,

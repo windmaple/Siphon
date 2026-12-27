@@ -363,6 +363,8 @@ class SiphonEngine:
         strip_thinking: bool = False,
         seed: int = 42,
     ) -> Tuple[str, List[int], GenerationStats]:
+        if max_new_tokens < 0:
+            raise ValueError(f"max_new_tokens must be >= 0, got {max_new_tokens}")
         if use_chat_template:
             msgs: List[Dict[str, str]] = []
             if system_prompt:
@@ -389,6 +391,7 @@ class SiphonEngine:
             or getattr(m_cfg, "window", 0)
             or 0
         )
+        cache_cap = getattr(cache, "max_ctx", None)
 
         t_pf0 = time.perf_counter()
         logits = None
@@ -407,7 +410,9 @@ class SiphonEngine:
                     if rem <= b and b <= prefill_chunk:
                         bucket = b
                         break
-                if swa_cap == 0 or (pos + bucket <= swa_cap):
+                fits_swa = swa_cap == 0 or (pos + bucket <= swa_cap)
+                fits_cache = cache_cap is None or (pos + bucket <= int(cache_cap))
+                if fits_swa and fits_cache:
                     chunk = list(prompt_ids[pos : pos + rem]) + [0] * (bucket - rem)
                     logits = self.model.forward(chunk, cache, return_last_only=True, valid_len=rem)
                     pos += rem
@@ -425,27 +430,33 @@ class SiphonEngine:
 
         assert logits is not None
         generated: List[int] = []
-        if temperature <= 1e-6:
-            next_tok = int(torch.argmax(logits[0]).item())
-        else:
-            next_tok = _sample_next_token(logits[0].detach().to(torch.float32).cpu().numpy(), temperature, top_p, rng)
-        generated.append(next_tok)
-
-        t_dec0 = time.perf_counter()
-        for _ in range(max_new_tokens - 1):
-            if next_tok in self.eos_ids:
-                break
-            logits = self.model.forward([next_tok], cache, return_last_only=True)
+        t_dec = 0.0
+        if max_new_tokens > 0:
             if temperature <= 1e-6:
                 next_tok = int(torch.argmax(logits[0]).item())
             else:
-                sync_device(self.device)
-                next_tok = _sample_next_token(logits[0].detach().to(torch.float32).cpu().numpy(), temperature, top_p, rng)
+                next_tok = _sample_next_token(
+                    logits[0].detach().to(torch.float32).cpu().numpy(), temperature, top_p, rng
+                )
             generated.append(next_tok)
-            if next_tok in self.eos_ids:
-                break
-        sync_device(self.device)
-        t_dec = time.perf_counter() - t_dec0
+
+            t_dec0 = time.perf_counter()
+            for _ in range(max_new_tokens - 1):
+                if next_tok in self.eos_ids:
+                    break
+                logits = self.model.forward([next_tok], cache, return_last_only=True)
+                if temperature <= 1e-6:
+                    next_tok = int(torch.argmax(logits[0]).item())
+                else:
+                    sync_device(self.device)
+                    next_tok = _sample_next_token(
+                        logits[0].detach().to(torch.float32).cpu().numpy(), temperature, top_p, rng
+                    )
+                generated.append(next_tok)
+                if next_tok in self.eos_ids:
+                    break
+            sync_device(self.device)
+            t_dec = time.perf_counter() - t_dec0
 
         out_ids = [t for t in generated if t not in self.eos_ids]
         if strip_thinking:
@@ -480,3 +491,9 @@ class SiphonEngine:
         ple = getattr(self.model, "ple_table", None)
         if ple is not None:
             ple.close()
+
+    def __enter__(self) -> "SiphonEngine":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()

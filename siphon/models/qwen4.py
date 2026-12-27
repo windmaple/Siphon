@@ -979,7 +979,7 @@ class Qwen4Model(nn.Module):
                 inject=load_int8(f"{prefix}.block_inject_weight.weight") if has_inject else None,
             )
 
-        from siphon.kernels import is_fast_mode, pallas_int8_colmajor_pad_out
+        from siphon.kernels import is_fast_mode
 
         fast_tpu = is_fast_mode() and dev.type == "tpu"
         emb_q_np, emb_s_np = quantize_int8_rowwise_np(reader.get_f32("model.language_model.embed_tokens.weight"))

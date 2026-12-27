@@ -21,6 +21,7 @@ class SafetensorsModelReader:
 
     def __init__(self, model_dir: str | Path):
         self.model_dir = Path(model_dir)
+        self._model_dir_resolved = self.model_dir.resolve()
         self.config_path = self.model_dir / "config.json"
         if self.config_path.exists():
             with open(self.config_path, "r", encoding="utf-8") as f:
@@ -41,7 +42,11 @@ class SafetensorsModelReader:
         if index_path is not None:
             with open(index_path, "r", encoding="utf-8") as f:
                 idx = json.load(f)
-            self.weight_map = dict(idx["weight_map"])
+            raw_map = dict(idx["weight_map"])
+            # Validate all shard filenames stay within model_dir to prevent path traversal
+            for shard_name in set(raw_map.values()):
+                self._resolve_shard_path(shard_name)
+            self.weight_map = raw_map
         else:
             # Single safetensors file
             candidates = [
@@ -62,15 +67,29 @@ class SafetensorsModelReader:
 
         self._handles: Dict[str, object] = {}
 
+    def _resolve_shard_path(self, shard_name: str) -> Path:
+        if not isinstance(shard_name, str) or not shard_name:
+            raise ValueError(f"Invalid shard filename: {shard_name!r}")
+        resolved = (self.model_dir / shard_name).resolve()
+        if not resolved.is_relative_to(self._model_dir_resolved):
+            raise ValueError(f"Shard path escapes model directory: {shard_name!r}")
+        return resolved
+
     def _open_shard(self, shard_name: str):
         if shard_name not in self._handles:
             self._handles[shard_name] = safe_open(
-                str(self.model_dir / shard_name), framework="numpy"
+                str(self._resolve_shard_path(shard_name)), framework="numpy"
             )
         return self._handles[shard_name]
 
     def close(self) -> None:
         self._handles.clear()
+
+    def __enter__(self) -> "SafetensorsModelReader":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
     def has_tensor(self, name: str) -> bool:
         return name in self.weight_map
@@ -92,12 +111,12 @@ class SafetensorsModelReader:
         except (TypeError, AttributeError):
             # Safetensors numpy backend raises TypeError/AttributeError on BF16 / F8_E4M3!
             # Read raw bytes directly from the safetensors file header.
-            return self._read_raw_tensor(self.model_dir / shard, name)
+            return self._read_raw_tensor(self._resolve_shard_path(shard), name)
 
     def get_f32(self, name: str) -> np.ndarray:
         """Load any tensor (F32, BF16, F16) as float32 numpy array."""
         shard = self.weight_map[name]
-        path = self.model_dir / shard
+        path = self._resolve_shard_path(shard)
         dtype_str, shape, raw = self._read_raw_bytes(path, name)
         if dtype_str == "F32":
             return np.frombuffer(raw, dtype=np.float32).reshape(shape).copy()
@@ -114,7 +133,7 @@ class SafetensorsModelReader:
     def get_tensor_header_info(self, name: str) -> Tuple[Path, str, Tuple[int, ...], int, int]:
         """Return (shard_path, dtype_str, shape, abs_data_offset, byte_len) for direct pread."""
         shard = self.weight_map[name]
-        path = self.model_dir / shard
+        path = self._resolve_shard_path(shard)
         header, data_base = self._get_parsed_header(path)
         info = header[name]
         start, end = info["data_offsets"]

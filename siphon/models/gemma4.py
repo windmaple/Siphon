@@ -1042,174 +1042,176 @@ class Gemma4Model(nn.Module):
             raw_cfg = json.load(f)
         cfg = Gemma4Config.from_dict(raw_cfg)
         st = SafetensorsModelReader(m_dir)
+        try:
+            prefix = "model.language_model." if st.has_tensor("model.language_model.embed_tokens.weight") else "model."
+            from siphon.kernels import is_fast_mode
 
-        prefix = "model.language_model." if st.has_tensor("model.language_model.embed_tokens.weight") else "model."
-        from siphon.kernels import is_fast_mode
+            D = cfg.hidden_size
+            slice_i = cfg.intermediate_size // cfg.ffn_slices
+            use_cm = is_fast_mode() and dev.type == "tpu" and can_use_colmajor_pair(2 * slice_i, D, D, slice_i)
+            layout = pair_int4_g64_layout(2 * slice_i, D, D, slice_i, colmajor=use_cm)
+            slot_rows, slot_cols = layout["slot_shape"]
+            slot_bytes = slot_rows * slot_cols * 4
+            total_slabs = cfg.num_hidden_layers * cfg.ffn_slices
+            hbm_slots = max(cfg.ffn_slices * 2, int((hbm_expert_gb * (1024**3)) // slot_bytes))
 
-        D = cfg.hidden_size
-        slice_i = cfg.intermediate_size // cfg.ffn_slices
-        use_cm = is_fast_mode() and dev.type == "tpu" and can_use_colmajor_pair(2 * slice_i, D, D, slice_i)
-        layout = pair_int4_g64_layout(2 * slice_i, D, D, slice_i, colmajor=use_cm)
-        slot_rows, slot_cols = layout["slot_shape"]
-        slot_bytes = slot_rows * slot_cols * 4
-        total_slabs = cfg.num_hidden_layers * cfg.ffn_slices
-        hbm_slots = max(cfg.ffn_slices * 2, int((hbm_expert_gb * (1024**3)) // slot_bytes))
-
-        print(
-            f"[siphon/torch] Loading Gemma 4 31B safetensors from {m_dir} on {dev} "
-            f"(L={cfg.num_hidden_layers}, FFN slab={slot_bytes/1e6:.2f} MB, "
-            f"HBM pool={min(hbm_slots, total_slabs)} / {total_slabs} slabs, MRU)",
-            flush=True,
-        )
-
-        def load_i4(name: str) -> Int4G64Lin:
-            w = st.get_f32(name)
-            p_np, s_np = quantize_int4_g64_np(w)
-            return cls._make_i4_lin(p_np, s_np, dev)
-
-        def load_f32(name: str) -> torch.Tensor:
-            return torch.from_numpy(st.get_f32(name)).to(device=dev, dtype=torch.float32)
-
-        emb_w = st.get_f32(f"{prefix}embed_tokens.weight")
-        emb_p, emb_s = quantize_int4_g64_np(emb_w)
-        embed_head = cls._make_embed_head(emb_p, emb_s, dev)
-        del emb_w
-
-        lm_sep = None
-        if not cfg.tie_word_embeddings and st.has_tensor("lm_head.weight"):
-            op, os_ = quantize_int4_g64_np(st.get_f32("lm_head.weight"))
-            lm_sep = cls._make_embed_head(op, os_, dev)
-        final_norm = load_f32(f"{prefix}norm.weight").reshape(-1)
-
-        inv_freq_swa = torch.from_numpy(_make_inv_freq_swa(cfg.head_dim, cfg.rope_theta_swa)).to(dev)
-        inv_freq_full = torch.from_numpy(
-            _make_inv_freq_proportional(cfg.global_head_dim, cfg.rope_theta_full, cfg.partial_rotary_factor_full)
-        ).to(dev)
-
-        layers: List[Gemma4LayerTrunk] = []
-        is_swa_flags = cfg.is_swa
-        use_pallas_cm_attn = use_cm and (D % 128 == 0)
-        for il in range(cfg.num_hidden_layers):
-            lp = f"{prefix}layers.{il}."
-            swa = is_swa_flags[il]
-            hd = cfg.head_dim if swa else cfg.global_head_dim
-            n_kv = cfg.num_key_value_heads if swa else cfg.num_global_key_value_heads
-            v_name = f"{lp}self_attn.v_proj.weight"
-            has_wv = st.has_tensor(v_name)
-            ls_name = f"{lp}layer_scalar"
-            layer_scalar = (
-                load_f32(ls_name).reshape(1)
-                if st.has_tensor(ls_name)
-                else torch.ones((1,), dtype=torch.float32, device=dev)
+            print(
+                f"[siphon/torch] Loading Gemma 4 31B safetensors from {m_dir} on {dev} "
+                f"(L={cfg.num_hidden_layers}, FFN slab={slot_bytes/1e6:.2f} MB, "
+                f"HBM pool={min(hbm_slots, total_slabs)} / {total_slabs} slabs, MRU)",
+                flush=True,
             )
-            if use_pallas_cm_attn and ((cfg.num_attention_heads * hd) % 128 == 0):
-                qp, qs = quantize_int4_g64_np(st.get_f32(f"{lp}self_attn.q_proj.weight"))
-                kp, ks = quantize_int4_g64_np(st.get_f32(f"{lp}self_attn.k_proj.weight"))
-                if has_wv:
-                    vp, vs = quantize_int4_g64_np(st.get_f32(v_name))
-                    qkv_p = np.concatenate([qp, kp, vp], axis=0)
-                    qkv_s = np.concatenate([qs, ks, vs], axis=0)
-                    del vp, vs
-                else:
-                    qkv_p = np.concatenate([qp, kp], axis=0)
-                    qkv_s = np.concatenate([qs, ks], axis=0)
-                del qp, qs, kp, ks
-                wqkv_p_np, wqkv_s_np, _ = pack_int4_g64_colmajor_matrix(
-                    qkv_p, qkv_s, int(qkv_p.shape[0]), D, pad_out_mult=128
-                )
-                del qkv_p, qkv_s
-                op, os_ = quantize_int4_g64_np(st.get_f32(f"{lp}self_attn.o_proj.weight"))
-                wo_p_np, wo_s_np, _ = pack_int4_g64_colmajor_matrix(
-                    op, os_, D, cfg.num_attention_heads * hd, pad_out_mult=128
-                )
-                del op, os_
-                layers.append(
-                    Gemma4LayerTrunk(
-                        is_swa=swa,
-                        head_dim=hd,
-                        n_kv=n_kv,
-                        wq=None,
-                        wk=None,
-                        wv=None,
-                        wo=None,
-                        has_wv=has_wv,
-                        wqkv_p_cm=torch.from_numpy(wqkv_p_np).to(device=dev, dtype=torch.int32),
-                        wqkv_s_cm=torch.from_numpy(wqkv_s_np).to(device=dev, dtype=torch.int32),
-                        wo_p_cm=torch.from_numpy(wo_p_np).to(device=dev, dtype=torch.int32),
-                        wo_s_cm=torch.from_numpy(wo_s_np).to(device=dev, dtype=torch.int32),
-                        q_norm=load_f32(f"{lp}self_attn.q_norm.weight").reshape(-1),
-                        k_norm=load_f32(f"{lp}self_attn.k_norm.weight").reshape(-1),
-                        input_layernorm=load_f32(f"{lp}input_layernorm.weight").reshape(-1),
-                        post_attention_layernorm=load_f32(f"{lp}post_attention_layernorm.weight").reshape(-1),
-                        pre_feedforward_layernorm=load_f32(f"{lp}pre_feedforward_layernorm.weight").reshape(-1),
-                        post_feedforward_layernorm=load_f32(f"{lp}post_feedforward_layernorm.weight").reshape(-1),
-                        layer_scalar=layer_scalar,
-                    )
-                )
-                del wqkv_p_np, wqkv_s_np, wo_p_np, wo_s_np
-            else:
-                wv = load_i4(v_name) if has_wv else None
-                layers.append(
-                    Gemma4LayerTrunk(
-                        is_swa=swa,
-                        head_dim=hd,
-                        n_kv=n_kv,
-                        wq=load_i4(f"{lp}self_attn.q_proj.weight"),
-                        wk=load_i4(f"{lp}self_attn.k_proj.weight"),
-                        wv=wv,
-                        wo=load_i4(f"{lp}self_attn.o_proj.weight"),
-                        q_norm=load_f32(f"{lp}self_attn.q_norm.weight").reshape(-1),
-                        k_norm=load_f32(f"{lp}self_attn.k_norm.weight").reshape(-1),
-                        input_layernorm=load_f32(f"{lp}input_layernorm.weight").reshape(-1),
-                        post_attention_layernorm=load_f32(f"{lp}post_attention_layernorm.weight").reshape(-1),
-                        pre_feedforward_layernorm=load_f32(f"{lp}pre_feedforward_layernorm.weight").reshape(-1),
-                        post_feedforward_layernorm=load_f32(f"{lp}post_feedforward_layernorm.weight").reshape(-1),
-                        layer_scalar=layer_scalar,
-                    )
-                )
-            if (il + 1) % 15 == 0 or il == cfg.num_hidden_layers - 1:
-                print(f"[siphon/torch]   loaded Gemma 4 INT4-g64 attention layer {il+1}/{cfg.num_hidden_layers}", flush=True)
 
-        pool = TpuSyncExpertPool(
-            num_layers=cfg.num_hidden_layers,
-            num_experts_per_layer=cfg.ffn_slices,
-            slot_shape=(slot_rows, slot_cols),
-            hbm_slots=hbm_slots,
-            use_tpu_sync=use_tpu_sync,
-            enable_shm=enable_shm,
-            model_uid=f"gemma4_{'cm_' if use_cm else ''}{m_dir.name[:20]}",
-            eviction_policy="mru",
-            device=dev,
-        )
+            def load_i4(name: str) -> Int4G64Lin:
+                w = st.get_f32(name)
+                p_np, s_np = quantize_int4_g64_np(w)
+                return cls._make_i4_lin(p_np, s_np, dev)
 
-        if not pool.warm_booted:
+            def load_f32(name: str) -> torch.Tensor:
+                return torch.from_numpy(st.get_f32(name)).to(device=dev, dtype=torch.float32)
+
+            emb_w = st.get_f32(f"{prefix}embed_tokens.weight")
+            emb_p, emb_s = quantize_int4_g64_np(emb_w)
+            embed_head = cls._make_embed_head(emb_p, emb_s, dev)
+            del emb_w
+
+            lm_sep = None
+            if not cfg.tie_word_embeddings and st.has_tensor("lm_head.weight"):
+                op, os_ = quantize_int4_g64_np(st.get_f32("lm_head.weight"))
+                lm_sep = cls._make_embed_head(op, os_, dev)
+            final_norm = load_f32(f"{prefix}norm.weight").reshape(-1)
+
+            inv_freq_swa = torch.from_numpy(_make_inv_freq_swa(cfg.head_dim, cfg.rope_theta_swa)).to(dev)
+            inv_freq_full = torch.from_numpy(
+                _make_inv_freq_proportional(cfg.global_head_dim, cfg.rope_theta_full, cfg.partial_rotary_factor_full)
+            ).to(dev)
+
+            layers: List[Gemma4LayerTrunk] = []
+            is_swa_flags = cfg.is_swa
+            use_pallas_cm_attn = use_cm and (D % 128 == 0)
             for il in range(cfg.num_hidden_layers):
-                lp = f"{prefix}layers.{il}.mlp."
-                gate_p, gate_s = quantize_int4_g64_np(st.get_f32(f"{lp}gate_proj.weight"))
-                up_p, up_s = quantize_int4_g64_np(st.get_f32(f"{lp}up_proj.weight"))
-                dn_p, dn_s = quantize_int4_g64_np(st.get_f32(f"{lp}down_proj.weight"))
-                blobs = []
-                for s in range(cfg.ffn_slices):
-                    r0, r1 = s * slice_i, (s + 1) * slice_i
-                    c0_p, c1_p = r0 // 2, r1 // 2
-                    c0_s, c1_s = r0 // 64, r1 // 64
-                    blobs.append(
-                        _pack_ffn_slice_int4_g64(
-                            gate_p[r0:r1],
-                            gate_s[r0:r1],
-                            up_p[r0:r1],
-                            up_s[r0:r1],
-                            dn_p[:, c0_p:c1_p],
-                            dn_s[:, c0_s:c1_s],
-                            layout,
+                lp = f"{prefix}layers.{il}."
+                swa = is_swa_flags[il]
+                hd = cfg.head_dim if swa else cfg.global_head_dim
+                n_kv = cfg.num_key_value_heads if swa else cfg.num_global_key_value_heads
+                v_name = f"{lp}self_attn.v_proj.weight"
+                has_wv = st.has_tensor(v_name)
+                ls_name = f"{lp}layer_scalar"
+                layer_scalar = (
+                    load_f32(ls_name).reshape(1)
+                    if st.has_tensor(ls_name)
+                    else torch.ones((1,), dtype=torch.float32, device=dev)
+                )
+                if use_pallas_cm_attn and ((cfg.num_attention_heads * hd) % 128 == 0):
+                    qp, qs = quantize_int4_g64_np(st.get_f32(f"{lp}self_attn.q_proj.weight"))
+                    kp, ks = quantize_int4_g64_np(st.get_f32(f"{lp}self_attn.k_proj.weight"))
+                    if has_wv:
+                        vp, vs = quantize_int4_g64_np(st.get_f32(v_name))
+                        qkv_p = np.concatenate([qp, kp, vp], axis=0)
+                        qkv_s = np.concatenate([qs, ks, vs], axis=0)
+                        del vp, vs
+                    else:
+                        qkv_p = np.concatenate([qp, kp], axis=0)
+                        qkv_s = np.concatenate([qs, ks], axis=0)
+                    del qp, qs, kp, ks
+                    wqkv_p_np, wqkv_s_np, _ = pack_int4_g64_colmajor_matrix(
+                        qkv_p, qkv_s, int(qkv_p.shape[0]), D, pad_out_mult=128
+                    )
+                    del qkv_p, qkv_s
+                    op, os_ = quantize_int4_g64_np(st.get_f32(f"{lp}self_attn.o_proj.weight"))
+                    wo_p_np, wo_s_np, _ = pack_int4_g64_colmajor_matrix(
+                        op, os_, D, cfg.num_attention_heads * hd, pad_out_mult=128
+                    )
+                    del op, os_
+                    layers.append(
+                        Gemma4LayerTrunk(
+                            is_swa=swa,
+                            head_dim=hd,
+                            n_kv=n_kv,
+                            wq=None,
+                            wk=None,
+                            wv=None,
+                            wo=None,
+                            has_wv=has_wv,
+                            wqkv_p_cm=torch.from_numpy(wqkv_p_np).to(device=dev, dtype=torch.int32),
+                            wqkv_s_cm=torch.from_numpy(wqkv_s_np).to(device=dev, dtype=torch.int32),
+                            wo_p_cm=torch.from_numpy(wo_p_np).to(device=dev, dtype=torch.int32),
+                            wo_s_cm=torch.from_numpy(wo_s_np).to(device=dev, dtype=torch.int32),
+                            q_norm=load_f32(f"{lp}self_attn.q_norm.weight").reshape(-1),
+                            k_norm=load_f32(f"{lp}self_attn.k_norm.weight").reshape(-1),
+                            input_layernorm=load_f32(f"{lp}input_layernorm.weight").reshape(-1),
+                            post_attention_layernorm=load_f32(f"{lp}post_attention_layernorm.weight").reshape(-1),
+                            pre_feedforward_layernorm=load_f32(f"{lp}pre_feedforward_layernorm.weight").reshape(-1),
+                            post_feedforward_layernorm=load_f32(f"{lp}post_feedforward_layernorm.weight").reshape(-1),
+                            layer_scalar=layer_scalar,
                         )
                     )
-                pool.populate_batch(
-                    [pool.global_id(il, s) for s in range(cfg.ffn_slices)],
-                    np.stack(blobs, axis=0),
-                )
+                    del wqkv_p_np, wqkv_s_np, wo_p_np, wo_s_np
+                else:
+                    wv = load_i4(v_name) if has_wv else None
+                    layers.append(
+                        Gemma4LayerTrunk(
+                            is_swa=swa,
+                            head_dim=hd,
+                            n_kv=n_kv,
+                            wq=load_i4(f"{lp}self_attn.q_proj.weight"),
+                            wk=load_i4(f"{lp}self_attn.k_proj.weight"),
+                            wv=wv,
+                            wo=load_i4(f"{lp}self_attn.o_proj.weight"),
+                            q_norm=load_f32(f"{lp}self_attn.q_norm.weight").reshape(-1),
+                            k_norm=load_f32(f"{lp}self_attn.k_norm.weight").reshape(-1),
+                            input_layernorm=load_f32(f"{lp}input_layernorm.weight").reshape(-1),
+                            post_attention_layernorm=load_f32(f"{lp}post_attention_layernorm.weight").reshape(-1),
+                            pre_feedforward_layernorm=load_f32(f"{lp}pre_feedforward_layernorm.weight").reshape(-1),
+                            post_feedforward_layernorm=load_f32(f"{lp}post_feedforward_layernorm.weight").reshape(-1),
+                            layer_scalar=layer_scalar,
+                        )
+                    )
                 if (il + 1) % 15 == 0 or il == cfg.num_hidden_layers - 1:
-                    print(f"[siphon/torch]   packed Gemma 4 FFN slabs layer {il+1}/{cfg.num_hidden_layers}", flush=True)
+                    print(f"[siphon/torch]   loaded Gemma 4 INT4-g64 attention layer {il+1}/{cfg.num_hidden_layers}", flush=True)
+
+            pool = TpuSyncExpertPool(
+                num_layers=cfg.num_hidden_layers,
+                num_experts_per_layer=cfg.ffn_slices,
+                slot_shape=(slot_rows, slot_cols),
+                hbm_slots=hbm_slots,
+                use_tpu_sync=use_tpu_sync,
+                enable_shm=enable_shm,
+                model_uid=f"gemma4_{'cm_' if use_cm else ''}{m_dir.name[:20]}",
+                eviction_policy="mru",
+                device=dev,
+            )
+
+            if not pool.warm_booted:
+                for il in range(cfg.num_hidden_layers):
+                    lp = f"{prefix}layers.{il}.mlp."
+                    gate_p, gate_s = quantize_int4_g64_np(st.get_f32(f"{lp}gate_proj.weight"))
+                    up_p, up_s = quantize_int4_g64_np(st.get_f32(f"{lp}up_proj.weight"))
+                    dn_p, dn_s = quantize_int4_g64_np(st.get_f32(f"{lp}down_proj.weight"))
+                    blobs = []
+                    for s in range(cfg.ffn_slices):
+                        r0, r1 = s * slice_i, (s + 1) * slice_i
+                        c0_p, c1_p = r0 // 2, r1 // 2
+                        c0_s, c1_s = r0 // 64, r1 // 64
+                        blobs.append(
+                            _pack_ffn_slice_int4_g64(
+                                gate_p[r0:r1],
+                                gate_s[r0:r1],
+                                up_p[r0:r1],
+                                up_s[r0:r1],
+                                dn_p[:, c0_p:c1_p],
+                                dn_s[:, c0_s:c1_s],
+                                layout,
+                            )
+                        )
+                    pool.populate_batch(
+                        [pool.global_id(il, s) for s in range(cfg.ffn_slices)],
+                        np.stack(blobs, axis=0),
+                    )
+                    if (il + 1) % 15 == 0 or il == cfg.num_hidden_layers - 1:
+                        print(f"[siphon/torch]   packed Gemma 4 FFN slabs layer {il+1}/{cfg.num_hidden_layers}", flush=True)
+        finally:
+            st.close()
 
         slab_sched = (
             build_interleaved_slab_schedule(cfg.num_hidden_layers, cfg.ffn_slices, pool.hbm_slots, dev)
