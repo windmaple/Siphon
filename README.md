@@ -2,7 +2,7 @@
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/windmaple/Siphon/blob/main/notebooks/siphon_colab_tpu_v5e.ipynb)
 
-Tiered Mixture-of-Experts (MoE) and dense-slab inference engine for Cloud TPU powered by **TorchTPU (`torch_tpu`)** and **[google/tpu-sync](https://github.com/google/tpu-sync)** (`tpu-sync-torch`).
+Tiered Mixture-of-Experts (MoE) and dense-slab inference engine for Cloud TPU powered by **TorchTPU (`torch_tpu`)**, **[google/tpu-sync](https://github.com/google/tpu-sync)** (`tpu-sync-torch`), and **[TPU Agent Suite](https://github.com/google-pytorch/tpu-agent-suite)**.
 
 Siphon runs 26B-35B sparse MoE and dense models on a single 16 GiB Cloud TPU `v5e-1` chip by combining three storage tiers:
 
@@ -22,6 +22,20 @@ Measured on a single `v5litepod-1` chip (16 GiB HBM, `SIPHON_PRECISION=fast` wit
 | 4 | **Meta-Muse-Glimmer-1.5-30B** | 30B dense (15 GB) | 52L Dense 6-Slab SwiGLU (Pallas INT4-g64) | **321.2 tok/s** | **23.41 tok/s** | 100.0% HBM hit (312/312 slabs pinned, 0 DMA), CPU embed + INT4 trunk |
 | 5 | **Qwen4-35B-A3B** | 35B (+20B PLE) / 3B active (106 GB) | 40L HC+PLE+GDN MoE (Pallas INT4-g64) | **181.5 tok/s** | **20.87 tok/s** | 97.1% HBM hit (22/40 layers pinned), 10.6-13.8 GB/s H2D, 41 GB SSD PLE |
 | 6 | **Gemma-4-31B-it** | 31B dense (18 GB) | 60L Dense 6-Slab GeGLU (Pallas INT4-g64) | **118.1 tok/s** | **12.53 tok/s** | 91.1% HBM hit (328/360 pinned, R=3 ring DMA), 18.5 GB/s H2D, INT8 SWA KV |
+
+## Gemma-4-31B-it performance progression on Cloud TPU v5e-1
+
+Measured on a single 16 GiB Cloud TPU `v5e-1` (`v5litepod-1`) across five verified optimization stages:
+
+| Stage | Optimization milestone | Prefill | Decode | Key changes & telemetry |
+| -: | :--- | ---: | ---: | :--- |
+| 1 | **Baseline eager TorchTPU + `tpu-sync` MRU slabs** | 1.39 tok/s | 0.15 tok/s | Eager per-slab INT4-g64 dequant, FP32 matmuls & KV cache, synchronous `tpu-sync` H2D (`14.1 GB/s`), 6.0 GiB HBM pool |
+| 2 | **Fast BF16 + whole-block `torch.compile` + async `tpu-sync` DMA** | 79.52 tok/s | 1.59 tok/s | Pure-int32 zero-split dequant, batched 6-slab FFN, padded single-pass prefill (`valid_len`), BF16 KV cache, overlapped async H2D (`19.2 GB/s`) |
+| 3 | **Col-major Mosaic TPU Pallas VMEM FFN + custom Pallas INT4 `lm_head` (TPU Agent Suite)** | 95.3 tok/s | 5.04 tok/s | Single-load col-major INT4-g64 Pallas VMEM GeGLU FFN (`~234 GB/s`), custom Pallas INT4-g64 col-major `lm_head` GEMV (`~312 GB/s`), 9.0 GiB pool (`314/360` slabs = `86.0%` hit) |
+| 4 | **Signed XOR+shift Pallas VMEM + Pallas attention + INT8 SWA KV + whole-layer decode** | **141.6 tok/s** | 9.10 tok/s | Vectorized signed XOR+shift VMEM unpacking (`~303 GB/s`), col-major Pallas `wqkv`/`wo`, per-vector symmetric INT8 SWA KV (50 layers halved `0.78 -> 0.39 GiB`), fused single-graph `gemma4_decode_layer_fast`, 9.4 GiB pool (8 interleaved whole-layer streaming layers) |
+| 5 | **Lock-free `R=3` slab-granularity ring-buffered DMA** | 118.1 tok/s | **12.53 tok/s** | Minimum-scratch ring buffer (`buf_k=1, R=3`: 3 scratch slabs vs 12 whole-layer slots), eliminates per-layer `sync_device()` pipeline stalls, `328/360` pinned slabs (`91.1%` HBM hit, 32 streamed slabs/token, `18.5 GB/s` effective H2D) |
+
+End-to-end, these optimizations deliver **~85x** faster prefill and **~84x** faster decode over the baseline, approaching the measured 0-DMA 60-layer TPU compute ceiling of **19.58 tok/s** (`51.08 ms/tok`).
 
 ## Supported models (6 verified)
 
