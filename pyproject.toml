@@ -31,4 +31,4 @@ siphon = "siphon.cli:main"
 include = ["siphon*"]
 
 [tool.setuptools.package-data]
-siphon = ["csrc/*.cpp", "csrc/*.hpp"]
+siphon = ["csrc/*.cpp", "csrc/*.hpp", "csrc/*.h"]

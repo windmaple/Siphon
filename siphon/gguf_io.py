@@ -70,14 +70,20 @@ def get_dequant_lib() -> ctypes.CDLL:
 
     csrc_dir = Path(__file__).parent / "csrc"
     cpp_path = csrc_dir / "dequant_bridge.cpp"
-    hdr_path = csrc_dir / "glimmer_host_dequant.hpp"
-    so_path = csrc_dir / "libsiphon_dequant.so"
+    src_files = [cpp_path, *csrc_dir.glob("*.hpp"), *csrc_dir.glob("*.h")]
+    latest_mtime = max(p.stat().st_mtime for p in src_files if p.exists())
 
-    need_build = (
-        (not so_path.exists())
-        or (cpp_path.stat().st_mtime > so_path.stat().st_mtime)
-        or (hdr_path.exists() and hdr_path.stat().st_mtime > so_path.stat().st_mtime)
-    )
+    so_path = csrc_dir / "libsiphon_dequant.so"
+    if not os.access(csrc_dir, os.W_OK):
+        cache_dir = Path.home() / ".cache" / "siphon"
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            cache_dir = Path(f"/tmp/siphon_cache_{os.getuid()}")
+            cache_dir.mkdir(parents=True, exist_ok=True)
+        so_path = cache_dir / "libsiphon_dequant.so"
+
+    need_build = (not so_path.exists()) or (latest_mtime > so_path.stat().st_mtime)
     if need_build:
         cmd = [
             "g++", "-O3", "-std=c++20", "-shared", "-fPIC", "-fopenmp",
@@ -87,7 +93,12 @@ def get_dequant_lib() -> ctypes.CDLL:
         ]
         if os.uname().sysname == "Linux":
             cmd.insert(2, "-march=native")
-        subprocess.run(cmd, check=True)
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"Failed to compile Siphon C++ dequantizer ({' '.join(cmd)}):\n"
+                f"{res.stderr or res.stdout}"
+            )
 
     lib = ctypes.CDLL(str(so_path))
     lib.siphon_dequant_rows_f32.argtypes = [
