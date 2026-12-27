@@ -216,18 +216,17 @@ class SiphonEngine:
             and bool(list(self.model_dir.glob("*.gguf")))
         )
         if is_gguf:
-            g_probe = GgufModelReader(self.model_dir, load_tokenizer_meta=True)
-            arch = g_probe.arch
-            self.model_type = arch
-            # Prefer tokenizer.json next to GGUF if present; otherwise build from GGUF metadata
-            tok_dir = self.model_dir.parent if self.model_dir.is_file() else self.model_dir
-            if (tok_dir / "tokenizer.json").exists():
-                self.tokenizer = load_tokenizer(tok_dir)
-            else:
-                self.tokenizer = build_tokenizer_from_gguf(g_probe)
-            eos_meta = g_probe.meta.get("tokenizer.ggml.eos_token_id")
-            eot_meta = g_probe.meta.get("tokenizer.ggml.eot_token_id")
-            g_probe.close()
+            with GgufModelReader(self.model_dir, load_tokenizer_meta=True) as g_probe:
+                arch = g_probe.arch
+                self.model_type = arch
+                # Prefer tokenizer.json next to GGUF if present; otherwise build from GGUF metadata
+                tok_dir = self.model_dir.parent if self.model_dir.is_file() else self.model_dir
+                if (tok_dir / "tokenizer.json").exists():
+                    self.tokenizer = load_tokenizer(tok_dir)
+                else:
+                    self.tokenizer = build_tokenizer_from_gguf(g_probe)
+                eos_meta = g_probe.meta.get("tokenizer.ggml.eos_token_id")
+                eot_meta = g_probe.meta.get("tokenizer.ggml.eot_token_id")
 
             if arch in ("qwen35moe", "qwen3_5_moe"):
                 self.model = Qwen36Model.from_gguf(

@@ -32,6 +32,8 @@ import numpy as np
 import torch
 
 _FORCE_CPU = os.environ.get("SIPHON_FORCE_CPU", "").strip().lower() in ("1", "true", "yes")
+# POSIX shared-memory mount required by google/tpu-sync-torch's RAIDEN SHM transport.
+_POSIX_SHM_DIR = "/dev/shm"  # noqa: S108
 
 if _FORCE_CPU:
     HAS_TORCH_TPU = False
@@ -202,21 +204,6 @@ class TpuSyncExpertPool:
                 self._ssd_fd = os.open(str(self._ssd_path), os.O_RDWR | os.O_CREAT, 0o644)
                 os.ftruncate(self._ssd_fd, expected_bytes)
 
-        # Tier 1: Allocate tile-aligned HBM pool tensor on TorchTPU (or CPU)
-        self.hbm_pool = torch.zeros(
-            (self.hbm_slots, self.slot_rows, self.slot_cols),
-            dtype=torch.int32,
-            device=self.device,
-        )
-
-        # Tier 1 LRU state: global_id -> hbm_slot
-        self._lru: OrderedDict[int, int] = OrderedDict()
-        self._free_slots: List[int] = list(range(self.hbm_slots - 1, -1, -1))
-
-        # Tier 2 LRU state (only active when uses_ssd_tier=True): global_id -> host_slot
-        self._host_lru: OrderedDict[int, int] = OrderedDict()
-        self._free_host_slots: List[int] = list(range(self.host_slots - 1, -1, -1))
-
         # Tier 2 backing: tpu-sync-torch zero-copy /dev/shm DMA slab OR CPU fallback array
         self._mgr = None
         self._shm_memmap: Optional[np.memmap] = None
@@ -224,12 +211,31 @@ class TpuSyncExpertPool:
         self._host_fallback: Optional[np.ndarray] = None
         self.warm_booted = False
 
-        if self.use_tpu_sync:
-            self._init_tpu_sync_slab(model_uid)
-        else:
-            self._host_fallback = np.zeros(
-                (self.host_slots, self.slot_rows, self.slot_cols), dtype=np.int32
+        try:
+            # Tier 1: Allocate tile-aligned HBM pool tensor on TorchTPU (or CPU)
+            self.hbm_pool = torch.zeros(
+                (self.hbm_slots, self.slot_rows, self.slot_cols),
+                dtype=torch.int32,
+                device=self.device,
             )
+
+            # Tier 1 LRU state: global_id -> hbm_slot
+            self._lru: OrderedDict[int, int] = OrderedDict()
+            self._free_slots: List[int] = list(range(self.hbm_slots - 1, -1, -1))
+
+            # Tier 2 LRU state (only active when uses_ssd_tier=True): global_id -> host_slot
+            self._host_lru: OrderedDict[int, int] = OrderedDict()
+            self._free_host_slots: List[int] = list(range(self.host_slots - 1, -1, -1))
+
+            if self.use_tpu_sync:
+                self._init_tpu_sync_slab(model_uid)
+            else:
+                self._host_fallback = np.zeros(
+                    (self.host_slots, self.slot_rows, self.slot_cols), dtype=np.int32
+                )
+        except Exception:
+            self.close()
+            raise
 
         if self._ssd_is_prepopulated:
             self.warm_booted = True
@@ -237,8 +243,8 @@ class TpuSyncExpertPool:
     def _init_tpu_sync_slab(self, model_uid: Optional[str]) -> None:
         assert _TorchKVCacheManager is not None
         # Reap any orphaned ephemeral SHM files left behind by previously SIGKILLed runs
-        if os.path.isdir("/dev/shm"):
-            for fname in os.listdir("/dev/shm"):
+        if os.path.isdir(_POSIX_SHM_DIR):
+            for fname in os.listdir(_POSIX_SHM_DIR):
                 if not fname.startswith("siphon_ephem_"):
                     continue
                 parts = fname.split("_")
@@ -246,7 +252,7 @@ class TpuSyncExpertPool:
                     pid = int(parts[2])
                     if pid != os.getpid() and not os.path.exists(f"/proc/{pid}"):
                         try:
-                            os.unlink(os.path.join("/dev/shm", fname))
+                            os.unlink(os.path.join(_POSIX_SHM_DIR, fname))
                         except OSError:
                             pass
         if self.enable_shm and model_uid and not self.uses_ssd_tier:
@@ -256,7 +262,7 @@ class TpuSyncExpertPool:
             shm_key = f"siphon_ephem_{os.getpid()}_{id(self)}"
             srv_name = "e0"
 
-        shm_file = f"/dev/shm/{shm_key}_{srv_name}_dev_0"
+        shm_file = os.path.join(_POSIX_SHM_DIR, f"{shm_key}_{srv_name}_dev_0")
         shm_lock = f"{shm_file}.lock"
         existed_before = os.path.exists(shm_file)
 

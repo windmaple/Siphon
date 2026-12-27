@@ -173,17 +173,21 @@ class SsdPleTable:
         self._fds: Dict[str, int] = {}
         self._shards: List[Tuple[int, int, int, int, str]] = []
         cur_row = 0
-        for s_idx in range(cfg.split_ngram_parts):
-            tname = f"{prefix}.ngram_embedding.shard_{s_idx}.weight"
-            if not reader.has_tensor(tname):
-                break
-            path, dtype_str, shape, abs_off, _ = reader.get_tensor_header_info(tname)
-            p_str = str(path)
-            if p_str not in self._fds:
-                self._fds[p_str] = os.open(p_str, os.O_RDONLY)
-            n_rows = int(shape[0])
-            self._shards.append((self._fds[p_str], abs_off, cur_row, cur_row + n_rows, dtype_str))
-            cur_row += n_rows
+        try:
+            for s_idx in range(cfg.split_ngram_parts):
+                tname = f"{prefix}.ngram_embedding.shard_{s_idx}.weight"
+                if not reader.has_tensor(tname):
+                    break
+                path, dtype_str, shape, abs_off, _ = reader.get_tensor_header_info(tname)
+                p_str = str(path)
+                if p_str not in self._fds:
+                    self._fds[p_str] = os.open(p_str, os.O_RDONLY)
+                n_rows = int(shape[0])
+                self._shards.append((self._fds[p_str], abs_off, cur_row, cur_row + n_rows, dtype_str))
+                cur_row += n_rows
+        except Exception:
+            self.close()
+            raise
         self._shard_starts = np.array([s[2] for s in self._shards], dtype=np.int64)
         self.total_rows = cur_row
 

@@ -127,14 +127,13 @@ def _load_tokenizer_and_type_lightweight(model_dir: Path) -> Tuple[Any, str]:
         and bool(list(model_dir.glob("*.gguf")))
     )
     if is_gguf:
-        g_probe = GgufModelReader(model_dir, load_tokenizer_meta=True)
-        arch = g_probe.arch
-        tok_dir = model_dir.parent if model_dir.is_file() else model_dir
-        if (tok_dir / "tokenizer.json").exists():
-            tok = load_tokenizer(tok_dir)
-        else:
-            tok = build_tokenizer_from_gguf(g_probe)
-        g_probe.close()
+        with GgufModelReader(model_dir, load_tokenizer_meta=True) as g_probe:
+            arch = g_probe.arch
+            tok_dir = model_dir.parent if model_dir.is_file() else model_dir
+            if (tok_dir / "tokenizer.json").exists():
+                tok = load_tokenizer(tok_dir)
+            else:
+                tok = build_tokenizer_from_gguf(g_probe)
         if arch in ("glimmer", "muse-glimmer", "muse_glimmer"):
             arch = "glimmer"
         elif arch in ("gemma4", "gemma4_text"):
