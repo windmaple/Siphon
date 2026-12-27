@@ -336,6 +336,8 @@ class TpuSyncExpertPool:
             self._ssd_fd = None
         self._mgr = None
         self._cleanup_shm()
+        self.hbm_pool = None
+        self._host_fallback = None
 
     @property
     def backend_name(self) -> str:

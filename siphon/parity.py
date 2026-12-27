@@ -949,6 +949,7 @@ def run_full_parity(
     allow_cpu_candidate: bool = False,
     tpu_fp32_precision: Optional[str] = None,
     in_process_candidate: bool = False,
+    reuse_reference: bool = True,
 ) -> Dict[str, Any]:
     """Run full probe -> isolated CPU ref -> TPU cand -> compare workflow.
 
@@ -1041,11 +1042,39 @@ def run_full_parity(
                 f"Last output:\n{snippet}"
             )
 
-    print(
-        "[parity] Step 2/4: Capturing CPU reference (isolated process, SIPHON_FORCE_CPU=1)...",
-        flush=True,
-    )
-    _spawn_capture("reference", cpu_hbm_expert_gb, ref_prefix, force_cpu=True)
+    can_reuse_ref = False
+    ref_json = Path(f"{ref_prefix}.json")
+    if reuse_reference and ref_json.exists():
+        try:
+            ref_meta = json.loads(ref_json.read_text(encoding="utf-8"))
+            storage = ref_meta.get("storage", "single_file")
+            data_ok = (
+                Path(f"{ref_prefix}_prompts").is_dir()
+                if storage == "per_prompt"
+                else Path(f"{ref_prefix}.safetensors").exists()
+            )
+            if (
+                data_ok
+                and ref_meta.get("role") == "reference"
+                and ref_meta.get("device") == "cpu"
+                and ref_meta.get("probe_sha256") == p_manifest["probe_sha256"]
+            ):
+                can_reuse_ref = True
+        except (OSError, json.JSONDecodeError):
+            can_reuse_ref = False
+
+    if can_reuse_ref:
+        print(
+            f"[parity] Step 2/4: Reusing cached CPU reference in {ref_json} "
+            f"(probe_sha256={p_manifest['probe_sha256']})",
+            flush=True,
+        )
+    else:
+        print(
+            "[parity] Step 2/4: Capturing CPU reference (isolated process, SIPHON_FORCE_CPU=1)...",
+            flush=True,
+        )
+        _spawn_capture("reference", cpu_hbm_expert_gb, ref_prefix, force_cpu=True)
 
     if in_process_candidate:
         print(

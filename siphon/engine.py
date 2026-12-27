@@ -483,13 +483,28 @@ class SiphonEngine:
             mxfp8_pool.reset_telemetry()
 
     def close(self) -> None:
-        self.model.expert_pool.close()
-        mxfp8_pool = getattr(self.model, "mxfp8_pool", None)
+        import gc
+
+        model = self.model
+        if model is None:
+            return
+        pool = getattr(model, "expert_pool", None)
+        if pool is not None:
+            pool.close()
+        mxfp8_pool = getattr(model, "mxfp8_pool", None)
         if mxfp8_pool is not None:
             mxfp8_pool.close()
-        ple = getattr(self.model, "ple_table", None)
+        ple = getattr(model, "ple_table", None)
         if ple is not None:
             ple.close()
+        self.model = None
+        gc.collect()
+        tpu_mod = getattr(torch, "tpu", None)
+        if tpu_mod is not None and hasattr(tpu_mod, "empty_cache"):
+            try:
+                tpu_mod.empty_cache()
+            except RuntimeError:
+                pass
 
     def __enter__(self) -> "SiphonEngine":
         return self
