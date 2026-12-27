@@ -106,15 +106,6 @@ def get_ragged_dot_fn() -> Optional[Callable]:
     return None
 
 
-def get_splash_sdpa_fn() -> Optional[Callable]:
-    """Return `torch.tpu.ops.splash_sdpa` if available on TPU."""
-    if os.environ.get("SIPHON_DISABLE_SPLASH", "0") == "1":
-        return None
-    tpu_mod = getattr(torch, "tpu", None)
-    ops_mod = getattr(tpu_mod, "ops", None) if tpu_mod is not None else None
-    return getattr(ops_mod, "splash_sdpa", None) if ops_mod is not None else None
-
-
 # ---------------------------------------------------------------------------
 # Lazy `torch.compile(backend="tpu")` cache
 # ---------------------------------------------------------------------------
@@ -886,50 +877,6 @@ def _make_qwen36_gdn_block_fn(hk: int, hv: int, S: int, eps: float, is_decode: b
     return _fn
 
 
-def qwen36_gdn_block_fast(
-    x: torch.Tensor,
-    layer: Any,
-    conv_hist: torch.Tensor,
-    gdn_st: torch.Tensor,
-    *,
-    hk: int,
-    hv: int,
-    S: int,
-    eps: float,
-    valid_len: int,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Single-graph compiled Qwen3.6/Ornith GDN block (norm+proj+conv+WY-GDN+out+residual)."""
-    T = int(x.shape[0])
-    dev = x.device
-    is_decode = T == 1
-    key = f"q36_gdn_{hk}_{hv}_{S}_{eps:.2g}_{int(is_decode)}"
-    fn = _get_compiled(key, _make_qwen36_gdn_block_fn(hk, hv, S, eps, is_decode), dev)
-    if valid_len < T:
-        vmask = (torch.arange(T, device=dev) < valid_len).unsqueeze(-1)
-    else:
-        vmask = torch.ones((T, 1), dtype=torch.bool, device=dev)
-    x_new, ext, st_new = fn(
-        x,
-        layer.attn_norm,
-        layer.in_proj_qkv.q,
-        layer.in_proj_qkv.scale,
-        layer.in_proj_z.q,
-        layer.in_proj_z.scale,
-        layer.w_alpha,
-        layer.w_beta,
-        layer.conv1d,
-        layer.dt_bias,
-        layer.ssm_a,
-        layer.ssm_norm,
-        layer.out_proj.q,
-        layer.out_proj.scale,
-        conv_hist,
-        gdn_st,
-        vmask,
-    )
-    return x_new, ext[valid_len : valid_len + 3], st_new
-
-
 def _make_qwen36_router_shared_fn(top_k: int, eps: float) -> Callable:
     def _int8_mm(x_b: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor) -> torch.Tensor:
         return torch.matmul(x_b, w_q.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32) * w_s.to(torch.float32)
@@ -1026,22 +973,6 @@ def _make_qwen36_full_attn_qkv_fn(n_head: int, n_kv: int, hd: int, n_rot: int, t
     return _fn
 
 
-def _make_qwen36_full_attn_out_fn() -> Callable:
-    def _fn(
-        x: torch.Tensor,
-        attn_out: torch.Tensor,
-        gate_a: torch.Tensor,
-        o_q: torch.Tensor,
-        o_s: torch.Tensor,
-    ) -> torch.Tensor:
-        T = attn_out.shape[0]
-        gated = (attn_out * torch.sigmoid(gate_a)).reshape(T, -1).to(torch.bfloat16)
-        y = torch.matmul(gated, o_q.to(torch.bfloat16).transpose(-1, -2)).to(torch.float32) * o_s.to(torch.float32)
-        return x + y
-
-    return _fn
-
-
 def qwen36_full_attn_qkv_rope_fast(
     x: torch.Tensor, layer: Any, positions: torch.Tensor, *, n_head: int, n_kv: int, hd: int, n_rot: int, theta: float, eps: float
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1054,14 +985,6 @@ def qwen36_full_attn_qkv_rope_fast(
         layer.v_proj.q, layer.v_proj.scale,
         layer.q_norm, layer.k_norm, positions,
     )
-
-
-def qwen36_full_attn_out_fast(
-    x: torch.Tensor, attn_out: torch.Tensor, gate_a: torch.Tensor, layer: Any
-) -> torch.Tensor:
-    key = f"q36_fa_out_{layer.o_proj.q.shape[0]}_{layer.o_proj.q.shape[1]}"
-    fn = _get_compiled(key, _make_qwen36_full_attn_out_fn(), x.device)
-    return fn(x, attn_out, gate_a, layer.o_proj.q, layer.o_proj.scale)
 
 
 # ---------------------------------------------------------------------------

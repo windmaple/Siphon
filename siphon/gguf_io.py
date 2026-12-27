@@ -257,10 +257,7 @@ class GgufModelReader:
         if isinstance(paths, (str, Path)):
             p = Path(paths)
             if p.is_dir():
-                ggufs = sorted(
-                    g for g in p.glob("*.gguf")
-                    if "engram" not in g.name.lower() and "mmproj" not in g.name.lower() and "dspark" not in g.name.lower()
-                )
+                ggufs = sorted(g for g in p.glob("*.gguf") if "mmproj" not in g.name.lower())
                 if not ggufs:
                     ggufs = sorted(p.glob("*.gguf"))
                 if not ggufs:
@@ -344,27 +341,6 @@ class GgufModelReader:
     def arch(self) -> str:
         return str(self.meta.get("general.architecture", ""))
 
-    def meta_int(self, key: str, default: int = 0) -> int:
-        v = self.meta.get(key)
-        return int(v) if v is not None else default
-
-    def meta_float(self, key: str, default: float = 0.0) -> float:
-        v = self.meta.get(key)
-        return float(v) if v is not None else default
-
-    def pack_single_expert_int4_g64(
-        self, gate_name: str, up_name: str, down_name: str, expert_idx: int, layout: dict
-    ) -> np.ndarray:
-        """Read & pack one expert from 3D GGUF tensors -> int32 [slot_rows, slot_cols] (for on-demand SSD Tier 3)."""
-        from siphon.quant import pack_pair_int4_g64_prequant
-
-        gp, gs = self.get_expert_slice_int4_g64(gate_name, expert_idx)
-        up, us = self.get_expert_slice_int4_g64(up_name, expert_idx)
-        dp, ds = self.get_expert_slice_int4_g64(down_name, expert_idx)
-        gu_p = np.concatenate([gp, up], axis=0)
-        gu_s = np.concatenate([gs, us], axis=0)
-        return pack_pair_int4_g64_prequant(gu_p, gu_s, dp, ds, layout)
-
     def get_int4_g64(self, name: str) -> Tuple[np.ndarray, np.ndarray]:
         """Read and quantize a 2D GGUF tensor [cols, rows] to INT4-g64 ([rows, cols//2] u8, [rows, cols//64] u16)."""
         ent = self.tensors[name]
@@ -399,18 +375,6 @@ class GgufModelReader:
         raw = self.get_raw_bytes(name)
         return dequant_raw_to_int8(raw, ent.qtype, n_rows, n_cols)
 
-    def get_expert_slice_int4_g64(
-        self, name: str, expert_idx: int
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        """Read and quantize a single expert [rows, cols] from a 3D GGUF expert tensor [cols, rows, E]."""
-        ent = self.tensors[name]
-        assert len(ent.dims) == 3, f"Expected 3D expert tensor, got {ent.dims}"
-        n_cols, n_rows, _ = ent.dims
-        rb = ggml_row_bytes(ent.qtype, n_cols)
-        exp_bytes = rb * n_rows
-        raw = self.get_raw_bytes(name, expert_idx * exp_bytes, exp_bytes)
-        return dequant_raw_to_int4_g64(raw, ent.qtype, n_rows, n_cols)
-
     def get_all_experts_int4_g64(self, name: str) -> Tuple[np.ndarray, np.ndarray]:
         """Read and quantize all experts from 3D GGUF tensor [cols, rows, E] -> ([E, rows, cols//2], [E, rows, cols//64])."""
         ent = self.tensors[name]
@@ -419,14 +383,6 @@ class GgufModelReader:
         raw = self.get_raw_bytes(name)
         p, s = dequant_raw_to_int4_g64(raw, ent.qtype, n_exp * n_rows, n_cols)
         return p.reshape(n_exp, n_rows, n_cols // 2), s.reshape(n_exp, n_rows, n_cols // 64)
-
-    def read_row_f32(self, name: str, row_idx: int) -> np.ndarray:
-        """Direct SSD `os.pread` of a single row from a 2D GGUF tensor (used for SSD PLE/Engram!)."""
-        ent = self.tensors[name]
-        n_cols = ent.dims[0]
-        rb = ggml_row_bytes(ent.qtype, n_cols)
-        raw = os.pread(ent.fd, rb, ent.abs_offset + row_idx * rb)
-        return dequant_raw_to_f32(np.frombuffer(raw, dtype=np.uint8), ent.qtype, 1, n_cols)[0]
 
     def close(self) -> None:
         for fd in self._fds.values():
